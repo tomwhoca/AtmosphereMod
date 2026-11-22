@@ -7978,10 +7978,87 @@ def append_user_dump(ir: Ir) -> str:
     return "User dump" + (", sky light SH" if sh else "")
 
 
+FRUSTUM_SIGMA_SCALE = 0.1  # the frustum pass's extinction (1/m) per unit of its cloud term, as the view march's: 0.1 c
+
+
+def frustum_taps(ir: Ir) -> list[dict]:
+    """ch_volumetric_clouds_frustrum_pass1's density taps, in order: per tap the product of its boundary ramp and
+    its cloud term c = |2g - 1|^2 ("prod", "c"), the taps' spacing in metres ("step", the ramp's own: len / 3 of
+    the slice) and the tap's altitude ("height", before the weather volume's max(0, h) / 16000)."""
+    edges = find_cloud_edges(ir)
+    heights = []
+    for n, (kind, a, b) in ir.binops.items():
+        if kind != "fmul" or VOLUME_HEIGHT_SCALE not in (a, b):
+            continue
+        m = a if b == VOLUME_HEIGHT_SCALE else b
+        mm = re.match(rf"\s+{re.escape(m)} = call float @dx\.op\.binary\.f32\(i32 35, float (\S+), float (\S+)\)",
+                      ir.lines[ir.defs[m]] if m in ir.defs else "")
+        if mm and "0.000000e+00" in (mm[1], mm[2]):
+            h = mm[2] if mm[1] == "0.000000e+00" else mm[1]
+            if h.startswith("%"):
+                heights.append((ir.defs[n], h))
+    taps = []
+    for x, ramp in edges["ramps"]:
+        users = [n for n, (kind, a, b) in ir.binops.items() if kind == "fmul" and ramp in (a, b)]
+        need(len(users) == 1, f"{ramp}: {len(users)} products with the ramp")
+        prod = users[0]
+        _, a, b = ir.binops[prod]
+        c = b if a == ramp else a
+        need(c in ir.binops and ir.binops[c][0] == "fmul" and ir.binops[c][1] == ir.binops[c][2],
+             f"{prod}: the cloud term {c} isn't a square")
+        _, step = view_march_step(ir, x)
+        before = [(i, h) for i, h in heights if i < ir.defs[prod]]
+        need(before, f"{prod}: no weather-volume altitude before it")
+        taps.append({"prod": prod, "c": c, "step": step, "height": max(before)[1]})
+    return taps
+
+
+def patch_cloud_frustum(text: str) -> tuple[str, str]:
+    """ch_volumetric_clouds_frustrum_pass1: the cloud frustum volume with the clouds' optical thickness (C16-C19,
+    apply_cloud_optical's), exactly stock while that's off (%mod.cooff: C16 <= 0 or Mod Clouds off).
+
+    MSFS fades what it draws after the clouds by this volume: city lights and the other light points, glows, glass,
+    particles (notes/fog-and-transparents.md). With the stock extinction they shone through the mod's denser
+    clouds (#28). Per slice the pass takes 3 density taps; at each, its cloud term c (the extinction 0.1 c times
+    the boundary ramp, rain added unchanged) becomes 10 sigma'(0.1 c, h), sigma' the view march's mapping with
+    the tap's altitude h, without its cap per step (OPTICAL_STEP_TAU: the view march's against its jittered surface,
+    which would let a dense far slice through e^-6 where stock lets through nothing). Not in it, the view march's
+    alone: the cloud types (C23-C27), crisper edges (C8), the in-cloud fog (C33, C34)."""
+    ir = Ir(text)
+    taps = frustum_taps(ir)
+    need(len(taps) == 3, f"{len(taps)} density taps (3 expected)")
+    steps = {t["step"] for t in taps}
+    need(len(steps) == 1, f"the taps' spacings differ: {sorted(steps)}")
+    # the slice's optical depth: exp2(-0.1 spacing log2(e) sum), spacing = k (2n + 1): its literal from k
+    step = steps.pop()
+    kind, a, b = ir.binops.get(step, ("", "", ""))
+    need(kind == "fmul" and (a.startswith("%")) != (b.startswith("%")), f"{step}: the spacing isn't n times a literal")
+    n, k = (a, b) if a.startswith("%") else (b, a)
+    scale = [float(literal_value(o)) for kind2, a2, b2 in ir.binops.values() if kind2 == "fmul" and n in (a2, b2)
+             for o in (a2, b2) if o != n and not o.startswith("%") and o != k]
+    want = -FRUSTUM_SIGMA_SCALE * float(literal_value(k)) * LOG2E_F
+    need(any(abs(s / want - 1) < 1e-5 for s in scale), f"no extinction scale {want:.6g} beside the spacing ({scale})")
+    for i, tap in reversed(list(enumerate(taps))):
+        em = Emitter(f"fr{i}.")
+        s = em.mul(tap["c"], FRUSTUM_SIGMA_SCALE)
+        p = em.exp2(em.mul(em.unary(23, em.mul(s, 1.0 / OPTICAL_REF)), "%mod.cog"))
+        w = em.mul(p, "%mod.cok")
+        iw = em.sat(em.mul(em.add(em.sub(tap["height"], "%mod.coh"), OPTICAL_ICE_BLEND_M), 1.0 / OPTICAL_ICE_BLEND_M))
+        m = em.mad(em.sub(em.mul(s, "%mod.coki"), w), iw, w)
+        cn = em.select("%mod.cooff", tap["c"], em.mul(m, 1.0 / FRUSTUM_SIGMA_SCALE))
+        at = ir.defs[tap["prod"]]
+        lhs, rhs = ir.lines[at].split(" = ", 1)
+        new = re.sub(rf"{re.escape(tap['c'])}(?![\w.])", cn, rhs, count=1)
+        need(new != rhs, f"{tap['prod']}: couldn't substitute the cloud term")
+        ir.lines[at:at + 1] = em.lines + [f"{lhs} = {new}"]
+        ir.reindex()
+    return finish(ir, cloud=True), f"cloud frustum: optical thickness at {len(taps)} density taps"
+
+
 PATCHES = {"medium": patch_medium, "cloud_ap": patch_cloud_ap, "clouds": patch_clouds,
            "shadow_capture": patch_shadow_capture, "output_capture": patch_output_capture,
            "cloud_gen_capture": patch_cloud_gen_capture, "forward_fog": patch_forward_fog,
-           "fog_scale": patch_fog_scale}
+           "fog_scale": patch_fog_scale, "cloud_frustum": patch_cloud_frustum}
 PARALLEL_MIN_JOBS = 64  # fewer variants are patched in this process
 BELOW_NORMAL_PRIORITY_CLASS = 0x4000
 

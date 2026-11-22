@@ -96,6 +96,15 @@ Request parse_request(const std::string &text)
             }
             r.frames = uint32_t(std::clamp<unsigned long>(n, kMinFrames, kMaxFrames));
         }
+        else if (key == "serial")
+        {
+            if (value != "0" && value != "1")
+            {
+                r.error = "serial isn't 0 or 1: " + value;
+                return r;
+            }
+            r.serial = value == "1";
+        }
         else
         {
             r.error = "unknown key: " + key;

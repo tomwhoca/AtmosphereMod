@@ -627,6 +627,7 @@ resource g_ab_readback = {};
 std::atomic<uint32_t> g_ab_next{0};       // timestamps used
 std::atomic<bool> g_ab_scouting{false};
 std::atomic<bool> g_ab_on{false};
+std::atomic<bool> g_ab_serial{false};  // the test's request: each timed dispatch between UAV barriers
 struct AbStamp
 {
     uint64_t frame;
@@ -2506,10 +2507,12 @@ void start_ab(uint64_t frame)
     // (with frame generation two presents a frame; then some to spare)
     g_ab_run.until = frame + 3 * (kAbWarmupFrames + request.frames) + 600;
     g_ab_run.phase = AbRun::Phase::running;
+    g_ab_serial = request.serial;
     g_ab_on = true;
     ab_beep(AbTone::start);
     event(reshade::log::level::info, "A/B " + std::to_string(g_ab_run.id) + ": " + ab_side_name(request.a) +
-          " vs " + request.b + ", " + std::to_string(request.frames) + " frames, taking turns: " + g_ab_run.pipelines);
+          " vs " + request.b + ", " + std::to_string(request.frames) + " frames, taking turns" +
+              (request.serial ? " (each dispatch between UAV barriers)" : "") + ": " + g_ab_run.pipelines);
 }
 
 // The times read back: the result, every timed dispatch to captures/<id>_ab.tsv, and the sets' pipelines retired.
@@ -3295,8 +3298,17 @@ bool ab_timed_dispatch(command_list *cmd_list, uint32_t x, uint32_t y, uint32_t 
     if (timer + 2 > kAbTimers)
         return false;
     auto *native = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd_list->get_native());
+    // (serial: the work before it done first, and its own before the second timestamp: ab::Request::serial)
+    const bool serial = g_ab_serial.load(std::memory_order_relaxed);
+    D3D12_RESOURCE_BARRIER all_uavs = {};
+    all_uavs.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    all_uavs.UAV.pResource = nullptr;
+    if (serial)
+        native->ResourceBarrier(1, &all_uavs);
     native->EndQuery(g_ab_heap, D3D12_QUERY_TYPE_TIMESTAMP, timer);
     native->Dispatch(x, y, z);
+    if (serial)
+        native->ResourceBarrier(1, &all_uavs);
     native->EndQuery(g_ab_heap, D3D12_QUERY_TYPE_TIMESTAMP, timer + 1);
     state->ab_timers.push_back(timer);
     const std::lock_guard lock(g_ab_mutex);

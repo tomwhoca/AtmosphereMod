@@ -93,6 +93,12 @@
       "note": "the full set, with the rare features (C36, the tilt view): shaders/full/, which the add-on runs while any is on"
     },
     {
+      "entry": "ch_volumetric_clouds_frustrum_pass1",
+      "kind": "cloud_frustum",
+      "crcs": "all",
+      "note": "the cloud frustum volume (what fades city lights, glows, glass and particles behind clouds) with the clouds' optical thickness (C16-C19), so they no longer shine through the mod's denser clouds (#28); stock while it's off"
+    },
+    {
       "entry": "ch_deferred_shadows",
       "kind": "shadow_capture",
       "crcs": "all",
