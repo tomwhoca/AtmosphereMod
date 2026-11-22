@@ -83,7 +83,7 @@
       "kind": "clouds",
       "crcs": "all",
       "args": {"lean": true},
-      "note": "the lean set (patch_dxil.LEAN_LEAVE_OUT: without the rare features, for while they are off): per-channel aerial-perspective transmittance on volumetric clouds (T11), a forward lobe in their sun/moon phase, multiple scattering, build-up of bounced light, crisper edges, a glory and the aircraft's shadow from ch_deferred_shadows' window, else a drawn silhouette (C0-C15)"
+      "note": "the lean set (patch_dxil.LEAN_LEAVE_OUT: without the rare features, for while they are off): per-channel aerial-perspective transmittance on volumetric clouds (T11), a forward lobe in their sun/moon phase, multiple scattering, build-up of bounced light, crisper edges, a glory and the aircraft's shadow from ch_deferred_shadows' window, else a drawn silhouette (C0-C15); at night the sunlight's path lit by the moon (apply_cloud_moon)"
     },
     {
       "entry": "ch_volumetric_clouds_render",
@@ -97,6 +97,12 @@
       "kind": "cloud_frustum",
       "crcs": "all",
       "note": "the cloud frustum volume (what fades city lights, glows, glass and particles behind clouds) with the clouds' optical thickness (C16-C19), so they no longer shine through the mod's denser clouds (#28); stock while it's off"
+    },
+    {
+      "entry": "ch_cloudLightMap",
+      "kind": "cloud_light_map",
+      "crcs": "all",
+      "note": "MSFS's cloud light volume: at night (the sun 6 deg below the horizon, Mod Clouds on) its march toward the moon instead of the sun, so that the clouds get their visibility toward the moon (moonlit clouds, apply_cloud_moon); stock otherwise"
     },
     {
       "entry": "ch_deferred_shadows",

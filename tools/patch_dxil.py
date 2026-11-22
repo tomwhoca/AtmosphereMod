@@ -2230,7 +2230,8 @@ EDGE_SLOPE = "0xBFF2B28400000000"  # the boundary ramp's slope (used to find it)
 
 def find_cloud_edges(ir: Ir) -> dict:
     """The clouds' density ramp across each boundary, one per march: the view
-    march first, then the sun and moon marches where present. Also the view
+    march first, then the sun march and the line-segment light's (User[11] to
+    User[12]; lightning?) where present. Also the view
     march's depth into the cloud in metres (the numerator of the ramp's
     input). Returns {"ramps": [(x, sat)], "depth"}."""
     ramps = []
@@ -4466,7 +4467,9 @@ def shadow_map_pixel_lines(em: Emitter, dirs) -> dict:
     age = em.new(f"and i32 {em.new(f'sub i32 {frame}, {written}')}, 65535")
     fresh = em.new(f"icmp ule i32 {age}, {SIL_FRESH_FRAMES}")
     usable = em.new(f"and i1 {fresh}, {em.cmp('ogt', c0, 0.0)}")
-    ok = em.new(f"and i1 {em.new(f'and i1 {on}, {fset}')}, {usable}")
+    # (named: at night the window, in the sun's frame, gives way to the capsules along the moon, apply_cloud_moon)
+    ok = "%mod.shm.ok"
+    em.lines.append(f"  {ok} = and i1 {em.new(f'and i1 {on}, {fset}')}, {usable}")
     U = [comp(h1, k) for k in range(4)]
     V = [comp(h2, k) for k in range(4)]
     du = em.mad(U[2], dirs[2], em.mad(U[1], dirs[1], em.mul(U[0], dirs[0])))
@@ -4480,7 +4483,9 @@ def shadow_map_pixel_lines(em: Emitter, dirs) -> dict:
     hwritten = em.new(f"and i32 {hframe}, 65535")
     hage = em.new(f"and i32 {em.new(f'sub i32 {frame}, {hwritten}')}, 65535")
     hfresh = em.new(f"and i1 {em.new(f'and i1 {on}, {hset}')}, {em.new(f'icmp ule i32 {hage}, {SIL_FRESH_FRAMES}')}")
-    vcam = em.select(hfresh, em.sat(comp(h5, 0)), 1.0)
+    # (named: at night that header, the sun's terrain shadow at the camera, counts as 1, apply_cloud_moon)
+    vcam = "%mod.shm.vc"
+    em.lines.append(f"  {vcam} = select i1 {hfresh}, float {em.sat(comp(h5, 0))}, float 1.000000e+00")
     # the shadow is on with C12 > 0 and either the capsules (cockpit, span) or the window
     stale = em.new(f"xor i1 {ok}, true")
     off = em.new(f"or i1 %mod.cshoff0, {em.new(f'and i1 %mod.cshoff1, {stale}')}")
@@ -4959,7 +4964,7 @@ def apply_cloud_tilt_view(ir: Ir, march: dict | None, site: dict) -> str:
 # that the A/B mode measures what each one costs. Empty in every build.
 PROFILE_LEAVE_OUT: set[str] = set()
 CLOUD_FEATURES = ("haze", "optical", "untile", "detail", "shape", "types", "ms", "phase", "inside", "fogrec", "tilt",
-                  "dump")
+                  "moon", "dump")
 
 
 # The lean set (2026-11-19): the cloud renderer without the features few use that slow it by their mere presence, the
@@ -4979,6 +4984,7 @@ def patch_clouds(text: str, lean: bool = False) -> tuple[str, str]:
     ir = Ir(text)
     inside_site = find_inside_site(ir)  # (in the stock IR; applied last)
     march = find_sun_march(ir, find_cloud_ms(ir))  # (likewise)
+    moon_site = find_cloud_moon(ir)  # (likewise)
     leave_out = set(PROFILE_LEAVE_OUT) | (set(LEAN_LEAVE_OUT) if lean else set())
     need(leave_out <= set(CLOUD_FEATURES), f"unknown cloud features: {sorted(leave_out - set(CLOUD_FEATURES))}")
 
@@ -5016,9 +5022,10 @@ def patch_clouds(text: str, lean: bool = False) -> tuple[str, str]:
                                  for n, v in [(f"%mod.gl.t{k}", 0.0) for k in range(3)] + [("%mod.sh.f", 1.0)]
                                  if re.search(rf"{re.escape(n)}(?![\w.])", body) and n not in ir.defs]
         ir.reindex()
+    moon = step("moon", apply_cloud_moon, moon_site)  # (last: it swaps the Light values the steps before find by their loads)
     user = step("dump", append_user_dump)
     return finish(ir, cloud=True, debug_uav=True), (f"{colour}; {optical}; {detail}; {shape}; {types}; {ms}; {phase}; "
-                                                    f"{inside}; {user}")
+                                                    f"{inside}; {moon}; {user}")
 
 
 DEBUG_REGION_SHADOW = 2048       # ch_deferred_shadows: its 720-byte shadow cbuffer, 43 registers
@@ -8055,10 +8062,254 @@ def patch_cloud_frustum(text: str) -> tuple[str, str]:
     return finish(ir, cloud=True), f"cloud frustum: optical thickness at {len(taps)} density taps"
 
 
+# ---- Moonlit clouds (2026-11-22). MSFS lights its clouds by the moon (Light c2 its direction, c3 its illuminance,
+# the moon's extinction map) through the sky visibility above each sample alone: the light volume's .g, which scales
+# the ambient too. Nothing is computed toward the moon. ch_cloudLightMap marches along c0 only, and at night that
+# march goes below the ground at once and stores 0 (.r, the visibility toward the light). So the moon adds no lit
+# side, no shaded side and no bright edges: it brightens clouds in the ambient's own pattern, and auto exposure takes
+# that out (the user, 22 Nov: clouds don't reflect moonlight at all). All 140 variants alike.
+# Once the sun is well below the horizon, the clouds' whole sunlight path points at the moon instead:
+# ch_cloudLightMap marches toward c2 (patch_cloud_light_map), and the cloud renderer reads c2, c3 and the moon's
+# extinction map in place of c0, c1 and the sun's (apply_cloud_moon), with every mod feature on that path. The
+# sunlight has left the clouds by then (a cloud at 15 km sees the sun to about 4 deg below the horizon). The moon
+# fades in on that path from MOON_SUN_SIN[0] to MOON_SUN_SIN[1] below the horizon (its visibility S' scaled), while
+# the sim's flat moon term fades out. Only with Mod Clouds on (C0 > 0); exactly stock otherwise and by day.
+# Other readers of the light volume's .r at night: the sun's in-scatter in the aerial perspective (ps_deferredRendering)
+# and the screen's cloud shadow for the sun's direct light (ph_volumetric_clouds_shadow's .x), both times the sun's
+# light, 0 at night; the ground's direct moonlight takes that shadow's .y (the sky visibility), unchanged.
+MOON_SUN_SIN = (math.sin(math.radians(6.0)), math.sin(math.radians(10.0)))
+
+
+def light_cbuffer(ir: Ir) -> str:
+    """The annotated handle of the Light cbuffer (176 bytes: c0 the sun's direction, c1 its illuminance, c2 the
+    moon's direction, c3 its illuminance)."""
+    found = [h for h, (_, size) in ir.cbs.items() if size == 176]
+    need(len(found) == 1, f"{len(found)} Light cbuffers")
+    return found[0]
+
+
+def light_extracts(ir: Ir, light: str, reg: int) -> dict:
+    """The components 0-2 of the Light cbuffer's register reg, but the night switch's: {component: [names]}."""
+    out = {}
+    for name, (load, comp) in ir.extracts.items():
+        if comp < 3 and not name.startswith("%mod.mn") and ir.loads.get(load) == (light, reg):
+            out.setdefault(comp, []).append(name)
+    return out
+
+
+def moon_night_lines(em: Emitter, light: str) -> dict:
+    """The night switch from the Light cbuffer (its annotated handle light): night once the sun is MOON_SUN_SIN[0]
+    below the horizon with Mod Clouds on; the moon's share, 0 to 1 from MOON_SUN_SIN[0] to MOON_SUN_SIN[1] below
+    (its weight w on the light's path, select(night, share, 1); the flat moon term's, keep = 1 - share at night);
+    the moon's direction (c2) and illuminance (c3). Uniform values (Emitter.uniform)."""
+    sy = em.uniform(em.ext(em.load(light, 0), 1))
+    below = em.cmp("olt", sy, -MOON_SUN_SIN[0])
+    night = em.new(f"and i1 {below}, {em.cmp('ogt', '%mod.cmix', 0.0)}")
+    em.lines.append(f"  %mod.mn.day = xor i1 {night}, true")
+    share = em.sat(em.mul(em.sub(em.sub(0.0, sy), MOON_SUN_SIN[0]), 1.0 / (MOON_SUN_SIN[1] - MOON_SUN_SIN[0])))
+    moon_dir, moon_e = em.load(light, 2), em.load(light, 3)
+    return {"night": night, "w": em.uniform(em.select(night, share, 1.0)),
+            "keep": em.uniform(em.select(night, em.sub(1.0, share), 1.0)),
+            "dir": [em.uniform(em.ext(moon_dir, k)) for k in range(3)],
+            "e": [em.uniform(em.ext(moon_e, k)) for k in range(3)]}
+
+
+def swap_light_lines(ir: Ir, names: dict, night: str, alt: list, tag: str) -> list:
+    """Edits (line index, lines): each stock component k of a Light register (names, light_extracts') becomes
+    select(night, alt[k], its own value) under its own name, so that every use, the sim's and ours, reads it."""
+    edits = []
+    for k, group in names.items():
+        for i, name in enumerate(group):
+            at = ir.defs[name]
+            em = Emitter(f"{tag}{k}.{i}.")
+            own = em.new(ir.lines[at].split(" = ", 1)[1])
+            pick = em.select(night, alt[k], own)
+            edits.append((at, em.lines + [f"  {name} = call float @dx.op.waveReadLaneFirst.f32(i32 118, float {pick})"]))
+    return edits
+
+
+def operand_sub(line: str, old: str, new: str) -> str:
+    """line with the operand old replaced by new on its right-hand side."""
+    lhs, rhs = line.split(" = ", 1) if " = " in line else ("", line)
+    rhs = re.sub(rf"{re.escape(old)}(?![\w.])", new, rhs)
+    return f"{lhs} = {rhs}" if lhs else rhs
+
+
+def apply_edits(ir: Ir, edits: list) -> None:
+    """Replaces each line index by its lines, from the bottom up; then reindexes."""
+    for at, lines in sorted(edits, key=lambda e: e[0], reverse=True):
+        ir.lines[at:at + 1] = lines
+    ir.reindex()
+
+
+SAMPLE = re.compile(rf"^\s+({V}) = call %dx\.types\.ResRet\.f32 @dx\.op\.sampleLevel\.f32\(i32 62, "
+                    rf"%dx\.types\.Handle ({V}), %dx\.types\.Handle ({V}), (.*?)\)(\s+;.*)?$")
+
+
+def find_cloud_moon(ir: Ir) -> dict:
+    """ch_volumetric_clouds_render's light terms, in the stock IR: per channel the sun's E_c P_c S' t_c (Light c1,
+    its phase, the visibility S', the sun's extinction map; P_c and S' in either order) and the sim's moon term (X_c c3_c) t'_c, X_c the moon's
+    phase (in some variants times a tint) times the sky visibility above (moon_products: {M_c: X_c}); the two maps'
+    samples (at the same coordinates)."""
+    light = light_cbuffer(ir)
+    sun_e, moon_e = light_extracts(ir, light, 1), light_extracts(ir, light, 3)
+    need(sorted(sun_e) == [0, 1, 2], "the sun's illuminance (c1)")
+    need(sorted(moon_e) == [0, 1, 2] and all(len(v) == 1 for v in moon_e.values()), "the moon's illuminance (c3)")
+
+    def fmul_users(v):
+        return [(n, b if a == v else a) for n, (op, a, b) in ir.binops.items() if op == "fmul" and v in (a, b)]
+    # the moon term: (X_c c3_c) t'_c (X_c the same for every channel, or the phase times a tint per channel)
+    xs, moon_samples = {}, set()
+    for k, (e,) in moon_e.items():
+        users = fmul_users(e)
+        need(len(users) == 1, f"{e}: {len(users)} products with the moon's illuminance")
+        m, x = users[0]
+        xs[m] = x
+        outer = fmul_users(m)
+        need(len(outer) == 1 and outer[0][1] in ir.resret and ir.resret[outer[0][1]][1] == k,
+             f"{m}: not times the moon's extinction map")
+        moon_samples.add(ir.resret[outer[0][1]][0])
+    need(len(moon_samples) == 1, "the moon's map in several samples")
+    moon_sample = moon_samples.pop()
+    # the sun term: ((E_c f) f') t_c, {f, f'} the phase P_c (it reaches the phase's blend toward 1/4 pi,
+    # find_cloud_ms) and S' (it doesn't), in either order
+    adds = find_cloud_ms(ir)["adds"]
+    sprime, sun_maps = set(), {}
+    for k, group in sun_e.items():
+        for e in group:
+            for ep, f1 in fmul_users(e):
+                for eps, f2 in fmul_users(ep):
+                    for _, t in fmul_users(eps):
+                        if not (t in ir.resret and ir.resret[t][1] == k):
+                            continue
+                        phase = [f for f in (f1, f2) if any(reaches(ir, f, add) for add in adds)]
+                        need(len(phase) == 1, f"channel {k}: {len(phase)} of {f1}, {f2} are the sun's phase")
+                        sprime.add(f2 if phase[0] == f1 else f1)
+                        need(sun_maps.get(k, t) == t, f"channel {k}: two of the sun's maps")
+                        sun_maps[k] = t
+    need(len(sprime) == 1, f"{len(sprime)} candidates for the sun's visibility S' ({sorted(sprime)[:4]})")
+    need(sorted(sun_maps) == [0, 1, 2], f"the sun's map in channels {sorted(sun_maps)}")
+    sun_samples = {ir.resret[t][0] for t in sun_maps.values()}
+    need(len(sun_samples) == 1, "the sun's map in several samples")
+    sun_sample = sun_samples.pop()
+    m11, m12 = (SAMPLE.match(ir.lines[ir.defs[s]]) for s in (sun_sample, moon_sample))
+    need(m11 and m12 and m11[4] == m12[4], "the sun's and the moon's maps at different coordinates")
+    # the terrain map's ramp in S = ramp * T (find_sun_march's "layer"; Global[92]'s map, the sun's shadow of the
+    # terrain: 0 low down at night, 1 by day under an overcast), in 60 of the 140 variants
+    visible = ir.unary[find_cloud_ms(ir)["s"]][1]
+    layer = None
+    if ir.binops.get(visible, ("",))[0] == "fmul":
+        factors = ir.binops[visible][1:]
+        is_phi = [bool(PHI.match(ir.lines[ir.defs[o]])) if o in ir.defs else False for o in factors]
+        if sum(is_phi) == 1:
+            layer = factors[0] if is_phi[1] else factors[1]
+    return {"layer": layer, "moon_products": xs, "moon_sample": moon_sample, "sun_sample": sun_sample,
+            "sun_maps": sun_maps, "sprime": sprime.pop()}
+
+
+def apply_cloud_moon(ir: Ir, site: dict) -> str:
+    """ch_volumetric_clouds_render, moonlit clouds (MOON_SUN_SIN): at night the sun's direction, illuminance and
+    extinction map become the moon's (Light c0 -> c2, c1 -> c3, the sun's map -> the moon's), the light's
+    visibility S' is scaled by the moon's share w and the sim's flat moon term by keep = 1 - w. The light volume
+    then holds the visibility toward the moon (patch_cloud_light_map). Every use of these, the sim's and the mod's,
+    follows: the phase and its forward lobe, the ambient's side toward the light, the short march, multiple
+    scattering, C5, powder, C34 and C36. site: find_cloud_moon's, from the stock IR; runs last, as the steps
+    before find the stock values by their loads."""
+    for v in (site["moon_sample"], site["sun_sample"], site["sprime"], *site["moon_products"], *site["moon_products"].values(),
+              *site["sun_maps"].values(), *([site["layer"]] if site["layer"] else [])):
+        need(v in ir.defs, f"{v}: gone after the steps before")
+    light = light_cbuffer(ir)
+    sun_dir, sun_e = light_extracts(ir, light, 0), light_extracts(ir, light, 1)
+    need(sorted(sun_dir) == [0, 1, 2] and sorted(sun_e) == [0, 1, 2], "the sun's direction and illuminance")
+    em = Emitter("mn.")
+    mn = moon_night_lines(em, light)
+    edits = [(ir.defs[light], [ir.lines[ir.defs[light]], *em.lines])]
+    edits += swap_light_lines(ir, sun_dir, mn["night"], mn["dir"], "mnd")
+    edits += swap_light_lines(ir, sun_e, mn["night"], mn["e"], "mne")
+    # the sun's extinction map -> the moon's: a copy of the moon's sample (the same coordinates) beside the sun's
+    sun_at = ir.defs[site["sun_sample"]]
+    m12 = SAMPLE.match(ir.lines[ir.defs[site["moon_sample"]]])
+    copies = []
+    for tag, h in (("h", m12[2]), ("s", m12[3])):
+        line = ir.lines[ir.defs[h]]
+        binding = re.search(rf"%dx\.types\.Handle ({V}),", line.split(" = ", 1)[1])[1]
+        need(ir.defs.get(binding, -1) < sun_at, f"{binding}: defined after the sun's map")
+        copies.append(f"  %mod.mnt.{tag} = {line.split(' = ', 1)[1]}")
+    copies.append(f"  %mod.mnt.v = call %dx.types.ResRet.f32 @dx.op.sampleLevel.f32(i32 62, "
+                  f"%dx.types.Handle %mod.mnt.h, %dx.types.Handle %mod.mnt.s, {m12[4]})")
+    edits.append((sun_at, [ir.lines[sun_at], *copies]))
+    for k, v in site["sun_maps"].items():
+        at = ir.defs[v]
+        edits.append((at, [ir.lines[at].replace(f"{v} = ", f"%mod.mnt.u{k} = ", 1),
+                           f"  %mod.mnt.m{k} = extractvalue %dx.types.ResRet.f32 %mod.mnt.v, {k}",
+                           f"  {v} = select i1 {mn['night']}, float %mod.mnt.m{k}, float %mod.mnt.u{k}"]))
+    # S' times w, in every use
+    sp = site["sprime"]
+    users = ir.users(sp)
+    need(users, f"{sp}: no uses")
+    for i in users:
+        ir.lines[i] = operand_sub(ir.lines[i], sp, "%mod.mn.sw")
+    at = ir.defs[sp]
+    while PHI.match(ir.lines[at + 1]):
+        at += 1
+    edits.append((at, [ir.lines[at], f"  %mod.mn.sw = fmul fast float {sp}, {mn['w']}"]))
+    # the sun's terrain shadow (Global[92]'s map) is no shadow of the moon's: 1 at night, in every use
+    if site["layer"]:
+        lv = site["layer"]
+        for i in ir.users(lv):
+            ir.lines[i] = operand_sub(ir.lines[i], lv, "%mod.mn.layer")
+        at = ir.defs[lv]
+        while PHI.match(ir.lines[at + 1]):
+            at += 1
+        edits.append((at, [ir.lines[at], f"  %mod.mn.layer = select i1 {mn['night']}, float 1.000000e+00, float {lv}"]))
+    # ... nor is its value at the camera (ch_deferred_shadows' header), the glory's and the aircraft shadow's gate
+    if "%mod.shm.vc" in ir.defs:
+        k = ir.defs["%mod.shm.vc"]
+        need(k > ir.defs[light], "the camera's terrain shadow comes before the Light cbuffer")
+        edits.append((k, [ir.lines[k].replace("%mod.shm.vc = ", "%mod.shm.vc0 = ", 1),
+                          f"  %mod.shm.vc = select i1 {mn['night']}, float 1.000000e+00, float %mod.shm.vc0"]))
+    # the aircraft's shadow: its window holds the sun's shadow map (the sun's frame); at night the capsules along
+    # the moon instead (the glory and the capsules follow the swapped direction)
+    if "%mod.shm.ok" in ir.defs:
+        k = ir.defs["%mod.shm.ok"]
+        need(k > ir.defs[light], "the shadow window's switch comes before the Light cbuffer")
+        edits.append((k, [ir.lines[k].replace("%mod.shm.ok = ", "%mod.shm.ok0 = ", 1),
+                          "  %mod.shm.ok = and i1 %mod.shm.ok0, %mod.mn.day"]))
+    # the sim's moon term times keep: each channel's factor X_c, once per value
+    kept = {}
+    for m, x in site["moon_products"].items():
+        kept.setdefault(x, []).append(m)
+    for j, (x, ms) in enumerate(kept.items()):
+        for m in ms:
+            ir.lines[ir.defs[m]] = operand_sub(ir.lines[ir.defs[m]], x, f"%mod.mn.x{j}")
+        first = min(ir.defs[m] for m in ms)
+        edits.append((first, [f"  %mod.mn.x{j} = fmul fast float {x}, {mn['keep']}", ir.lines[first]]))
+    apply_edits(ir, edits)
+    n_dir = sum(len(g) for g in sun_dir.values())
+    return f"moonlit clouds: {n_dir} sun-direction reads, S' {sp}, the moon's map beside {site['sun_sample']}"
+
+
+def patch_cloud_light_map(text: str) -> tuple[str, str]:
+    """ch_cloudLightMap, MSFS's cloud light volume (.r the visibility toward the light, .g the sky's above, .b the
+    ground's below, .a the city light): at night (moon_night_lines) its march goes toward the moon (Light c2) in
+    place of the sun (c0), for the clouds' moonlight (apply_cloud_moon). Exactly stock otherwise."""
+    ir = Ir(text)
+    light = light_cbuffer(ir)
+    sun_dir = light_extracts(ir, light, 0)
+    need(sorted(sun_dir) == [0, 1, 2], "the sun's direction (c0)")
+    em = Emitter("mn.")
+    mn = moon_night_lines(em, light)
+    edits = [(ir.defs[light], [ir.lines[ir.defs[light]], *em.lines])]
+    edits += swap_light_lines(ir, sun_dir, mn["night"], mn["dir"], "mnd")
+    apply_edits(ir, edits)
+    return finish(ir, cloud=True), f"cloud light volume: toward the moon at night ({sum(map(len, sun_dir.values()))} reads)"
+
+
 PATCHES = {"medium": patch_medium, "cloud_ap": patch_cloud_ap, "clouds": patch_clouds,
            "shadow_capture": patch_shadow_capture, "output_capture": patch_output_capture,
            "cloud_gen_capture": patch_cloud_gen_capture, "forward_fog": patch_forward_fog,
-           "fog_scale": patch_fog_scale, "cloud_frustum": patch_cloud_frustum}
+           "fog_scale": patch_fog_scale, "cloud_frustum": patch_cloud_frustum,
+           "cloud_light_map": patch_cloud_light_map}
 PARALLEL_MIN_JOBS = 64  # fewer variants are patched in this process
 BELOW_NORMAL_PRIORITY_CLASS = 0x4000
 

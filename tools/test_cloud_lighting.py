@@ -45,7 +45,18 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import patch_dxil as P  # noqa: E402
-from test_medium_patch import Evaluator, F  # noqa: E402
+from test_medium_patch import Evaluator as _Evaluator, F  # noqa: E402
+
+# The Light cbuffer (176 bytes) by day, the sun overhead: what the night switch of moonlit clouds (apply_cloud_moon)
+# reads, so that every check here runs by day, where the sun's path is stock; the checks seed the Light values they
+# use. Moonlit clouds themselves: test_cloud_moon.py.
+DAY_LIGHT = np.zeros((11, 4))
+DAY_LIGHT[0, 1] = 1.0
+
+
+class Evaluator(_Evaluator):
+    def __init__(self, text, cbuffers, seeds, **kw):
+        super().__init__(text, {176: DAY_LIGHT, **cbuffers}, seeds, **kw)
 
 # C0..C15: all off, each part alone, the user's settings plus steps 2-5, clamps, negatives
 SETS = [
