@@ -1,4 +1,5 @@
 #include "weather_feed.h"
+#include "noaa_gfs.h"
 
 #include "cloud_stations.h"
 #include "haze_mapping.h"
@@ -33,7 +34,8 @@ namespace
 enum : DWORD
 {
     kDefAircraft = 1, kReqAircraft = 1, kDefAirport = 2, kReqAirport = 2, kDefRadar = 3, kReqRadar = 3,
-    kReqAircraftPath = 4, kDefShadow = 5, kReqShadow = 5, kEvtMetar = 10, kEvtAircraftLoaded = 11,
+    kReqAircraftPath = 4, kDefShadow = 5, kReqShadow = 5, kDefLivePos = 6, kReqLivePos = 6, kEvtMetar = 10,
+    kEvtAircraftLoaded = 11,
     kEvtSettings = 12,   // the EFB app's settings (settings_bridge.h)
     kEvtPause = 13,      // the sim's pause state (Pause_EX1)
     kEvtPauseSet = 14,   // PAUSE_SET, for the pause hotkey
@@ -157,6 +159,10 @@ size_t g_survey_next = 0;
 std::array<std::string, kStationRequests> g_station_requests;  // facility data request -> station
 DWORD g_station_request_next = 0;
 std::atomic<bool> g_jumped{false};  // ask for METARs now
+std::atomic<bool> g_dynamic_clouds{false};
+std::atomic<bool> g_historical{false};
+std::atomic<double> g_live_lat{NAN};
+std::atomic<double> g_live_lon{NAN};
 double g_logged_freezing_m = NAN;
 bool g_pmdg737 = false;                  // from the loaded aircraft's config path
 RadarKnobs g_knobs = {};
@@ -558,6 +564,21 @@ bool dispatch(HANDLE sim, std::string &partial, std::string &last_metar, ULONGLO
                 log_radar_knobs();
                 break;
             }
+            if (data->dwRequestID == kReqLivePos)
+            {
+                struct PosVars { double lat, lon; } pv = {};
+                const size_t offset = offsetof(SIMCONNECT_RECV_SIMOBJECT_DATA, dwData);
+                if (size >= offset + sizeof(pv))
+                {
+                    memcpy(&pv, &data->dwData, sizeof(pv));
+                    if (!loading_position(pv.lat, pv.lon))
+                    {
+                        g_live_lat.store(pv.lat, std::memory_order_relaxed);
+                        g_live_lon.store(pv.lon, std::memory_order_relaxed);
+                    }
+                }
+                break;
+            }
             if (data->dwRequestID == kReqShadow)
             {
                 ShadowVars v = {};
@@ -860,6 +881,10 @@ void run_loop()
                                           SIMCONNECT_PERIOD_VISUAL_FRAME, SIMCONNECT_DATA_REQUEST_FLAG_CHANGED);
         SimConnect_SubscribeToSystemEvent(sim, kEvtAircraftLoaded, "AircraftLoaded");
         SimConnect_RequestSystemState(sim, kReqAircraftPath, "AircraftLoaded");
+        SimConnect_AddToDataDefinition(sim, kDefLivePos, "PLANE LATITUDE", "degrees");
+        SimConnect_AddToDataDefinition(sim, kDefLivePos, "PLANE LONGITUDE", "degrees");
+        SimConnect_RequestDataOnSimObject(sim, kReqLivePos, kDefLivePos, SIMCONNECT_OBJECT_ID_USER,
+                                          SIMCONNECT_PERIOD_VISUAL_FRAME, SIMCONNECT_DATA_REQUEST_FLAG_CHANGED);
         // The aircraft's shadow on clouds: attitude, span, UTC and camera, every frame.
         for (const auto &v : kShadowVars)
             SimConnect_AddToDataDefinition(sim, kDefShadow, v.name, v.units);
@@ -952,6 +977,7 @@ void start(const std::filesystem::path &log_dir, bool developer)
     g_developer = developer;
     g_log = _wfsopen((log_dir / "weather.log").c_str(), L"a", _SH_DENYNO);  // readable while running
     log("weather feed starting");
+    noaa_gfs::start([](const std::string &msg) { log("%s", msg.c_str()); });
     g_stop = false;
     g_finished = false;
     g_thread = std::thread(run);
@@ -959,6 +985,7 @@ void start(const std::filesystem::path &log_dir, bool developer)
 
 void stop()
 {
+    noaa_gfs::stop();
     if (!g_thread.joinable())
         return;
     g_stop = true;
@@ -1018,11 +1045,61 @@ size_t cloud_anchor_table(std::array<uint8_t, kAnchorTableBytes> &out)
     return g_stations.in_use();
 }
 
+static_assert(kGfsGridBytes == noaa_gfs::kGridTableBytes);
+
+bool gfs_grid_table(uint8_t *out)
+{
+    const bool use_grid = g_dynamic_clouds.load(std::memory_order_relaxed);
+    if (!use_grid)
+    {
+        noaa_gfs::set_active(false);
+        std::memset(out, 0, kGfsGridBytes);
+        return false;
+    }
+    double lat = g_live_lat.load(std::memory_order_relaxed);
+    double lon = g_live_lon.load(std::memory_order_relaxed);
+    int64_t sim_utc_s = -1;
+    {
+        const std::lock_guard lock(g_mutex);
+        if ((!std::isfinite(lat) || !std::isfinite(lon)) && g_have_ground)
+        {
+            lat = g_last_lat;
+            lon = g_last_lon;
+        }
+        if (g_clock_min >= 0)
+            sim_utc_s = g_clock_min * 60LL;
+    }
+    noaa_gfs::set_time(sim_utc_s, g_historical.load(std::memory_order_relaxed));
+    noaa_gfs::set_active(true);
+    return noaa_gfs::fill_grid_table(lat, lon, out);
+}
+
 void set_haze_field(bool on)
 {
     if (g_haze_field.exchange(on) != on)
         log(on ? "haze field on (T15): the haze from all the stations around"
                : "haze field off (T15 = 0): the haze from the nearest METAR only");
+}
+
+void set_dynamic_clouds(bool on)
+{
+    g_dynamic_clouds.store(on, std::memory_order_relaxed);
+    noaa_gfs::set_active(on);
+}
+
+void set_live_weather_params(float scatter, float cell_blend, bool historical)
+{
+    g_historical.store(historical, std::memory_order_relaxed);
+    const bool use_grid = g_dynamic_clouds.load(std::memory_order_relaxed);
+    int64_t sim_utc_s = -1;
+    {
+        const std::lock_guard lock(g_mutex);
+        if (g_clock_min >= 0)
+            sim_utc_s = g_clock_min * 60LL;
+    }
+    noaa_gfs::set_params(scatter, cell_blend);
+    noaa_gfs::set_time(sim_utc_s, historical);
+    noaa_gfs::set_active(use_grid);
 }
 
 void set_haze_strength(float strength)

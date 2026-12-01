@@ -362,6 +362,9 @@ export function blocked(store: Store, spec: Spec): string {
       return why;
     }
   }
+  if (spec.requiresLiveWeather && !store.state.get()?.weather) {
+    return "Requires MSFS 2024 Live Weather";
+  }
   if (spec.kind === "slider" && spec.manualHaze && store.raw("T13") > 0) {
     return "Set by the METAR while “Haze from METAR” is on";
   }
@@ -455,7 +458,12 @@ export function settingRow(scope: Scope, store: Store, spec: Spec): HTMLElement 
   if (spec.kind === "switch") {
     const on = new Value(false);
     row.appendChild(h("div", { class: "control switchctl" },
-                      switchEl(scope, on, () => store.set(spec.key, on.get() ? 0 : 1))));
+                      switchEl(scope, on, () => {
+                        if (spec.requiresLiveWeather && blocked(store, spec)) {
+                          return;
+                        }
+                        store.set(spec.key, on.get() ? 0 : 1);
+                      })));
     refresh.push(() => on.set(store.raw(spec.key) > 0));
   } else {
     const s = spec as SliderSpec;

@@ -246,6 +246,9 @@ static_assert(kFogGrid + kFogGridX * kFogGridY * 16 <= kCloudGenRegion);
 // DebugCapture bit 7, and the cloud renderer reads them. Captures write it to
 // <id>_types.bin.
 constexpr uint32_t kCloudTypesRegion = 0x1000000;
+constexpr uint32_t kGfsGridRegion = 0xED0000;
+static_assert(kCloudGenRegion + kCloudGenBytes <= kGfsGridRegion);
+static_assert(kGfsGridRegion + weather::kGfsGridBytes <= kCloudTypesRegion);
 constexpr uint32_t kCloudTypesMagic = 0x45505954;  // 'TYPE'
 constexpr uint32_t kCloudTypesBytes = 16 + 4 * 128 * 128 * 32;
 // ... followed by the storm cells' anvils on the same grid (float2: level, cover), for the
@@ -483,6 +486,11 @@ bool full_wanted()
 // Varied cloud tops, C37 (tunables.ini only): 0 MSFS's, 1 gentle tops (DebugCapture bit 15), 2 also rising air at full
 // strength (C30's slot -1), the default; patch_dxil.py TOP_*. (experiment/cloud-detail: more states, C38, Ctrl+Shift+F7)
 std::atomic<int> g_cloud_tops{2};
+// Dynamic cloud placement (live weather only, C38 > 0): DebugCapture bit 10, patch_dxil.py DEBUG_DYNAMIC_CLOUDS
+std::atomic<bool> g_dynamic_live_clouds{false};
+std::atomic<float> g_live_scatter{0.5f};
+std::atomic<float> g_live_cell_blend{0.75f};
+std::atomic<bool> g_live_historical{false};
 std::atomic<bool> g_fog_tint{false};  // C35 > 0: DebugCapture bit 13 on graphics draws
 std::atomic<bool> g_forward_fog_off{false};  // C35 < 0: no fog on the forward pass (bits 10-12 left 0)
 // The hotkeys (hotkeys.h): <DataPath>/hotkeys.ini, changed from the EFB app's Hotkeys tab. Present thread.
@@ -530,6 +538,7 @@ resource g_debug_buffer = {};
 resource_view g_debug_view = {};
 resource g_readback = {};
 resource g_anchor_upload = {};  // kAnchorUploadSlots station tables, upload heap
+resource g_grid_upload = {};    // kAnchorUploadSlots NOAA GFS 21x21 grids, upload heap
 device *g_debug_device = nullptr;  // the debug resources belong to it (the game's device)
 // The cloud tunables' ring (upload heap, mapped while it exists) and the GPU address of the slot written last:
 // 0 until the first write, and then compute replacements stay unbound (their shaders would read an unset CBV).
@@ -543,6 +552,9 @@ std::array<float, kCloudTunableCount> g_cloud_settings_written = {};
 std::array<uint8_t, weather::kAnchorTableBytes> g_anchor_uploaded = {};
 uint64_t g_anchor_uploaded_at = 0;
 uint32_t g_anchor_uploads = 0;
+std::vector<uint8_t> g_grid_uploaded;
+uint64_t g_grid_uploaded_at = 0;
+uint32_t g_grid_uploads = 0;
 
 std::atomic<Capture> g_capture{Capture::idle};
 std::atomic<uint32_t> g_capture_stamp{0};      // capture id, stamped into ModParams.frame
@@ -835,11 +847,11 @@ fs::path hotkeys_path()
     return g_data_dir / "hotkeys.ini";
 }
 
-// The tunables the add-on reads: T0..T16 (T14..T16 its own), R0..R13, C0..C37 (C36, C37 its own).
+// The tunables the add-on reads: T0..T16 (T14..T16 its own), R0..R13, C0..C41 (C36..C41 its own).
 bool known_tunable(char prefix, unsigned index)
 {
     return (prefix == 'T' && index < kTunableCount + 3) || (prefix == 'R' && index < kTunableCount) ||
-           (prefix == 'C' && index < kCloudTunableCount + 2);
+           (prefix == 'C' && index < kCloudTunableCount + 6);
 }
 
 // tunables.ini: lines of "<prefix><index> = <value>", T for the atmosphere,
@@ -1271,6 +1283,14 @@ void reload(device *dev)
     g_cloud_tilt_view.store(load_tunable('T', 17, 0.0f) > 0.0f, std::memory_order_relaxed);
     g_cloud_plane_light.store(std::clamp(load_tunable('C', 36, 0.0f), 0.0f, 1.0f), std::memory_order_relaxed);
     g_cloud_tops.store(std::clamp(int(load_tunable('C', 37, 2.0f)), 0, 2), std::memory_order_relaxed);
+    g_dynamic_live_clouds.store(load_tunable('C', 38, 0.0f) > 0.0f, std::memory_order_relaxed);
+    g_live_scatter.store(std::clamp(load_tunable('C', 39, 0.5f), 0.0f, 1.0f), std::memory_order_relaxed);
+    g_live_cell_blend.store(std::clamp(load_tunable('C', 40, 0.75f), 0.0f, 1.0f), std::memory_order_relaxed);
+    g_live_historical.store(load_tunable('C', 41, 0.0f) > 0.0f, std::memory_order_relaxed);
+    weather::set_live_weather_params(g_live_scatter.load(std::memory_order_relaxed),
+                                     g_live_cell_blend.load(std::memory_order_relaxed),
+                                     g_live_historical.load(std::memory_order_relaxed));
+    weather::set_dynamic_clouds(g_dynamic_live_clouds.load(std::memory_order_relaxed));
     struct Job
     {
         uint64_t handle;
@@ -1678,6 +1698,8 @@ void push_mod_args(command_list *cmd_list, const TrackedPipeline &info, const st
         p.debug_capture |= 1u << 14;
     if (g_cloud_tops.load(std::memory_order_relaxed) > 0)
         p.debug_capture |= 1u << 15;  // gentle tops
+    if (g_dynamic_live_clouds.load(std::memory_order_relaxed))
+        p.debug_capture |= 1u << 10;  // dynamic cloud placement (live weather)
     // bit 5: MSFS's TLAS is bound (t0 space50): ch_deferred_shadows traces the
     // aircraft into the shadow window, for Raytraced Shadows
     const uint64_t tlas = g_tlas_va.load(std::memory_order_relaxed);
@@ -2337,6 +2359,35 @@ void upload_anchor_table(effect_runtime *runtime, uint64_t frame)
     g_haze_rows.store(haze_word == anchor::kHazeMagic, std::memory_order_relaxed);
 }
 
+void upload_gfs_grid(effect_runtime *runtime, uint64_t frame)
+{
+    if (g_grid_upload.handle == 0 || g_debug_buffer.handle == 0)
+        return;
+    if (g_grid_uploaded.size() != weather::kGfsGridBytes)
+        g_grid_uploaded.assign(weather::kGfsGridBytes, 0);
+    std::vector<uint8_t> grid(weather::kGfsGridBytes);
+    weather::gfs_grid_table(grid.data());
+    if (g_grid_uploads != 0 && (grid == g_grid_uploaded || frame - g_grid_uploaded_at < kAnchorUploadFrames))
+        return;
+    device *dev = runtime->get_device();
+    const uint64_t offset = uint64_t(weather::kGfsGridBytes) * (g_grid_uploads % kAnchorUploadSlots);
+    void *mapped = nullptr;
+    if (!dev->map_buffer_region(g_grid_upload, offset, weather::kGfsGridBytes, map_access::write_only, &mapped) ||
+        mapped == nullptr)
+        return;
+    std::memcpy(mapped, grid.data(), grid.size());
+    dev->unmap_buffer_region(g_grid_upload);
+    command_queue *queue = runtime->get_command_queue();
+    command_list *cmd = queue->get_immediate_command_list();
+    cmd->barrier(g_debug_buffer, resource_usage::unordered_access, resource_usage::copy_dest);
+    cmd->copy_buffer_region(g_grid_upload, offset, g_debug_buffer, kGfsGridRegion, weather::kGfsGridBytes);
+    cmd->barrier(g_debug_buffer, resource_usage::copy_dest, resource_usage::unordered_access);
+    queue->flush_immediate_command_list();
+    g_grid_uploaded = std::move(grid);
+    g_grid_uploaded_at = frame;
+    ++g_grid_uploads;
+}
+
 // The next capture's number (captures and GPU times count together).
 uint32_t next_capture_id()
 {
@@ -2829,6 +2880,11 @@ void create_debug_resources(device *dev)
                                                  resource_usage::copy_source),
                                    nullptr, resource_usage::cpu_access, &g_anchor_upload))
         event(reshade::log::level::warning, "failed to create the station table's upload buffer; METAR anchoring off");
+    if (failed == nullptr &&
+        !dev->create_resource(resource_desc(weather::kGfsGridBytes * kAnchorUploadSlots, memory_heap::upload,
+                                            resource_usage::copy_source),
+                              nullptr, resource_usage::cpu_access, &g_grid_upload))
+        event(reshade::log::level::warning, "failed to create the NOAA GFS grid upload buffer");
     check_device(dev, "creating debug resources");
 
     if (failed == nullptr)
@@ -2929,6 +2985,8 @@ void on_destroy_device(device *dev)
         dev->destroy_resource(std::exchange(g_readback, resource{}));
     if (g_anchor_upload.handle != 0)
         dev->destroy_resource(std::exchange(g_anchor_upload, resource{}));
+    if (g_grid_upload.handle != 0)
+        dev->destroy_resource(std::exchange(g_grid_upload, resource{}));
     if (g_timer_heap != nullptr)
         std::exchange(g_timer_heap, nullptr)->Release();
     if (g_timer_readback.handle != 0)
@@ -3895,7 +3953,7 @@ std::string settings_state(bool pending)
     }
     missing += "}";
     std::array<float, kTunableCount> ini, effective;
-    std::array<float, kCloudTunableCount + 1> cloud;  // (+ C36, the plane-cloud light, for its slider)
+    std::array<float, kCloudTunableCount + 6> cloud;  // (+ C36..C41 for their sliders/switches)
     float ozone_setting;
     {
         const std::shared_lock lock(g_mutex);
@@ -3905,6 +3963,11 @@ std::string settings_state(bool pending)
         ozone_setting = g_ozone_setting;
     }
     cloud[kCloudTunableCount] = g_cloud_plane_light.load(std::memory_order_relaxed);
+    cloud[kCloudTunableCount + 1] = static_cast<float>(g_cloud_tops.load(std::memory_order_relaxed));
+    cloud[kCloudTunableCount + 2] = g_dynamic_live_clouds.load(std::memory_order_relaxed) ? 1.0f : 0.0f;
+    cloud[kCloudTunableCount + 3] = g_live_scatter.load(std::memory_order_relaxed);
+    cloud[kCloudTunableCount + 4] = g_live_cell_blend.load(std::memory_order_relaxed);
+    cloud[kCloudTunableCount + 5] = g_live_historical.load(std::memory_order_relaxed) ? 1.0f : 0.0f;
     // (by index: T14, the ozone column, and T15, the haze field, which the app doesn't set but its performance
     // report lists when they differ from the defaults; T16, the haze strength)
     std::array<float, kTunableCount + 3> shown = {};
@@ -4128,6 +4191,24 @@ bool sync_settings(bool reload_key, void *window, bool now_changed = false)
                 g_cloud_tunables[c.index] = c.value;
             else if (c.prefix == 'C' && c.index == 36)  // (the plane-cloud light, Sun-facing cloud sides)
                 g_cloud_plane_light.store(std::clamp(c.value, 0.0f, 1.0f), std::memory_order_relaxed);
+            else if (c.prefix == 'C' && c.index == 38)  // (dynamic cloud placement, live weather)
+            {
+                const bool on = c.value > 0.0f;
+                g_dynamic_live_clouds.store(on, std::memory_order_relaxed);
+                weather::set_dynamic_clouds(on);
+            }
+            else if (c.prefix == 'C' && (c.index >= 39 && c.index <= 41))
+            {
+                if (c.index == 39)
+                    g_live_scatter.store(std::clamp(c.value, 0.0f, 1.0f), std::memory_order_relaxed);
+                else if (c.index == 40)
+                    g_live_cell_blend.store(std::clamp(c.value, 0.0f, 1.0f), std::memory_order_relaxed);
+                else
+                    g_live_historical.store(c.value > 0.0f, std::memory_order_relaxed);
+                weather::set_live_weather_params(g_live_scatter.load(std::memory_order_relaxed),
+                                                 g_live_cell_blend.load(std::memory_order_relaxed),
+                                                 g_live_historical.load(std::memory_order_relaxed));
+            }
             else
                 continue;
             unsaved.push_back(c);
@@ -4488,6 +4569,7 @@ void on_present(effect_runtime *runtime)
     update_effective_tunables();
     write_cloud_settings();
     upload_anchor_table(runtime, frame);
+    upload_gfs_grid(runtime, frame);
     if (g_developer)
         advance_ab(frame, runtime->get_hwnd());
 }
@@ -4541,6 +4623,14 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
     g_cloud_tilt_view.store(load_tunable('T', 17, 0.0f) > 0.0f, std::memory_order_relaxed);
     g_cloud_plane_light.store(std::clamp(load_tunable('C', 36, 0.0f), 0.0f, 1.0f), std::memory_order_relaxed);
     g_cloud_tops.store(std::clamp(int(load_tunable('C', 37, 2.0f)), 0, 2), std::memory_order_relaxed);
+    g_dynamic_live_clouds.store(load_tunable('C', 38, 0.0f) > 0.0f, std::memory_order_relaxed);
+    g_live_scatter.store(std::clamp(load_tunable('C', 39, 0.5f), 0.0f, 1.0f), std::memory_order_relaxed);
+    g_live_cell_blend.store(std::clamp(load_tunable('C', 40, 0.75f), 0.0f, 1.0f), std::memory_order_relaxed);
+    g_live_historical.store(load_tunable('C', 41, 0.0f) > 0.0f, std::memory_order_relaxed);
+    weather::set_live_weather_params(g_live_scatter.load(std::memory_order_relaxed),
+                                     g_live_cell_blend.load(std::memory_order_relaxed),
+                                     g_live_historical.load(std::memory_order_relaxed));
+    weather::set_dynamic_clouds(g_dynamic_live_clouds.load(std::memory_order_relaxed));
     g_effective_tunables = g_tunables;
     g_radar_tunables = load_tunables('R');
     g_cloud_tunables = load_tunables<kCloudTunableCount>('C');

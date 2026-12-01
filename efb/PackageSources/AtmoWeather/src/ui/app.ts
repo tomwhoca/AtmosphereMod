@@ -13,7 +13,7 @@ import { Host } from "./host";
 import { hotkeysPage } from "./hotkeysPage";
 import { icon } from "./icons";
 import { PRESET_DEFAULT, sameName, Store } from "./model";
-import { CLOUD_TABS, overviewPage, settingsPage, SKY_TABS } from "./pages";
+import { CLOUD_TABS, LIVE_TABS, overviewPage, settingsPage, SKY_TABS } from "./pages";
 import { presetsPage } from "./presetsPage";
 import { reportSheet, shareSheet, Sheet, whatsNewSheet } from "./sheets";
 import { THEME_CHOICES, UI_CSS } from "./theme";
@@ -41,11 +41,12 @@ const PAGES: PageDef[] = [
   { id: "overview", title: "Overview", short: "Home", sub: "See the mod at a glance" },
   { id: "sky", title: "Sky & Haze", short: "Sky & Haze", sub: "Customize the haze and the sky's colours" },
   { id: "clouds", title: "Clouds", short: "Clouds", sub: "Change the clouds' lighting, shape and weather" },
+  { id: "live", title: "Live Weather", short: "Live Weather", sub: "Experimental dynamic weather built on MSFS 2024 live weather" },
   { id: "presets", title: "Presets", short: "Presets", sub: "Manage, share and discover presets" },
   { id: "keys", title: "Hotkeys", short: "Keys", sub: "Choose your own keys for the mod" },
   { id: "tools", title: "Tools", short: "Tools", sub: "Measure performance, report a bug and more" },
 ];
-const ICON_OF: Record<string, string> = { overview: "overview", sky: "sky", clouds: "clouds",
+const ICON_OF: Record<string, string> = { overview: "overview", sky: "sky", clouds: "clouds", live: "rain",
                                           presets: "presets", keys: "keys", tools: "tools" };
 
 /** How far (px at u = 1) the mouse moves with the button down before it's a drag of the page, not a click. */
@@ -267,6 +268,7 @@ export function mount(root: HTMLElement, host: Host): () => void {
     scroll.appendChild(def.id === "overview" ? overviewPage(ps, store, go, latest)
       : def.id === "sky" ? settingsPage(ps, store, SKY_TABS())
       : def.id === "clouds" ? settingsPage(ps, store, CLOUD_TABS(), true)
+      : def.id === "live" ? settingsPage(ps, store, LIVE_TABS())
       : def.id === "presets" ? presetsPage(ps, store, focusName, community, openShare, jump)
       : def.id === "keys" ? hotkeysPage(ps, store)
       : toolsPage(ps, store, theme, openSheet));

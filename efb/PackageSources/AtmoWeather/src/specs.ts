@@ -22,6 +22,8 @@ export interface SliderSpec {
   metarOnly?: boolean;
   /** Still an experiment: the app marks it with an icon. */
   experimental?: boolean;
+  /** Requires MSFS 2024 Live Weather to be active. */
+  requiresLiveWeather?: boolean;
 }
 
 export interface SwitchSpec {
@@ -33,6 +35,8 @@ export interface SwitchSpec {
   /** Its description, in paragraphs split at line breaks: what happens in reality, then what the setting does. */
   tip: string;
   experimental?: boolean;
+  /** Requires MSFS 2024 Live Weather to be active. */
+  requiresLiveWeather?: boolean;
 }
 
 export type Spec = SliderSpec | SwitchSpec;
@@ -370,6 +374,33 @@ export const TABS: TabSpec[] = [
           + "They're for the eyes only, with no turbulence or other effect on your flight. Live weather only."
           + "\nThunderstorms are a highly experimental feature. For now, they're just an experiment to see what's "
           + "possible in cloud and weather depiction.",
+      },
+    ],
+  },
+  {
+    name: "Live Weather",
+    settings: [
+      {
+        kind: "switch", key: "C38", label: "Dynamic cloud placement", experimental: true, requiresLiveWeather: true,
+        tip: "MSFS 2024's live weather draws its own global cloud field, which often disagrees with local "
+          + "conditions.\nRemoves all of MSFS 2024's live-weather clouds and places clouds dynamically from "
+          + "NOAA GFS 0.25° global forecasts.\nThis is an experimental feature and requires MSFS 2024 Live "
+          + "Weather to be active.",
+      },
+      percent("C39", "Cloud scatter",
+              "Real partial cloud cover can either form solid regional overcast clusters or scatter evenly across the sky.\n"
+              + "At 0 %, partial coverage forms dense regional overcast clusters; at 100 %, clouds break up into "
+              + "evenly scattered cells with no large clusters.",
+              1, { needs: "C38", requiresLiveWeather: true }),
+      percent("C40", "Cell blending",
+              "Grid cells can show rectangular edges if transitions are too sharp.\n"
+              + "Smooths and organically warps boundaries between adjacent weather cells so grid seams disappear.",
+              1, { needs: "C38", requiresLiveWeather: true }),
+      {
+        kind: "switch", key: "C41", label: "24h Historical weather", experimental: true, needs: "C38", requiresLiveWeather: true,
+        tip: "MSFS 2024 has both Current Weather (ignoring the time slider) and 24-Hour Historical Weather.\n"
+          + "Off: always uses current real-world weather. On: follows the sim's UTC date and time (up to 24 hours "
+          + "back) for historical weather.",
       },
     ],
   },
