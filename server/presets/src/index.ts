@@ -7,13 +7,17 @@
 //                                    1-50 (10)
 //   GET  /v1/versions                the versions public presets were made with, the newest first: how many each,
 //                                    and the settings they have
-//   POST /v1/presets                 share one: {name, author, description, version, values} (text/plain JSON);
-//                                    answers {id, key}: the key updates or unshares it, and only it can
-//   POST /v1/presets/:id/update      {key, name, author, description, version, values}: the owner's new version
+//   POST /v1/presets                 share one: {name, author, description, version, values, install?} (text/plain
+//                                    JSON); answers {id, key}: the key updates or unshares it, and only it can;
+//                                    install: the app's random ID (its keyed hash kept as the sharer, which the admin
+//                                    can block; a blocked one's shares and updates are refused, 403)
+//   POST /v1/presets/:id/update      {key, name, author, description, version, values, install?}: the owner's new
+//                                    version
 //   POST /v1/presets/:id/unshare     {key}: out of the list (status unshared; the admin still sees it)
 //   POST /v1/presets/:id/download    count an "Add to my presets"
 //   GET  /v1/admin/presets?status=   (Authorization: Bearer ADMIN_TOKEN) hidden | public | unshared | removed | all
-//   POST /v1/admin/presets/:id       {action: restore | hide | remove | edit, name?, description?}
+//   POST /v1/admin/presets/:id       {action: restore | hide | remove | edit | block | unblock, name?,
+//                                    description?}: block / unblock the installation that shared it
 //
 // No IP address is stored: for the share limit a client is a keyed hash of its address and the day (HMAC with the
 // secret SALT). Bodies are text/plain JSON, so the tablet's browser sends them without a CORS preflight. The lists
@@ -124,7 +128,23 @@ async function bodyOf(req: Request): Promise<unknown> {
 
 interface Row {
   id: string; name: string; author: string; description: string; version: string; vals: string;
-  status: string; created: number; downloads: number; owner_hash: string; updated: number;
+  status: string; created: number; downloads: number; owner_hash: string; updated: number; sharer: string;
+}
+
+/** The app's install ID as the request sends it: 24 of a-z and 0-9, or none (the app of 0.8.0 and older). */
+const INSTALL_ID = /^[a-z0-9]{24}$/;
+/** What a blocked installation is told. */
+const BLOCKED_TEXT = "sharing from this installation is blocked (see Rules for sharing in the mod's README)";
+
+/** The sharer: the install ID's keyed hash, or "" without one. */
+async function sharerOf(env: Env, body: unknown): Promise<string> {
+  const install = body && typeof body === "object" ? (body as Record<string, unknown>).install : undefined;
+  return typeof install === "string" && INSTALL_ID.test(install) ? hmac(env.SALT, `sharer|${install}`) : "";
+}
+
+/** Whether the admin blocked that sharer. */
+async function isBlocked(env: Env, sharer: string): Promise<boolean> {
+  return sharer !== "" && !!(await env.DB.prepare("SELECT 1 AS b FROM blocked WHERE sharer = ?").bind(sharer).first());
 }
 const publicView = (r: Row) => ({
   id: r.id, name: r.name, author: r.author, description: r.description, version: r.version,
@@ -200,6 +220,10 @@ async function share(env: Env, req: Request): Promise<Response> {
     return fail(checked.error);
   }
   const p = checked.preset;
+  const sharer = await sharerOf(env, body);
+  if (await isBlocked(env, sharer)) {
+    return fail(BLOCKED_TEXT, 403);
+  }
   const day = new Date().toISOString().slice(0, 10);
   const client = await clientKey(env, req, day);
   const used = await env.DB.prepare("SELECT count FROM submissions WHERE client = ? AND day = ?").bind(client, day)
@@ -216,10 +240,10 @@ async function share(env: Env, req: Request): Promise<Response> {
   const id = newId();
   const key = randomText(KEY_LENGTH);
   await env.DB.batch([
-    env.DB.prepare("INSERT INTO presets (id, name, author, description, version, vals, vals_hash, created, owner_hash) "
-                   + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    env.DB.prepare("INSERT INTO presets (id, name, author, description, version, vals, vals_hash, created, owner_hash, "
+                   + "sharer) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
       .bind(id, p.name, p.author, p.description, p.version, JSON.stringify(p.values), valsHash, Date.now(),
-            await ownerHash(env, key)),
+            await ownerHash(env, key), sharer),
     env.DB.prepare("INSERT INTO submissions (client, day, count) VALUES (?, ?, 1) "
                    + "ON CONFLICT (client, day) DO UPDATE SET count = count + 1").bind(client, day),
     refreshVersions(env),
@@ -257,6 +281,10 @@ async function update(env: Env, req: Request, id: string): Promise<Response> {
     return fail(checked.error);
   }
   const p = checked.preset;
+  const sharer = await sharerOf(env, body);
+  if (await isBlocked(env, sharer)) {
+    return fail(BLOCKED_TEXT, 403);
+  }
   const day = new Date().toISOString().slice(0, 10);
   const client = await clientKey(env, req, `${day}|update`);
   const used = await env.DB.prepare("SELECT count FROM submissions WHERE client = ? AND day = ?").bind(client, day)
@@ -271,9 +299,11 @@ async function update(env: Env, req: Request, id: string): Promise<Response> {
     return fail(`the same settings are shared already, as "${same.name}"`, 409);
   }
   await env.DB.batch([
+    // (a preset shared from an app without the install ID takes the updating one's)
     env.DB.prepare("UPDATE presets SET name = ?, author = ?, description = ?, version = ?, vals = ?, vals_hash = ?, "
-                   + "updated = ? WHERE id = ?")
-      .bind(p.name, p.author, p.description, p.version, JSON.stringify(p.values), valsHash, Date.now(), id),
+                   + "updated = ?, sharer = CASE WHEN ? != '' THEN ? ELSE sharer END WHERE id = ?")
+      .bind(p.name, p.author, p.description, p.version, JSON.stringify(p.values), valsHash, Date.now(), sharer, sharer,
+            id),
     env.DB.prepare("INSERT INTO submissions (client, day, count) VALUES (?, ?, 1) "
                    + "ON CONFLICT (client, day) DO UPDATE SET count = count + 1").bind(client, day),
     refreshVersions(env),
@@ -320,13 +350,16 @@ function isAdmin(env: Env, req: Request): boolean {
 }
 
 async function adminList(env: Env, status: string): Promise<Response> {
-  const where = status === "all" ? "1 = 1" : "status = ?";
-  let stmt = env.DB.prepare(`SELECT * FROM presets WHERE ${where} ORDER BY created DESC LIMIT 1000`);
-  if (where === "status = ?") {
+  const where = status === "all" ? "1 = 1" : "p.status = ?";
+  let stmt = env.DB.prepare("SELECT p.*, (b.sharer IS NOT NULL) AS is_blocked FROM presets p LEFT JOIN blocked b "
+                            + `ON b.sharer = p.sharer AND p.sharer != '' WHERE ${where} ORDER BY p.created DESC LIMIT 1000`);
+  if (where === "p.status = ?") {
     stmt = stmt.bind(status);
   }
-  const rows = await stmt.all<Row>();
-  return json({ ok: true, presets: rows.results.map((r) => ({ ...publicView(r), status: r.status })) });
+  const rows = await stmt.all<Row & { is_blocked: number }>();
+  // (the sharer as a short tag: presets from one installation show the same; "" from an app without the ID)
+  return json({ ok: true, presets: rows.results.map((r) => ({ ...publicView(r), status: r.status,
+                                                               sharer: r.sharer.slice(0, 8), blocked: !!r.is_blocked })) });
 }
 
 async function adminAct(env: Env, req: Request, id: string): Promise<Response> {
@@ -337,6 +370,23 @@ async function adminAct(env: Env, req: Request, id: string): Promise<Response> {
     return fail("no action");
   }
   const action = b.action;
+  if (action === "block" || action === "unblock") {
+    // (the installation that shared or last updated the preset: README, Rules for sharing)
+    const row = await env.DB.prepare("SELECT sharer FROM presets WHERE id = ?").bind(id).first<{ sharer: string }>();
+    if (!row) {
+      return fail("no such preset", 404);
+    }
+    if (row.sharer === "") {
+      return fail("shared from an app without the install ID (0.8.0 or older): it can't be blocked");
+    }
+    await (action === "block"
+      ? env.DB.prepare("INSERT OR IGNORE INTO blocked (sharer, created, preset_id) VALUES (?, ?, ?)")
+        .bind(row.sharer, Date.now(), id)
+      : env.DB.prepare("DELETE FROM blocked WHERE sharer = ?").bind(row.sharer)).run();
+    const n = await env.DB.prepare("SELECT COUNT(*) AS n FROM presets WHERE sharer = ?").bind(row.sharer)
+      .first<{ n: number }>();
+    return json({ ok: true, blocked: action === "block", sharer: row.sharer.slice(0, 8), presets: n ? n.n : 0 });
+  }
   if (action === "restore" || action === "hide" || action === "remove") {
     const status = action === "restore" ? "public" : action === "hide" ? "hidden" : "removed";
     await env.DB.batch([env.DB.prepare("UPDATE presets SET status = ? WHERE id = ?").bind(status, id),

@@ -225,6 +225,19 @@ check(spec("T16").metarOnly && !spec("T3").metarOnly && spec("T16").toDisplay(1)
           `community: a query's address (${path})`);
     check(pageCount(0, 10) === 1 && pageCount(10, 10) === 1 && pageCount(11, 10) === 2, "community: page count");
     check(SORTS.map((s) => s.by).join() === "new,added,name", "community: the sorts (no ratings)");
+    // the installation's ID (sent with shares and updates; README, Rules for sharing): made once, kept in the host's
+    // stored data, the same on every later call; a damaged one made anew
+    const { installIdOf, INSTALL_ID_KEY } = app.community;
+    const kept = {};
+    const host = { load: (k) => kept[k], save: (k, v) => { kept[k] = v; } };
+    const id1 = installIdOf(host);
+    const id2 = installIdOf(host);
+    const fresh = installIdOf({ load: () => undefined, save: () => {} });
+    kept[INSTALL_ID_KEY] = "not an id";
+    const id3 = installIdOf(host);
+    check(/^[a-z0-9]{24}$/.test(id1) && id2 === id1 && kept[INSTALL_ID_KEY] === id3 && fresh !== id1
+          && /^[a-z0-9]{24}$/.test(id3) && id3 !== "not an id",
+          `community: the installation's ID, made once and kept (${id1}, ${id2}, ${id3})`);
     // the presets shared from this PC: their edit keys, read safely from the stored text
     const { mySharesOf } = app.community;
     const mineRead = mySharesOf(JSON.stringify({

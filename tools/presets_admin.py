@@ -8,6 +8,8 @@ restoring, removing or editing a preset. Uses the admin key in server/presets/.a
     python tools/presets_admin.py restore <id>
     python tools/presets_admin.py remove <id>
     python tools/presets_admin.py edit <id> --name "New name" --description "New text"
+    python tools/presets_admin.py block <id>          # the installation that shared it can't share or update any more
+    python tools/presets_admin.py unblock <id>
     python tools/presets_admin.py --local ...         # against wrangler dev (127.0.0.1:8787, .dev.vars' key)
 """
 import argparse
@@ -87,7 +89,8 @@ def main(argv: list[str]) -> int:
             out(f"{p['name']}  ({p['id']}, {p['status']})  by {p['author']}, v{p['version'] or '?'}, {when(p['created'])}")
             if p["description"]:
                 out(f"  {p['description']}")
-            out(f"  added {p['downloads']}x")
+            out(f"  added {p['downloads']}x; shared from #{p.get('sharer') or '-'}"
+                + (" (BLOCKED)" if p.get("blocked") else ""))
             for k, v in sorted(p["values"].items(), key=lambda kv: (kv[0][0], int(kv[0][1:]))):
                 mark = "" if k in d and abs(d[k] - v) < 1e-6 else f"   (default {d.get(k, '?')})"
                 out(f"  {k:<4} = {v}{mark}")
@@ -96,8 +99,10 @@ def main(argv: list[str]) -> int:
             out("none")
         for p in presets:
             flag = "" if p["status"] == "public" else f" [{p['status']}]"
+            # (the sharer: its installation's tag, the same on all its presets; - from an app without the install ID)
+            who = f"  #{p.get('sharer') or '-'}" + (" BLOCKED" if p.get("blocked") else "")
             out(f"{p['id']}  {when(p['created'])}  {p['name']!r} by {p['author']}{flag}  "
-                f"(v{p['version'] or '?'}, added {p['downloads']}x)")
+                f"(v{p['version'] or '?'}, added {p['downloads']}x){who}")
         return 0
     if a.what in ("restore", "hide", "remove", "edit"):
         if not a.id:
@@ -112,6 +117,13 @@ def main(argv: list[str]) -> int:
                 body["description"] = a.description
         res = call(base, key, "POST", f"/v1/admin/presets/{a.id}", body)
         out(f"{a.id}: {res.get('status', 'edited')}")
+        return 0
+    if a.what in ("block", "unblock"):
+        if not a.id:
+            raise SystemExit(f"{a.what}: which preset? (its id: the installation that shared it is blocked)")
+        res = call(base, key, "POST", f"/v1/admin/presets/{a.id}", {"action": a.what})
+        out(f"#{res['sharer']} {'blocked' if res['blocked'] else 'unblocked'}: {res['presets']} preset(s) shared from it "
+            "(they stay as they are: remove them separately)")
         return 0
     raise SystemExit(f"unknown: {a.what} (python tools/presets_admin.py --help)")
 

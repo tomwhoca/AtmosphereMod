@@ -56,6 +56,15 @@ out.www = bad({ author: "www.spam" }).error;
 out.fsto = bad({ author: "tom (flightsim.to)" }).ok;
 out.word = bad({ name: "Fuck clouds" }).error;
 out.scunthorpe = bad({ description: "Scunthorpe sunset, shitake-free" }).ok;
+// (2 Dec 2026: a preset 'nigga1' by 'nigga', its description a slur too, went public)
+out.slurs = ["nigga1", "n1gga", "n.i.g.g.a", "N I G G A", "niggaaaa", "my niggas", "xNIGGERx", "nіgga",
+             "nïgga", "Sieg Heil", "white power", "1488 crew", "sh1t sky", "Paki", "KKK", "spics", "nazis"]
+  .filter((t) => bad({ name: t }).ok || bad({ author: t }).ok || bad({ description: t }).ok);
+out.slurFields = [bad({ name: "nigga1" }).error, bad({ author: "nigga" }).error, bad({ description: "niggers" }).error];
+out.innocent = ["Niger sky", "Nigeria haze", "Nigar", "Cielo Negro", "snigger", "Pakistan dust", "Nazionale",
+                "spice", "Maine Coon", "heil gelandet", "en retard", "Kike", "a chink of light", "Hitchin evening",
+                "Stefano Simulaçao de Voo", "Gülle", "Raccoon", "assessment"]
+  .filter((t) => !bad({ description: t }).ok);
 out.control = bad({ description: "two\nlines" }).error;
 out.long = bad({ description: "x".repeat(301) }).error;
 out.badName = bad({ name: "a/b" }).error;
@@ -80,6 +89,12 @@ console.log(JSON.stringify(out));
     check(res["fsto"], "rules: a flightsim.to name is not a link")
     check(res["word"] == "name: please choose other words", "rules: blocked words")
     check(res["scunthorpe"], "rules: whole words only (Scunthorpe, shitake)")
+    check(res["slurs"] == [], f"rules: slurs and hate terms refused, also with digits, gaps, case, repeats, look-alike "
+                              f"letters and accents (passed: {res['slurs']})")
+    check(res["slurFields"] == ["name: please choose other words", "author: please choose other words",
+                                "description: please choose other words"], f"rules: in every text ({res['slurFields']})")
+    check(res["innocent"] == [], f"rules: ordinary words and names that hold or look like one pass "
+                                 f"(refused: {res['innocent']})")
     check(res["control"] == "description: plain text only", "rules: no line breaks or control characters")
     check(res["long"] == "description: at most 300 characters", "rules: description length")
     check(res["badName"].startswith("name:"), "rules: the add-on's name rules")
@@ -229,6 +244,44 @@ def api_tests() -> None:
         call("POST", f"/v1/presets/{pid}/download")
         gone = next(x for x in call("GET", "/v1/admin/presets?status=removed", token=token)[1]["presets"] if x["id"] == pid)
         check(gone["downloads"] == 1, f"api: a removed one isn't counted as added ({gone['downloads']})")
+        # blocking a sharer (README, Rules for sharing): the installation's ID (its keyed hash) with each preset
+        inst_a, inst_b = "a" * 23 + "1", "b" * 23 + "2"
+        vals_b = lambda k: {**values, "C16": 0.5 + k / 100}  # noqa: E731
+        st, res, _ = call("POST", "/v1/presets", {"name": "Troll", "author": "t", "version": "0.8.0", "values": vals_b(1),
+                                                  "install": inst_a}, ip="7.7.7.1")
+        troll, troll_key = res.get("id"), res.get("key")
+        st2, res2, _ = call("POST", "/v1/presets", {"name": "Fair", "author": "f", "version": "0.8.0", "values": vals_b(2),
+                                                    "install": inst_b}, ip="7.7.7.2")
+        old_app = call("POST", "/v1/presets", {"name": "Old app", "author": "o", "version": "0.8.0",
+                                               "values": vals_b(3)}, ip="7.7.7.3")[1].get("id")
+        listed = {x["id"]: x for x in call("GET", "/v1/admin/presets", token=token)[1]["presets"]}
+        check(st == 200 and st2 == 200 and len(listed[troll]["sharer"]) == 8
+              and listed[troll]["sharer"] != listed[res2["id"]]["sharer"] and listed[old_app]["sharer"] == ""
+              and not listed[troll]["blocked"], "api: each preset's sharer (a tag of its install ID's hash; none from "
+                                                "an old app), shown to the admin")
+        check(all("sharer" not in x and "install" not in x for x in call("GET", "/v1/presets")[1]["presets"]),
+              "api: the public list shows no sharer")
+        st, res, _ = call("POST", f"/v1/admin/presets/{troll}", {"action": "block"}, token=token)
+        check(st == 200 and res["blocked"] and res["presets"] == 1, f"api: the admin blocks a preset's sharer ({res})")
+        st, res, _ = call("POST", "/v1/presets", {"name": "Again", "author": "t", "version": "0.8.0", "values": vals_b(4),
+                                                  "install": inst_a}, ip="7.7.7.4")
+        check(st == 403 and "blocked" in res["error"], f"api: a blocked installation can't share ({st} {res})")
+        st, res, _ = call("POST", f"/v1/presets/{troll}/update", {"key": troll_key, "name": "Troll 2", "author": "t",
+                                                                   "version": "0.8.0", "values": vals_b(5),
+                                                                   "install": inst_a}, ip="7.7.7.4")
+        check(st == 403, f"api: ... nor update ({st} {res})")
+        check(call("POST", "/v1/presets", {"name": "Fair 2", "author": "f", "version": "0.8.0", "values": vals_b(6),
+                                           "install": inst_b}, ip="7.7.7.5")[0] == 200,
+              "api: another installation shares as before")
+        check(call("POST", f"/v1/admin/presets/{troll}", {"action": "block"}, token=token)[0] == 200
+              and call("POST", f"/v1/admin/presets/{old_app}", {"action": "block"}, token=token)[0] == 400,
+              "api: blocking twice is fine; a preset from an old app (no ID) can't be blocked")
+        listed = {x["id"]: x for x in call("GET", "/v1/admin/presets", token=token)[1]["presets"]}
+        check(listed[troll]["blocked"] and not listed[res2["id"]]["blocked"], "api: the admin list marks the blocked")
+        st, res, _ = call("POST", f"/v1/admin/presets/{troll}", {"action": "unblock"}, token=token)
+        check(st == 200 and not res["blocked"] and call("POST", "/v1/presets", {
+            "name": "Back", "author": "t", "version": "0.8.0", "values": vals_b(7), "install": inst_a}, ip="7.7.7.6")[0] == 200,
+              "api: unblocked, it shares again")
         check(call("GET", "/v1/nothing")[0] == 404 and call("POST", "/v1/presets", None)[0] == 400, "api: errors")
     finally:
         dev.terminate()

@@ -910,7 +910,25 @@ Presets other pilots share, at the end of the Presets page (Home's
   **Unshare**. Sharing that preset again offers to update the shared one
   instead; it keeps its place in the list and how often it was added. Another
   PC can't change it ([Privacy](#privacy)).
-- I remove presets that don't belong there.
+
+#### Rules for sharing
+
+By sharing a preset, you agree to these rules:
+
+- **It's public.** Its name, the author, the description and its settings are
+  there for anyone to see and add.
+- **Share your own work.** If your preset builds on someone else's, say so in
+  the description. Don't use another creator's name or brand as your own.
+- **Keep it friendly.** No insults, slurs, hate, sexual content or
+  advertising in names, authors and descriptions, and no links. The server
+  refuses some words outright.
+- **I look after the list.** I check the shared presets regularly. I may
+  edit, hide or remove any preset, or merge a copy into its original, without
+  notice.
+- **Breaking the rules** can mean you can't share presets any more.
+
+See something that doesn't belong there? Open an issue on the
+[issues page](https://github.com/tomwhoca/AtmosphereMod/issues).
 
 ### Hotkeys
 
@@ -994,6 +1012,11 @@ where:
     app keeps it with its own data in the sim; the server keeps only a hash of
     it. On another PC, or if the sim's stored data is lost, the key is gone,
     and that preset can't be changed from the app any more.
+  - Sharing or updating also sends a random ID the app makes once for your
+    installation and keeps with its data in the sim (through the mod's updates).
+    The server keeps only a hash of it with your presets, so someone who breaks
+    the [Rules for sharing](#rules-for-sharing) can be stopped from sharing. It
+    says nothing about you or your PC.
 - **Performance report.** Only when you tap **Send**. The report goes to a
   Google Sheet I keep for these reports, through a small Google Apps Script
   ([tools/perf_report_sheet.gs](tools/perf_report_sheet.gs)). Google gets your

@@ -2,7 +2,7 @@
 // (from Tools: measure, review what will be sent with the user's answers, send) and sharing a preset in Community
 // Presets (from Presets). Their logic: src/whatsnew.ts, src/report.ts and src/community.ts.
 
-import { changesFromDefault, CommunityApi, MY_SHARES_KEY, MyShare, mySharesOf } from "../community";
+import { changesFromDefault, CommunityApi, installIdOf, MY_SHARES_KEY, MyShare, mySharesOf } from "../community";
 import { NAME_RULE, PRESET_NAME_MAX, presetChar, presetName } from "../presets";
 import { IMPRESSION, LIMITED_BY, PHASE_TEXT, PerfReportModel, Step, STUTTERS, WEATHER } from "../report";
 import { PREVIOUS, WHATS_NEW } from "../whatsnew";
@@ -199,7 +199,7 @@ export function shareSheet(scope: Scope, store: Store, preset: string, api: Comm
     store.host.save(AUTHOR_KEY, author.get().trim());
     step.set("sending");
     const body = { name: n, author: author.get().trim(), description: description.get().trim(),
-                   version: store.host.version, values: values || {} };
+                   version: store.host.version, values: values || {}, install: installIdOf(store.host) };
     const s = chosen();
     const kept = (id: string, key: string): MyShare => ({ id, key, name: n, author: body.author,
                                                           description: body.description, local: preset, at: Date.now() });

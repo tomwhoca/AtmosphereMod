@@ -68,6 +68,31 @@ export interface NewPreset {
   description: string;
   version: string;
   values: Record<string, number>;
+  /** This installation's random ID (installIdOf). */
+  install?: string;
+}
+
+/** Where the app keeps its installation's random ID: the host's stored data, like the shares' edit keys, so it lasts
+ * through the mod's updates and reinstalls (a new one only on another PC or if the sim's stored data is lost). Sent
+ * with shares and updates; the server keeps only a keyed hash of it with the presets, so the admin can stop an
+ * installation that breaks the Rules for sharing (README) from sharing. */
+export const INSTALL_ID_KEY = "atmo-ui-install";
+const INSTALL_ID = /^[a-z0-9]{24}$/;
+
+/** The installation's ID: the one kept, else a new random one, kept from now on. */
+export function installIdOf(host: { load(key: string): string | undefined; save(key: string, value: string): void })
+    : string {
+  const kept = host.load(INSTALL_ID_KEY);
+  if (kept !== undefined && INSTALL_ID.test(kept)) {
+    return kept;
+  }
+  const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
+  const c = (globalThis as { crypto?: { getRandomValues?: (a: Uint8Array) => Uint8Array } }).crypto;
+  const bytes = c && c.getRandomValues ? c.getRandomValues(new Uint8Array(24))
+    : Uint8Array.from({ length: 24 }, () => Math.floor(Math.random() * 256));
+  const id = Array.from(bytes, (b) => alphabet[b % alphabet.length]).join("");
+  host.save(INSTALL_ID_KEY, id);
+  return id;
 }
 
 /** A request's answer: its value, or the server's words (and its status: 403 not the owner, 404 gone). */
