@@ -43,6 +43,7 @@
 #include "hotkeys.h"
 #include "ozone_climatology.h"
 #include "perf_report.h"
+#include "screen_shot.h"
 #include "settings_bridge.h"
 #include "weather_feed.h"
 
@@ -629,6 +630,7 @@ std::ofstream g_graphics_log;  // graphics.tsv: every graphics pipeline's pixel 
 resource g_debug_buffer = {};
 resource_view g_debug_view = {};
 resource g_readback = {};
+screen_shot::Grabber g_screen_grabber;  // a capture's screenshot: the back buffer copied with each g_readback copy
 resource g_anchor_upload = {};  // kAnchorUploadSlots station tables, upload heap
 device *g_debug_device = nullptr;  // the debug resources belong to it (the game's device)
 // The cloud tunables' ring (upload heap, mapped while it exists) and the GPU address of the slot written last:
@@ -2486,6 +2488,24 @@ void write_capture(const uint8_t *data)
     event(reshade::log::level::info, "capture " + std::to_string(g_capture_id) + " written: " + path.string());
 }
 
+// The capture's screenshot as <id>_screen.jpg (screen_shot.h): the back buffer copied with the debug buffer whose
+// data write_capture has just written, so the same frame; the JPEG on a thread of its own.
+void save_capture_screen(device *dev)
+{
+    screen_shot::Image image = g_screen_grabber.read(dev);
+    const std::string id = std::to_string(g_capture_id);
+    if (image.empty())
+    {
+        event(reshade::log::level::warning, "capture " + id + ": no screenshot (" + image.why + ")");
+        return;
+    }
+    const fs::path path = g_data_dir / "logs" / "captures" / (id + "_screen.jpg");
+    screen_shot::save_jpeg_async(std::move(image), path, [id](bool ok, const std::string &what) {
+        event(ok ? reshade::log::level::info : reshade::log::level::warning,
+              "capture " + id + (ok ? ": screenshot " : ": screenshot not saved: ") + what);
+    });
+}
+
 // Runs once per present while armed: read back the previous copy (once it is
 // old enough), finish if it carries this capture's stamp, otherwise copy again.
 void advance_capture(effect_runtime *runtime, uint64_t frame)
@@ -2522,6 +2542,7 @@ void advance_capture(effect_runtime *runtime, uint64_t frame)
         }
         if (ok)
         {
+            save_capture_screen(dev);
             g_capture = Capture::idle;
             return;
         }
@@ -2547,6 +2568,7 @@ void advance_capture(effect_runtime *runtime, uint64_t frame)
     cmd->barrier(g_debug_buffer, resource_usage::unordered_access, resource_usage::copy_source);
     cmd->copy_buffer_region(g_debug_buffer, 0, g_readback, 0, kDebugBufferSize);
     cmd->barrier(g_debug_buffer, resource_usage::copy_source, resource_usage::unordered_access);
+    g_screen_grabber.copy(runtime, cmd);  // (the same frame's picture, read only if this copy is the one written)
     queue->flush_immediate_command_list();
     g_capture_copied_at = frame;
     g_capture_copy_pending = true;
@@ -3194,6 +3216,7 @@ void on_destroy_device(device *dev)
         dev->destroy_resource(std::exchange(g_debug_buffer, resource{}));
     if (g_readback.handle != 0)
         dev->destroy_resource(std::exchange(g_readback, resource{}));
+    g_screen_grabber.release(dev);
     if (g_anchor_upload.handle != 0)
         dev->destroy_resource(std::exchange(g_anchor_upload, resource{}));
     if (g_timer_heap != nullptr)
@@ -4947,5 +4970,6 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon_module, HMODULE 
 {
     weather::stop();
     join_full_thread();
+    screen_shot::join();
     reshade::unregister_addon(addon_module, reshade_module);
 }
