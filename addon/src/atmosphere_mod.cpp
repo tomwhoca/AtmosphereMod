@@ -43,6 +43,7 @@
 #include "hotkeys.h"
 #include "ozone_climatology.h"
 #include "perf_report.h"
+#include "screen_shot.h"
 #include "settings_bridge.h"
 #include "weather_feed.h"
 
@@ -139,7 +140,8 @@ static_assert(cloud_constants::kTunables == kCloudTunableCount);
 static_assert(cloud_constants::kCbufferBytes <= kCloudSettingsSlotBytes &&
               (kCloudTunableCount + cloud_constants::kCount) * 4 <= cloud_constants::kCbufferBytes);
 constexpr uint32_t kDebugMagic = 0x4F4D5441;  // 'ATMO'
-constexpr uint32_t kDebugBufferSize = 20 * 1024 * 1024;  // bits 6 and 7 below: the weather volume, cloud types
+// (bits 6, 7 and 12 below: the weather volume, the cloud types, the in-cloud fog's field)
+constexpr uint32_t kDebugBufferSize = 24 * 1024 * 1024;
 // Regions: uint4(stamp, register count, 0, 0) then float4 registers.
 constexpr uint32_t kDebugRegionSkyAtmosphere = 16;  // ch_transmittance_lut, 13 registers
 constexpr uint32_t kDebugRegionCamera = 256;        // ch_camera_volume, 16 registers
@@ -254,6 +256,54 @@ constexpr uint32_t kCloudTypesBytes = 16 + 4 * 128 * 128 * 32;
 constexpr uint32_t kCloudAnvilBytes = 2 * 8 * 128 * 128;
 static_assert(kCloudGenRegion + kCloudGenBytes <= kCloudTypesRegion);
 static_assert(kCloudTypesRegion + kCloudTypesBytes + kCloudAnvilBytes <= kDebugBufferSize);
+// The light list's capture (patch_dxil.py LIGHT_LIST_REGION; developer builds, with bit 7): the sim's local lights
+// as cs_ApplyLights reads them (CBufferLightList_Z), uint4 (stamp, count, registers, 0), then every register from
+// +256, written raw to <id>_lights.f32 for tools/light_list_view.py.
+constexpr uint32_t kLightListRegion = 0x1250000, kLightListBytes = 256 + 64528;
+static_assert(kCloudTypesRegion + kCloudTypesBytes + kCloudAnvilBytes <= kLightListRegion);
+static_assert(kLightListRegion + kLightListBytes <= 0x1300000);  // (patch_dxil.py CAMVOL_TINT_REGION's, every frame)
+// The aircraft lights in cloud (patch_dxil.py LAMP_*, FOG_PROFILE_*; g_own_lights): every frame cs_ApplyLights copies
+// the sim's lights the mod stands in for to kLampRawRegion (a header of 32 bytes, then up to 192 + 1 records of 64),
+// the mod's tracer (below) writes the 32 most important of them for the clouds' merge to kLampRegion (a header of 64
+// bytes, records of 80), the cloud renderer its fog profile (160 x 90 cells of 32 bytes, between the weather volume
+// and the cloud types). Captures write them as <id>_lamps_raw.f32, <id>_lamps.f32 and <id>_fog_profile.f32.
+constexpr uint32_t kLampRegion = 0x1260000, kLampBytes = 64 + 32 * 80;
+constexpr uint32_t kLampRawRegion = 0x1241000, kLampRawBytes = 32 + 193 * 64;
+static_assert(kCloudTypesRegion + kCloudTypesBytes + kCloudAnvilBytes <= kLampRawRegion &&
+              kLampRawRegion + kLampRawBytes <= kLightListRegion);
+static_assert(kLightListRegion + kLightListBytes <= kLampRegion && kLampRegion + kLampBytes <= 0x1300000);
+// ... and the cloud's wisps in their beams (patch_dxil.py LAMP_TEX_*): the tracer writes its texture's volume here
+// once (32^3 texels of 8 bytes, between the fog profile and the cloud types).
+constexpr uint32_t kLampTexRegion = 0xF80000, kLampTexBytes = 8 * 32 * 32 * 32;
+constexpr uint32_t kFogProfileRegion = 0xF00000, kFogProfileBytes = 160 * 90 * 32;
+static_assert(kCloudGenRegion + kCloudGenBytes <= kFogProfileRegion &&
+              kFogProfileRegion + kFogProfileBytes <= kLampTexRegion && kLampTexRegion + kLampTexBytes <= kCloudTypesRegion);
+// The in-cloud fog's field (patch_dxil.py FOG_FIELD_*): 64 x 32 x 64 lattice points of 16 bytes around the camera,
+// after the camera volume's tints; the cloud renderer fills and reads it while compute DebugCapture has kFogFieldBit
+// (this buffer holds it: shaders under an older add-on's 20 MB keep the fog's earlier fade). Captures write it as
+// <id>_fog_field.bin.
+constexpr uint32_t kFogFieldRegion = 0x1400000, kFogFieldBytes = 64 * 32 * 64 * 16;
+static_assert(0x1300000 + 32 * 32 * 64 * 16 <= kFogFieldRegion && kFogFieldRegion + kFogFieldBytes <= kDebugBufferSize);
+constexpr uint32_t kFogFieldBit = 1u << 12;   // compute DebugCapture (FOG_FIELD_BIT)
+constexpr uint32_t kLampsOnBit = 1u << 10;    // compute DebugCapture (LAMPS_ON_BIT)
+constexpr uint32_t kOwnLightsBit = 1u << 14;  // graphics DebugCapture (OWN_LIGHTS_BIT)
+// The tracer and the airframe in their light (patch_dxil.py LAMP_SHADOW_*, shaders/src/lamp_shadows.hlsl): right after
+// ch_deferred_shadows, with MSFS's TLAS bound there, the add-on dispatches its own compute shader on the same root
+// signature, one group per lamp; it picks the lamps, probes the airframe about each and writes each lamp's shadow map
+// here for the clouds' merge (<id>_lamp_shadows.bin in captures, tools/lamp_shadow_view.py): 48 x 48 texels of a word
+// a map (1 Dec: on the beams' axes, soft; 49 x 49 footprints of two words until then).
+constexpr uint32_t kLampShadowRegion = 0x1261000, kLampShadowBytes = 256 + 32 * 48 * 48 * 4;
+static_assert(kLampRegion + kLampBytes <= kLampShadowRegion && kLampShadowRegion + kLampShadowBytes <= 0x1300000);
+// ... each map in the frame of the scene's part its lamp sits on (patch_dxil.py LAMP_FRAME_*: it turns and banks with
+// the aircraft), the frames after the lamps' records, 32 bytes a lamp (<id>_lamp_frames.f32 in captures); the tracer's
+// table's stamp carries kLampStampBit (LAMP_STAMP_BIT: this layout; 0x40000 on 30 Nov).
+constexpr uint32_t kLampFrameRegion = kLampRegion + kLampBytes, kLampFrameBytes = 32 * 32;
+static_assert(kLampFrameRegion + kLampFrameBytes <= kLampShadowRegion);
+constexpr uint32_t kLampStampBit = 0x80000;
+constexpr uint32_t kLampShadowGroups = 32;
+// The mod's own lights need the TLAS (the user, 25 Nov: without Raytraced Shadows the sim's own beams): they run
+// while a TLAS was built within this many frames, else the sim's beams draw as stock.
+constexpr uint64_t kOwnLightsTlasFrames = 30;
 
 // Registers the radar replacement dumps into region C, if it is installed.
 // Rows 16-19 are uint4 texture sizes.
@@ -359,6 +409,8 @@ struct TrackedPipeline
     pipeline full = {};
     bool has_full = false;  // the full set has a shader for it (g_full_files)
     int pass = -1;  // the performance report's pass (perf::pass_of), timed on its own while measuring
+    // ch_deferred_shadows': the aircraft lights' shadow maps' tracer on its root signature (dispatched after it)
+    pipeline lamp_shadows = {};
 };
 
 struct LayoutParam
@@ -379,8 +431,11 @@ struct PassStamp
 struct __declspec(uuid("7c1f3d52-9a4e-4f0b-8e2d-5b6a1c9d0e47")) CommandListState
 {
     pipeline compute = {};
+    pipeline compute_bound = {};  // ... and what is bound for it (its replacement, the full set's, an A/B side)
+    bool tlas_bound = false;      // push_mod_args bound MSFS's TLAS for the compute pipeline's dispatches
     pipeline graphics = {};  // only when it is a tracked graphics pipeline
     pipeline graphics_any = {};  // any graphics pipeline with a pixel shader, for the capture's draw log
+    bool beam = false;           // ... and it's the sim's light beams (GraphicsShader::beam)
     uint32_t draw_index = 0;     // the draw log's draws on this list
     float viewport_width = 0.0f, viewport_height = 0.0f;  // first viewport, for draw logs
     bool timeable = false;          // a direct or compute list of the game's device (kept over resets)
@@ -407,7 +462,53 @@ struct GraphicsShader
     uint32_t crc = 0;
     std::string entry;
     std::string blend;  // RT0's and RT1's blending and the depth test (describe_output)
+    bool beam = false;  // the sim's light beams (kBeamEntries): see there
 };
+
+// The sim's light beams (landing lights' cones in fog and cloud; additive, drawn before the clouds' merge). The mod's
+// own aircraft lights in cloud replace them while own_lights_active(): C39 (an experiment since 24 Nov, notes/aircraft-
+// lights.md; 0 = the sim's beams as they are) and MSFS's TLAS (Raytraced Shadows): cs_ApplyLights copies the lamps
+// (compute kLampsOnBit), the cloud renderer records its fog profile (the same bit), lamp_shadows.hlsl traces their
+// shadow maps after ch_deferred_shadows, the clouds' merge lights that fog (graphics kOwnLightsBit).
+// The beams themselves: their patched shaders (patch_dxil.py patch_beam_own) leave out, light by light, what the mod
+// stands in for (near exterior lights; farther ones, ortho lights and the rest draw as stock). A beam pipeline without
+// its patched shader (a variant the installer couldn't patch) has every draw skipped while the mod's lights run,
+// as all of them were until 28 Nov: no beam, never two.
+constexpr const char *kBeamEntries[] = {"ph_deferred_omni_volumetric_spot", "ph_deferred_omni_volumetric_disk",
+                                        "ph_deferred_omni_volumetric_point"};
+std::atomic<bool> g_own_lights{false};
+// ... their beams narrowed in the fog (patch_dxil.py LAMP_BEAM_FLOAT): C41, each spot's angles divided by it (1 = the
+// aircraft's own cone; the sim's cones are broad, for lighting the ground). Its square goes to CloudParams float
+// kLampBeamFloat, a spare one after the cloud constants; the lamps' copy reads it.
+std::atomic<float> g_lamp_beam{4.0f};
+constexpr uint32_t kLampBeamFloat = 159;
+// ... and their glow's strength (patch_dxil.py LAMP_GLOW_FLOAT): C42, the copy passes it to the merge
+std::atomic<float> g_lamp_glow{1.0f};  // (1: as Monte Carlo has it)
+constexpr uint32_t kLampGlowFloat = 158;
+// ... and the cloud's wisps in their beams (patch_dxil.py LAMP_TEX_FLOAT): C44, their strength (0 = smooth beams,
+// at most 1), CloudParams float kLampTexFloat (the cloud ambient's row)
+std::atomic<float> g_lamp_tex{0.7f};
+constexpr uint32_t kLampTexFloat = 161;
+static_assert(cloud_constants::kTunables + cloud_constants::kCount <= kLampGlowFloat && kLampGlowFloat < kLampBeamFloat &&
+              kLampBeamFloat < cloud_constants::kCbufferBytes / 4);
+// The clouds' sky light (patch_dxil.py AMBIENT_FLOAT): C43 scales the cloud renderer's ambient (1 = MSFS's, 0 = none;
+// with Mod Clouds on). Written as 1 - C43 into CloudParams float kCloudAmbientFloat, the row after the lamps' floats,
+// so the slot's default 0 is stock.
+std::atomic<float> g_cloud_ambient{1.0f};
+constexpr uint32_t kCloudAmbientFloat = 160;
+static_assert(kLampTexFloat > kCloudAmbientFloat && kLampTexFloat < cloud_constants::kCbufferBytes / 4);
+static_assert(cloud_constants::kTunables + cloud_constants::kCount <= kCloudAmbientFloat &&
+              kCloudAmbientFloat < cloud_constants::kCbufferBytes / 4 && kCloudAmbientFloat != kLampGlowFloat &&
+              kCloudAmbientFloat != kLampBeamFloat);
+// The shadow maps' tracer (lamp_shadows.cso, or lamp_shadows_space<n>.cso for another register space), read at init
+// and on reload; a pipeline of it per ch_deferred_shadows pipeline (TrackedPipeline::lamp_shadows).
+std::vector<uint8_t> g_lamp_shadow_code;  // guarded by g_mutex
+// The in-cloud fog as it was before 24 Nov (switched on over 25-75 m inside a cloud), for comparison: C40 > 0
+// (developers; compute DebugCapture bit 11, patch_dxil.py NEAR_FOG_OLD_BIT).
+constexpr uint32_t kNearFogOldBit = 1u << 11;
+std::atomic<bool> g_old_fog{false};
+// C40 < 0 (developers): the in-cloud fog without its field (as on 24 Nov), to compare and to measure.
+std::atomic<bool> g_fog_field_off{false};
 
 std::shared_mutex g_mutex;  // guards the containers below
 std::unordered_map<uint32_t, std::string> g_names;                  // crc -> entry
@@ -529,6 +630,7 @@ std::ofstream g_graphics_log;  // graphics.tsv: every graphics pipeline's pixel 
 resource g_debug_buffer = {};
 resource_view g_debug_view = {};
 resource g_readback = {};
+screen_shot::Grabber g_screen_grabber;  // a capture's screenshot: the back buffer copied with each g_readback copy
 resource g_anchor_upload = {};  // kAnchorUploadSlots station tables, upload heap
 device *g_debug_device = nullptr;  // the debug resources belong to it (the game's device)
 // The cloud tunables' ring (upload heap, mapped while it exists) and the GPU address of the slot written last:
@@ -540,6 +642,10 @@ uint64_t g_cloud_settings_base = 0;
 std::atomic<uint64_t> g_cloud_settings_va{0};
 uint64_t g_cloud_settings_writes = 0;  // (present thread)
 std::array<float, kCloudTunableCount> g_cloud_settings_written = {};
+float g_cloud_settings_beam = 0.0f;  // (kLampBeamFloat's C41 as last written)
+float g_cloud_settings_glow = 0.0f;  // (kLampGlowFloat's C42 as last written)
+float g_cloud_settings_tex = 0.0f;   // (kLampTexFloat's C44 as last written)
+float g_cloud_settings_ambient = 1.0f;  // (kCloudAmbientFloat's C43 as last written)
 std::array<uint8_t, weather::kAnchorTableBytes> g_anchor_uploaded = {};
 uint64_t g_anchor_uploaded_at = 0;
 uint32_t g_anchor_uploads = 0;
@@ -566,6 +672,14 @@ std::ofstream g_rate_log;  // dispatch_rates.log
 
 std::atomic<bool> g_enabled{true};
 std::atomic<uint64_t> g_frame{0};
+
+// The mod's own aircraft lights in cloud run: C39, the debug buffer, and MSFS building its TLAS (kOwnLightsTlasFrames).
+bool own_lights_active()
+{
+    return g_own_lights.load(std::memory_order_relaxed) && g_debug_view.handle != 0 &&
+           g_tlas_va.load(std::memory_order_relaxed) != 0 &&
+           g_frame.load(std::memory_order_relaxed) - g_tlas_frame.load(std::memory_order_relaxed) <= kOwnLightsTlasFrames;
+}
 // On capture, the draws of the next whole frame, in recording order per
 // command list, and the order the command lists ran in: captures/<id>_draws.tsv
 // (what the game draws after its clouds, and how it blends it).
@@ -627,6 +741,7 @@ resource g_ab_readback = {};
 std::atomic<uint32_t> g_ab_next{0};       // timestamps used
 std::atomic<bool> g_ab_scouting{false};
 std::atomic<bool> g_ab_on{false};
+std::atomic<bool> g_ab_serial{false};  // the test's request: each timed dispatch between UAV barriers
 struct AbStamp
 {
     uint64_t frame;
@@ -923,6 +1038,24 @@ pipeline create_graphics_replacement(device *dev, pipeline_layout layout, uint32
     return result;
 }
 
+// The shadow maps' tracer's file for the mod's register space.
+fs::path lamp_shadow_file()
+{
+    return g_data_dir / "shaders" /
+           (g_mod_space == 50 ? std::string("lamp_shadows.cso") : "lamp_shadows_space" + std::to_string(g_mod_space) + ".cso");
+}
+
+// The tracer on a ch_deferred_shadows pipeline's root signature (none without its file).
+pipeline make_lamp_shadows(device *dev, pipeline_layout layout)
+{
+    std::vector<uint8_t> code;
+    {
+        const std::shared_lock lock(g_mutex);
+        code = g_lamp_shadow_code;
+    }
+    return code.empty() ? pipeline{} : create_replacement(dev, layout, code, 0);
+}
+
 std::string entry_name(uint32_t crc)
 {
     const std::shared_lock lock(g_mutex);
@@ -1059,6 +1192,8 @@ void record_graphics(pipeline pipe, uint32_t crc, uint32_t count, const pipeline
         const std::unique_lock lock(g_mutex);
         if (const auto it = g_names.find(crc); it != g_names.end())
             ps.entry = it->second;
+        ps.beam = std::any_of(std::begin(kBeamEntries), std::end(kBeamEntries),
+                              [&ps](const char *entry) { return ps.entry == entry; });
         if (!g_graphics.try_emplace(pipe.handle, ps).second)
             return;  // (init_pipeline repeats for the same handle)
     }
@@ -1262,6 +1397,7 @@ void reload(device *dev)
     std::unordered_map<uint32_t, fs::path> lazy;
     auto fresh = load_replacements(lazy);
     auto full_files = load_full_files();
+    auto lamp_shadow_code = read_file(lamp_shadow_file());
     const auto tunables = load_tunables();
     const auto radar_tunables = load_tunables('R');
     const auto cloud_tunables = load_tunables<kCloudTunableCount>('C');
@@ -1271,12 +1407,20 @@ void reload(device *dev)
     g_cloud_tilt_view.store(load_tunable('T', 17, 0.0f) > 0.0f, std::memory_order_relaxed);
     g_cloud_plane_light.store(std::clamp(load_tunable('C', 36, 0.0f), 0.0f, 1.0f), std::memory_order_relaxed);
     g_cloud_tops.store(std::clamp(int(load_tunable('C', 37, 2.0f)), 0, 2), std::memory_order_relaxed);
+    g_own_lights.store(load_tunable('C', 39, 0.0f) > 0.0f, std::memory_order_relaxed);  // (aircraft lights in cloud)
+    g_lamp_beam.store(std::clamp(load_tunable('C', 41, 4.0f), 1.0f, 20.0f), std::memory_order_relaxed);  // (their beams)
+    g_lamp_glow.store(std::clamp(load_tunable('C', 42, 1.0f), 0.0f, 100.0f), std::memory_order_relaxed);  // (their glow)
+    g_lamp_tex.store(std::clamp(load_tunable('C', 44, 0.7f), 0.0f, 2.0f), std::memory_order_relaxed);  // (the wisps)
+    g_cloud_ambient.store(std::clamp(load_tunable('C', 43, 1.0f), 0.0f, 4.0f), std::memory_order_relaxed);  // (sky light)
+    g_old_fog.store(load_tunable('C', 40, 0.0f) > 0.0f, std::memory_order_relaxed);     // (the earlier in-cloud fog)
+    g_fog_field_off.store(load_tunable('C', 40, 0.0f) < 0.0f, std::memory_order_relaxed);  // (... or without its field)
     struct Job
     {
         uint64_t handle;
         uint32_t crc;
         pipeline_layout layout;
         device *dev;
+        bool shadows;  // ch_deferred_shadows with the TLAS's slot: the shadow maps' tracer too
     };
     std::vector<Job> jobs;
     size_t graphics = 0;
@@ -1285,6 +1429,7 @@ void reload(device *dev)
         g_replacements = fresh;
         g_lazy_replacements = std::move(lazy);
         g_full_files = std::move(full_files);
+        g_lamp_shadow_code = std::move(lamp_shadow_code);
         for (auto &[handle, info] : g_pipelines)  // (made again from the new files when next needed)
         {
             retire(info.dev != nullptr ? info.dev : dev, std::exchange(info.full, pipeline{}));
@@ -1299,7 +1444,8 @@ void reload(device *dev)
             if (info.graphics)
                 graphics += info.replacement.handle != 0;  // rebuilt only at creation
             else if (info.replacement.handle != 0 || fresh.contains(info.crc))
-                jobs.push_back({ handle, info.crc, info.layout, info.dev != nullptr ? info.dev : dev });
+                jobs.push_back({ handle, info.crc, info.layout, info.dev != nullptr ? info.dev : dev,
+                                 info.entry == "ch_deferred_shadows" && info.tlas_param != UINT32_MAX });
         }
     }
 
@@ -1319,6 +1465,7 @@ void reload(device *dev)
             else
                 ++skipped;
         }
+        const pipeline tracer = job.shadows && replacement.handle != 0 ? make_lamp_shadows(job.dev, job.layout) : pipeline{};
 
         const std::unique_lock lock(g_mutex);
         const auto info = g_pipelines.find(job.handle);
@@ -1332,6 +1479,15 @@ void reload(device *dev)
         if (replacement.handle != 0)
             info->second.shader_index = shader_index_locked(info->second.crc);
         replaced += replacement.handle != 0;
+        if (job.shadows)  // (the shadow maps' tracer, from its file again)
+        {
+            retire(job.dev, info->second.lamp_shadows);
+            info->second.lamp_shadows = tracer;
+        }
+        else
+        {
+            retire(job.dev, tracer);
+        }
     }
     event(reshade::log::level::info, "reloaded " + std::to_string(fresh.size()) + " shader(s) and tunables; " +
           std::to_string(replaced) + " compute pipeline(s) replaced" +
@@ -1622,9 +1778,11 @@ void push_mod_args(command_list *cmd_list, const TrackedPipeline &info, const st
         // the haze rows (the patched ps_deferredRendering reads them then);
         // bits 10-12: the forward pass's blending, for its fog (forward_fog_mode);
         // bit 13: tint what it fogs (C35 > 0, developers; C35 < 0: the mode left
-        // 0, no fog); bits 16-31: the frame, as for compute (the fog record's age)
+        // 0, no fog); bit 14: the aircraft lights in cloud (the merge's light);
+        // bits 16-31: the frame, as for compute (the fog record's age)
         if (can_capture)
             p.debug_capture |= 64 | (g_haze_rows.load(std::memory_order_relaxed) ? kHazeFieldBit : 0) |
+                               (own_lights_active() ? kOwnLightsBit : 0) |
                                ((g_forward_fog_off.load(std::memory_order_relaxed) ? 0 : info.fog_mode) << 10) |
                                (g_fog_tint.load(std::memory_order_relaxed) ? 1u << 13 : 0) |
                                ((uint32_t(g_frame.load(std::memory_order_relaxed)) & 0xFFFF) << 16);
@@ -1664,9 +1822,10 @@ void push_mod_args(command_list *cmd_list, const TrackedPipeline &info, const st
     // time it runs, read by the cloud renderer).
     static_assert(kCloudGenRegion + kCloudGenBytes <= kDebugBufferSize);
     static_assert(kCloudTypesRegion + kCloudTypesBytes <= kDebugBufferSize);
+    // Bit 12: at least 21 MB, for the in-cloud fog's field (the cloud renderer fills and reads it every frame).
     if (g_debug_view.handle != 0)
-        p.debug_capture |=
-            4 | 8 | 16 | 64 | 128 | ((uint32_t(g_frame.load(std::memory_order_relaxed)) & 0xFFFF) << 16);
+        p.debug_capture |= 4 | 8 | 16 | 64 | 128 | (g_fog_field_off.load(std::memory_order_relaxed) ? 0 : kFogFieldBit) |
+                           ((uint32_t(g_frame.load(std::memory_order_relaxed)) & 0xFFFF) << 16);
     // bit 9: the station table has the haze rows (the haze field: patch_dxil.py HAZE_ROWS)
     if (g_debug_view.handle != 0 && g_haze_rows.load(std::memory_order_relaxed))
         p.debug_capture |= kHazeFieldBit;
@@ -1676,8 +1835,15 @@ void push_mod_args(command_list *cmd_list, const TrackedPipeline &info, const st
         p.debug_capture |= 256;
     if (g_cloud_tilt_view.load(std::memory_order_relaxed))
         p.debug_capture |= 1u << 14;
+    // bit 10: the aircraft lights in cloud (cs_ApplyLights copies the lamps, the cloud renderer its fog profile, the
+    // shadow maps' tracer runs)
+    if (own_lights_active())
+        p.debug_capture |= kLampsOnBit;
     if (g_cloud_tops.load(std::memory_order_relaxed) > 0)
         p.debug_capture |= 1u << 15;  // gentle tops
+    // bit 11: the earlier in-cloud fog (C40 > 0, developers' comparison)
+    if (g_old_fog.load(std::memory_order_relaxed))
+        p.debug_capture |= kNearFogOldBit;
     // bit 5: MSFS's TLAS is bound (t0 space50): ch_deferred_shadows traces the
     // aircraft into the shadow window, for Raytraced Shadows
     const uint64_t tlas = g_tlas_va.load(std::memory_order_relaxed);
@@ -1685,6 +1851,8 @@ void push_mod_args(command_list *cmd_list, const TrackedPipeline &info, const st
                            info.entry == "ch_deferred_shadows" &&
                            g_frame.load(std::memory_order_relaxed) - g_tlas_frame.load(std::memory_order_relaxed) <=
                                kTlasFreshFrames;
+    if (auto *state = cmd_list->get_private_data<CommandListState>(); state != nullptr)
+        state->tlas_bound = bind_tlas;
     if (bind_tlas)
     {
         p.debug_capture |= 32;
@@ -2147,6 +2315,86 @@ void write_fog_record(std::ofstream &file, const uint8_t *data)
     }
 }
 
+// The light list's capture (kLightListRegion) as <id>_lights.f32.
+void write_light_list(std::ofstream &file, const uint8_t *data, const fs::path &dir)
+{
+    file << "\nThe sim's light list (cs_ApplyLights' CBufferLightList_Z)";
+    if (!region_present(data, kLightListRegion))
+    {
+        file << ": not captured (a developer build's cs_ApplyLights, run while armed)\n";
+        return;
+    }
+    const auto *h = reinterpret_cast<const uint32_t *>(data + kLightListRegion);
+    const fs::path path = dir / (std::to_string(g_capture_id) + "_lights.f32");
+    std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char *>(data + kLightListRegion), kLightListBytes);
+    char line[256];
+    snprintf(line, sizeof(line), ": %s, %u lights (view with tools/light_list_view.py)\n",
+             path.filename().string().c_str(), h[1]);
+    file << line;
+}
+
+// The in-cloud fog's field as <id>_fog_field.bin (per lattice point float m, then tag + 1 << 25 | count << 20 | sum,
+// then the m of the 8 points of the cube it is the low corner of, a byte each).
+void write_fog_field(std::ofstream &file, const uint8_t *data, const fs::path &dir)
+{
+    const auto *cell = reinterpret_cast<const uint32_t *>(data + kFogFieldRegion);
+    uint32_t written = 0, first = 0, cloudy = 0;
+    for (uint32_t i = 0; i < kFogFieldBytes / 16; ++i)
+    {
+        float m;
+        std::memcpy(&m, &cell[4 * i], sizeof(m));
+        written += (cell[4 * i + 1] >> 25) != 0;
+        first += m < 0.0f;
+        cloudy += m > 0.5f;
+    }
+    if (written == 0)
+    {
+        file << "The in-cloud fog's field: not written (the fog off, C33 <= 0, or no march this frame)\n";
+        return;
+    }
+    const std::string id = std::to_string(g_capture_id);
+    std::ofstream(dir / (id + "_fog_field.bin"), std::ios::binary)
+        .write(reinterpret_cast<const char *>(data + kFogFieldRegion), kFogFieldBytes);
+    char line[256];
+    snprintf(line, sizeof(line), "The in-cloud fog's field: %s_fog_field.bin, %u of %u points written, %u in their "
+             "first samples, %u more than half in cloud\n", id.c_str(), written, kFogFieldBytes / 16, first, cloudy);
+    file << line;
+}
+
+// The aircraft lights in cloud's lamps and fog profile (written every frame while g_own_lights) as <id>_lamps_raw.f32
+// (the copy: every light the mod stands in for), <id>_lamps.f32 (the tracer's: the lamps the merge lights the fog
+// with) and <id>_fog_profile.f32.
+void write_own_lights(std::ofstream &file, const uint8_t *data, const fs::path &dir)
+{
+    const auto *raw = reinterpret_cast<const uint32_t *>(data + kLampRawRegion);
+    const auto *h = reinterpret_cast<const uint32_t *>(data + kLampRegion);
+    if (!(raw[0] & 0x10000))
+    {
+        file << "The aircraft lights in cloud: no lamps written (C39 off, or an older cs_ApplyLights)\n";
+        return;
+    }
+    const std::string id = std::to_string(g_capture_id);
+    std::ofstream(dir / (id + "_lamps_raw.f32"), std::ios::binary)
+        .write(reinterpret_cast<const char *>(data + kLampRawRegion), kLampRawBytes);
+    std::ofstream(dir / (id + "_lamps.f32"), std::ios::binary)
+        .write(reinterpret_cast<const char *>(data + kLampRegion), kLampBytes);
+    std::ofstream(dir / (id + "_lamp_frames.f32"), std::ios::binary)
+        .write(reinterpret_cast<const char *>(data + kLampFrameRegion), kLampFrameBytes);
+    std::ofstream(dir / (id + "_fog_profile.f32"), std::ios::binary)
+        .write(reinterpret_cast<const char *>(data + kFogProfileRegion), kFogProfileBytes);
+    std::ofstream(dir / (id + "_lamp_shadows.bin"), std::ios::binary)
+        .write(reinterpret_cast<const char *>(data + kLampShadowRegion), kLampShadowBytes);
+    const auto *sh = reinterpret_cast<const uint32_t *>(data + kLampShadowRegion);
+    char line[480];
+    snprintf(line, sizeof(line), "The aircraft lights in cloud: %s_lamps_raw.f32, %u candidates, frame %u (now %u); "
+             "%s_lamps.f32, %u lamps, frame %u; %s_fog_profile.f32; %s_lamp_shadows.bin, %s, %u maps of frame %u from "
+             "the copy of frame %u, their frames in %s_lamp_frames.f32 (tools/lamp_shadow_view.py)\n", id.c_str(),
+             raw[1], raw[0] & 0xFFFF, unsigned(g_frame.load(std::memory_order_relaxed) & 0xFFFF), id.c_str(),
+             (h[0] & kLampStampBit) ? h[1] : 0, h[0] & 0xFFFF, id.c_str(), id.c_str(),
+             (sh[0] & 0x10000) ? "traced" : "not traced (no TLAS?)", sh[2], sh[0] & 0xFFFF, sh[1] & 0xFFFF, id.c_str());
+    file << line;
+}
+
 void write_capture(const uint8_t *data)
 {
     const fs::path dir = g_data_dir / "logs" / "captures";
@@ -2234,7 +2482,28 @@ void write_capture(const uint8_t *data)
     write_global_dump(file, data, dir);
     write_fog_record(file, data);
     write_cloud_capture(file, data, dir);
+    write_light_list(file, data, dir);
+    write_own_lights(file, data, dir);
+    write_fog_field(file, data, dir);
     event(reshade::log::level::info, "capture " + std::to_string(g_capture_id) + " written: " + path.string());
+}
+
+// The capture's screenshot as <id>_screen.jpg (screen_shot.h): the back buffer copied with the debug buffer whose
+// data write_capture has just written, so the same frame; the JPEG on a thread of its own.
+void save_capture_screen(device *dev)
+{
+    screen_shot::Image image = g_screen_grabber.read(dev);
+    const std::string id = std::to_string(g_capture_id);
+    if (image.empty())
+    {
+        event(reshade::log::level::warning, "capture " + id + ": no screenshot (" + image.why + ")");
+        return;
+    }
+    const fs::path path = g_data_dir / "logs" / "captures" / (id + "_screen.jpg");
+    screen_shot::save_jpeg_async(std::move(image), path, [id](bool ok, const std::string &what) {
+        event(ok ? reshade::log::level::info : reshade::log::level::warning,
+              "capture " + id + (ok ? ": screenshot " : ": screenshot not saved: ") + what);
+    });
 }
 
 // Runs once per present while armed: read back the previous copy (once it is
@@ -2273,6 +2542,7 @@ void advance_capture(effect_runtime *runtime, uint64_t frame)
         }
         if (ok)
         {
+            save_capture_screen(dev);
             g_capture = Capture::idle;
             return;
         }
@@ -2298,6 +2568,7 @@ void advance_capture(effect_runtime *runtime, uint64_t frame)
     cmd->barrier(g_debug_buffer, resource_usage::unordered_access, resource_usage::copy_source);
     cmd->copy_buffer_region(g_debug_buffer, 0, g_readback, 0, kDebugBufferSize);
     cmd->barrier(g_debug_buffer, resource_usage::copy_source, resource_usage::unordered_access);
+    g_screen_grabber.copy(runtime, cmd);  // (the same frame's picture, read only if this copy is the one written)
     queue->flush_immediate_command_list();
     g_capture_copied_at = frame;
     g_capture_copy_pending = true;
@@ -2506,10 +2777,12 @@ void start_ab(uint64_t frame)
     // (with frame generation two presents a frame; then some to spare)
     g_ab_run.until = frame + 3 * (kAbWarmupFrames + request.frames) + 600;
     g_ab_run.phase = AbRun::Phase::running;
+    g_ab_serial = request.serial;
     g_ab_on = true;
     ab_beep(AbTone::start);
     event(reshade::log::level::info, "A/B " + std::to_string(g_ab_run.id) + ": " + ab_side_name(request.a) +
-          " vs " + request.b + ", " + std::to_string(request.frames) + " frames, taking turns: " + g_ab_run.pipelines);
+          " vs " + request.b + ", " + std::to_string(request.frames) + " frames, taking turns" +
+              (request.serial ? " (each dispatch between UAV barriers)" : "") + ": " + g_ab_run.pipelines);
 }
 
 // The times read back: the result, every timed dispatch to captures/<id>_ab.tsv, and the sets' pipelines retired.
@@ -2785,7 +3058,13 @@ void write_cloud_settings()
         const std::shared_lock lock(g_mutex);
         cloud = g_effective_cloud_tunables;
     }
-    if (g_cloud_settings_writes != 0 && std::memcmp(cloud.data(), g_cloud_settings_written.data(), sizeof(cloud)) == 0)
+    const float beam = g_lamp_beam.load(std::memory_order_relaxed);
+    const float glow = g_lamp_glow.load(std::memory_order_relaxed);
+    const float tex = g_lamp_tex.load(std::memory_order_relaxed);
+    const float ambient = g_cloud_ambient.load(std::memory_order_relaxed);
+    if (g_cloud_settings_writes != 0 && std::memcmp(cloud.data(), g_cloud_settings_written.data(), sizeof(cloud)) == 0 &&
+        beam == g_cloud_settings_beam && glow == g_cloud_settings_glow && tex == g_cloud_settings_tex &&
+        ambient == g_cloud_settings_ambient)
         return;
     const uint64_t offset = (g_cloud_settings_writes % kCloudSettingsSlots) * kCloudSettingsSlotBytes;
     std::array<uint8_t, kCloudSettingsSlotBytes> slot = {};  // (the spare values 0)
@@ -2794,8 +3073,18 @@ void write_cloud_settings()
     std::array<float, cloud_constants::kCount> constants;
     cloud_constants::compute(cloud.data(), constants.data());
     std::memcpy(slot.data() + sizeof(cloud), constants.data(), sizeof(constants));
+    const float beam_n = beam * beam;  // (the lamps' beams: kLampBeamFloat, C41 squared)
+    std::memcpy(slot.data() + 4 * kLampBeamFloat, &beam_n, sizeof(beam_n));
+    std::memcpy(slot.data() + 4 * kLampGlowFloat, &glow, sizeof(glow));  // (their glow's strength, C42)
+    std::memcpy(slot.data() + 4 * kLampTexFloat, &tex, sizeof(tex));     // (the wisps' strength, C44)
+    const float ambient_off = 1.0f - ambient;  // (the clouds' sky light, C43: 0 = stock)
+    std::memcpy(slot.data() + 4 * kCloudAmbientFloat, &ambient_off, sizeof(ambient_off));
     std::memcpy(g_cloud_settings_mapped + offset, slot.data(), slot.size());  // (write-combined memory: written once)
     g_cloud_settings_written = cloud;
+    g_cloud_settings_beam = beam;
+    g_cloud_settings_glow = glow;
+    g_cloud_settings_tex = tex;
+    g_cloud_settings_ambient = ambient;
     ++g_cloud_settings_writes;
     g_cloud_settings_va.store(g_cloud_settings_base + offset, std::memory_order_release);
 }
@@ -2927,6 +3216,7 @@ void on_destroy_device(device *dev)
         dev->destroy_resource(std::exchange(g_debug_buffer, resource{}));
     if (g_readback.handle != 0)
         dev->destroy_resource(std::exchange(g_readback, resource{}));
+    g_screen_grabber.release(dev);
     if (g_anchor_upload.handle != 0)
         dev->destroy_resource(std::exchange(g_anchor_upload, resource{}));
     if (g_timer_heap != nullptr)
@@ -3226,10 +3516,12 @@ void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count, const
         info.replacement = info.graphics
             ? create_graphics_replacement(dev, layout, count, subobjects, pixel_index, code, info.crc)
             : create_replacement(dev, layout, code, compute_crc);
+    if (info.replacement.handle != 0 && info.entry == "ch_deferred_shadows" && info.tlas_param != UINT32_MAX)
+        info.lamp_shadows = make_lamp_shadows(dev, layout);
     if (info.graphics && info.replacement.handle == 0 && !info.watched)
         return;
 
-    const pipeline replacement = info.replacement;
+    const pipeline replacement = info.replacement, tracer = info.lamp_shadows;
     const std::string entry = info.entry;
     {
         const std::unique_lock lock(g_mutex);
@@ -3238,6 +3530,7 @@ void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count, const
         if (!g_pipelines.try_emplace(pipe.handle, std::move(info)).second)
         {
             retire(dev, replacement);  // another thread registered this pipeline first
+            retire(dev, tracer);
             return;
         }
     }
@@ -3248,7 +3541,7 @@ void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count, const
 
 void on_destroy_pipeline(device *dev, pipeline pipe)
 {
-    pipeline replacement = {}, full = {};
+    pipeline replacement = {}, full = {}, tracer = {};
     std::array<pipeline, 2> ab_pipes = {};
     {
         const std::unique_lock lock(g_mutex);
@@ -3259,11 +3552,12 @@ void on_destroy_pipeline(device *dev, pipeline pipe)
         replacement = it->second.replacement;
         full = it->second.full;
         ab_pipes = it->second.ab;
+        tracer = it->second.lamp_shadows;
         g_pipelines.erase(it);
     }
     // The game only destroys a pipeline once the GPU is done with it, and the
-    // replacement (and the full set's, an A/B test's) was only ever used in its place.
-    for (const pipeline p : {replacement, full, ab_pipes[0], ab_pipes[1]})
+    // replacement (and the full set's, an A/B test's, the shadow maps' tracer) was only ever used in its place.
+    for (const pipeline p : {replacement, full, ab_pipes[0], ab_pipes[1], tracer})
         if (p.handle != 0)
             dev->destroy_pipeline(p);
 }
@@ -3295,8 +3589,17 @@ bool ab_timed_dispatch(command_list *cmd_list, uint32_t x, uint32_t y, uint32_t 
     if (timer + 2 > kAbTimers)
         return false;
     auto *native = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd_list->get_native());
+    // (serial: the work before it done first, and its own before the second timestamp: ab::Request::serial)
+    const bool serial = g_ab_serial.load(std::memory_order_relaxed);
+    D3D12_RESOURCE_BARRIER all_uavs = {};
+    all_uavs.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    all_uavs.UAV.pResource = nullptr;
+    if (serial)
+        native->ResourceBarrier(1, &all_uavs);
     native->EndQuery(g_ab_heap, D3D12_QUERY_TYPE_TIMESTAMP, timer);
     native->Dispatch(x, y, z);
+    if (serial)
+        native->ResourceBarrier(1, &all_uavs);
     native->EndQuery(g_ab_heap, D3D12_QUERY_TYPE_TIMESTAMP, timer + 1);
     state->ab_timers.push_back(timer);
     const std::lock_guard lock(g_ab_mutex);
@@ -3327,7 +3630,7 @@ void on_bind_pipeline(command_list *cmd_list, pipeline_stage stages, pipeline pi
     std::array<pipeline, 2> ab_pipes = {};
     uint32_t shader_index = UINT32_MAX, crc = 0;
     bool graphics = true;  // every compute pipeline is tracked, so an unknown one is graphics
-    bool tracked = false, shaded = false, cloud = false, has_full = false;
+    bool tracked = false, shaded = false, cloud = false, has_full = false, beam = false;
     int pass = -1;
     {
         const std::shared_lock lock(g_mutex);
@@ -3344,7 +3647,11 @@ void on_bind_pipeline(command_list *cmd_list, pipeline_stage stages, pipeline pi
             crc = it->second.crc;
             cloud = it->second.cloud_param != UINT32_MAX;
         }
-        shaded = g_graphics.contains(pipe.handle);
+        if (const auto it = g_graphics.find(pipe.handle); it != g_graphics.end())
+        {
+            shaded = true;
+            beam = it->second.beam;
+        }
     }
     auto *state = cmd_list->get_private_data<CommandListState>();
     if (state != nullptr)
@@ -3353,12 +3660,15 @@ void on_bind_pipeline(command_list *cmd_list, pipeline_stage stages, pipeline pi
         {
             state->graphics = tracked ? pipe : pipeline{};
             state->graphics_any = shaded ? pipe : pipeline{};
+            state->beam = beam && replacement.handle == 0;  // (kBeamEntries: its patched shader handles it)
         }
         else
         {
             state->compute = pipe;
+            state->compute_bound = pipe;
             state->ab_side = -1;
             state->pass = pass;
+            state->tlas_bound = false;
         }
     }
     if (!graphics && replacement.handle != 0 && g_ab_scouting.load(std::memory_order_relaxed))
@@ -3400,6 +3710,8 @@ void on_bind_pipeline(command_list *cmd_list, pipeline_stage stages, pipeline pi
             }
         }
         cmd_list->bind_pipeline(stages, replacement);
+        if (!graphics && state != nullptr)
+            state->compute_bound = replacement;
         if (g_counting_mod_shaders.load(std::memory_order_relaxed))
         {
             g_mod_shader_runs.fetch_add(1, std::memory_order_relaxed);
@@ -3580,13 +3892,46 @@ void log_dispatch_draw_log(command_list *cmd_list, const std::string &what)
         g_draw_log.push_back(std::move(line));
 }
 
+// After ch_deferred_shadows (its own dispatch first, unless the A/B test or the report already made it: done), the
+// aircraft lights' shadow maps (lamp_shadows.hlsl), on the native list: one group per lamp, on the same root signature
+// and arguments (the mod's constants, the debug buffer, MSFS's TLAS bound for it), then the pass's pipeline again.
+// Returns whether it ran (ReShade then skips the game's call).
+bool lamp_shadows_after(command_list *cmd_list, uint32_t x, uint32_t y, uint32_t z, bool done)
+{
+    auto *state = cmd_list->get_private_data<CommandListState>();
+    if (state == nullptr || !state->tlas_bound || state->compute.handle == 0 || state->compute_bound.handle == 0 ||
+        !own_lights_active())
+        return false;
+    pipeline tracer = {};
+    {
+        const std::shared_lock lock(g_mutex);
+        if (const auto it = g_pipelines.find(state->compute.handle); it != g_pipelines.end())
+            tracer = it->second.lamp_shadows;
+    }
+    if (tracer.handle == 0 || state->compute_bound.handle == state->compute.handle)
+        return false;  // (no tracer, or the pass runs stock: its root signature has no TLAS then)
+    auto *native = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd_list->get_native());
+    if (!done)
+        native->Dispatch(x, y, z);
+    D3D12_RESOURCE_BARRIER all_uavs = {};
+    all_uavs.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    all_uavs.UAV.pResource = nullptr;
+    native->ResourceBarrier(1, &all_uavs);
+    native->SetPipelineState(reinterpret_cast<ID3D12PipelineState *>(tracer.handle));
+    native->Dispatch(kLampShadowGroups, 1, 1);
+    native->ResourceBarrier(1, &all_uavs);
+    native->SetPipelineState(reinterpret_cast<ID3D12PipelineState *>(state->compute_bound.handle));
+    return true;
+}
+
 bool on_dispatch(command_list *cmd_list, uint32_t x, uint32_t y, uint32_t z)
 {
     start_frame_timing(cmd_list);
     log_dispatch_draw_log(cmd_list, std::to_string(x) + " x " + std::to_string(y) + " x " + std::to_string(z) +
                                         " groups");
     before_dispatch(cmd_list, std::to_string(x) + '\t' + std::to_string(y) + '\t' + std::to_string(z));
-    return ab_timed_dispatch(cmd_list, x, y, z) || pass_timed_dispatch(cmd_list, x, y, z);
+    const bool done = ab_timed_dispatch(cmd_list, x, y, z) || pass_timed_dispatch(cmd_list, x, y, z);
+    return lamp_shadows_after(cmd_list, x, y, z, done) || done;
 }
 
 // Draws with a tracked graphics pipeline bound are logged, and replacements
@@ -3635,11 +3980,22 @@ void before_draw(command_list *cmd_list, const std::string &size)
     }
 }
 
+// Whether to skip this draw: the sim's light beams while the mod's own lights run (the draw log still lists them).
+bool skip_beam(command_list *cmd_list)
+{
+    if (!own_lights_active())
+        return false;
+    const auto *state = cmd_list->get_private_data<CommandListState>();
+    return state != nullptr && state->beam;
+}
+
 bool on_draw(command_list *cmd_list, uint32_t vertices, uint32_t instances, uint32_t, uint32_t)
 {
     start_frame_timing(cmd_list);
     if (draw_log_on())
         log_draw(cmd_list, std::to_string(vertices) + " vertices x" + std::to_string(instances));
+    if (skip_beam(cmd_list))
+        return true;
     if (tracked_graphics_bound(cmd_list))
         before_draw(cmd_list, "draw\t" + std::to_string(vertices) + " vertices\t" + std::to_string(instances) +
                     " instances");
@@ -3651,6 +4007,8 @@ bool on_draw_indexed(command_list *cmd_list, uint32_t indices, uint32_t instance
     start_frame_timing(cmd_list);
     if (draw_log_on())
         log_draw(cmd_list, std::to_string(indices) + " indices x" + std::to_string(instances));
+    if (skip_beam(cmd_list))
+        return true;
     if (tracked_graphics_bound(cmd_list))
         before_draw(cmd_list, "draw_indexed\t" + std::to_string(indices) + " indices\t" +
                     std::to_string(instances) + " instances");
@@ -3670,6 +4028,8 @@ bool on_draw_or_dispatch_indirect(command_list *cmd_list, indirect_command type,
     {
         if (draw_log_on())
             log_draw(cmd_list, "indirect x" + std::to_string(count));
+        if (skip_beam(cmd_list))
+            return true;
         if (tracked_graphics_bound(cmd_list))
             before_draw(cmd_list, "draw_indirect\tx" + std::to_string(count) + '\t');
     }
@@ -4534,6 +4894,10 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
     load_names();
     g_replacements = load_replacements(g_lazy_replacements);
     g_full_files = load_full_files();
+    g_lamp_shadow_code = read_file(lamp_shadow_file());
+    if (g_lamp_shadow_code.empty())
+        event(reshade::log::level::warning, "no " + lamp_shadow_file().filename().string() +
+              ": the aircraft lights in cloud can't see the airframe, they stay the sim's own");
     g_tunables = load_tunables();
     g_ozone_setting = load_tunables<kTunableCount + 1>()[kTunableCount];  // T14
     weather::set_haze_field(load_tunable('T', 15, 1.0f) > 0.0f);
@@ -4541,6 +4905,13 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
     g_cloud_tilt_view.store(load_tunable('T', 17, 0.0f) > 0.0f, std::memory_order_relaxed);
     g_cloud_plane_light.store(std::clamp(load_tunable('C', 36, 0.0f), 0.0f, 1.0f), std::memory_order_relaxed);
     g_cloud_tops.store(std::clamp(int(load_tunable('C', 37, 2.0f)), 0, 2), std::memory_order_relaxed);
+    g_own_lights.store(load_tunable('C', 39, 0.0f) > 0.0f, std::memory_order_relaxed);  // (aircraft lights in cloud)
+    g_lamp_beam.store(std::clamp(load_tunable('C', 41, 4.0f), 1.0f, 20.0f), std::memory_order_relaxed);  // (their beams)
+    g_lamp_glow.store(std::clamp(load_tunable('C', 42, 1.0f), 0.0f, 100.0f), std::memory_order_relaxed);  // (their glow)
+    g_lamp_tex.store(std::clamp(load_tunable('C', 44, 0.7f), 0.0f, 2.0f), std::memory_order_relaxed);  // (the wisps)
+    g_cloud_ambient.store(std::clamp(load_tunable('C', 43, 1.0f), 0.0f, 4.0f), std::memory_order_relaxed);  // (sky light)
+    g_old_fog.store(load_tunable('C', 40, 0.0f) > 0.0f, std::memory_order_relaxed);     // (the earlier in-cloud fog)
+    g_fog_field_off.store(load_tunable('C', 40, 0.0f) < 0.0f, std::memory_order_relaxed);  // (... or without its field)
     g_effective_tunables = g_tunables;
     g_radar_tunables = load_tunables('R');
     g_cloud_tunables = load_tunables<kCloudTunableCount>('C');
@@ -4599,5 +4970,6 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon_module, HMODULE 
 {
     weather::stop();
     join_full_thread();
+    screen_shot::join();
     reshade::unregister_addon(addon_module, reshade_module);
 }

@@ -518,9 +518,10 @@ def eval_cloud_constants(c) -> dict:
     return env
 
 
-def cloud_cbuffer(c):
+def cloud_cbuffer(c, ambient=None):
     """The cloud cbuffer (b1 space50) as the add-on writes it for the tunables c: C0..C35, then the constants
-    (CLOUD_CONSTANTS), as rows of 4 (a numpy array, for the tests' evaluator)."""
+    (CLOUD_CONSTANTS), as rows of 4 (a numpy array, for the tests' evaluator); with ambient (C43), 1 - C43 at
+    AMBIENT_FLOAT (else 0, as an add-on that doesn't write it)."""
     import numpy as np
     out = np.zeros((CLOUD_PARAMS_SIZE // 16, 4))
     flat = out.reshape(-1)
@@ -528,6 +529,8 @@ def cloud_cbuffer(c):
     env = eval_cloud_constants(c)
     for k, name in enumerate(CLOUD_CONSTANTS):
         flat[CLOUD_TUNABLES_SIZE // 4 + k] = env[name]
+    if ambient is not None:
+        flat[AMBIENT_FLOAT] = 1.0 - ambient
     return out
 
 
@@ -2113,6 +2116,44 @@ def apply_cloud_phase(ir: Ir) -> str:
     return f"cloud phase: {len(blends)} blend(s) (back/forward g {lobes_text})"
 
 
+# The clouds' sky light, scaled (C43, the add-on's tunable: 1 MSFS's, 0 none; 26 Nov, notes/cloud-reference.md
+# "Scores with the ambient"). MSFS lights every cloud sample with an ambient
+#   (1/4pi) (4/3) ao G (b E_down + max(E_up, c00) + S' lerp(E_away, E_sun, sat S'))
+# from the SH of ch_sky's environment map at the camera (captures 1142-1149: about as strong as real skylight, and
+# blue). An experiment, to weigh the sky light against the sun's in the clouds' look. apply_cloud_ambient scales the
+# (4/3) G factor, the only multiply by 4/3 in every variant (%1276 in
+# 0xda73240c): the sky light only, not the city light below cloud bases, by k = 1 - sat(C0) (1 - C43). The add-on
+# writes 1 - C43 into CloudParams float AMBIENT_FLOAT, a row after the cloud constants, so 0 (an add-on without it)
+# reads as stock, and so does Mod Clouds off.
+AMBIENT_FLOAT = 160
+FOUR_THIRDS = "0x3FF5555560000000"
+AMBIENT_MUL = re.compile(rf"^\s+({V}) = fmul fast float ({V}), {FOUR_THIRDS}(\s+;.*)?$")
+
+
+def find_cloud_ambient(ir: Ir) -> str:
+    """The ambient's (4/3) G multiply in the stock IR."""
+    sites = [m[1] for m in (AMBIENT_MUL.match(line) for line in ir.lines) if m]
+    need(len(sites) == 1, f"cloud ambient: {len(sites)} multiplies by 4/3, expected 1")
+    return sites[0]
+
+
+def apply_cloud_ambient(ir: Ir, name: str) -> str:
+    """ch_volumetric_clouds_render: the ambient's sky light times k = 1 - sat(C0) (1 - C43) (AMBIENT_FLOAT). Exactly
+    stock when k = 1 (Mod Clouds off, C43 = 1, an add-on that doesn't write it)."""
+    i = ir.defs[name]
+    m = AMBIENT_MUL.match(ir.lines[i])
+    need(m is not None, f"cloud ambient: {name} is no longer the multiply by 4/3")
+    t = "%dx.types.CBufRet.f32"
+    ir.lines[i:i + 1] = [
+        f"  %mod.amb.f = extractvalue {t} %mod.cr{AMBIENT_FLOAT // 4}, {AMBIENT_FLOAT % 4}",
+        "  %mod.amb.d = fmul fast float %mod.cmix, %mod.amb.f",
+        "  %mod.amb.k = fsub fast float 1.000000e+00, %mod.amb.d",
+        f"  %mod.amb.s = fmul fast float {m[2]}, {FOUR_THIRDS}",
+        f"  {name} = fmul fast float %mod.amb.s, %mod.amb.k",
+    ]
+    return "ambient: its sky light times 1 - sat(C0) (1 - C43)"
+
+
 INV_4PI = "0x3FB45F3060000000"      # 1 / 4pi as a float literal
 NEG_INV_4PI = "0xBFB45F3060000000"
 SOFT_EDGE = "0x3FE3333340000000"    # the soft transmittance's offset (used to find it)
@@ -2226,11 +2267,22 @@ def apply_cloud_ms(ir: Ir) -> str:
 
 
 EDGE_SLOPE = "0xBFF2B28400000000"  # the boundary ramp's slope (used to find it)
+# Softer cloud surfaces near the camera (2 Dec; the user, at night in cloud with the landing lights after the profile's
+# fix, captures 1228-1242: "MUCH better", some rough steps left: a thin jagged crease across the lit fog where the
+# view meets a cloud top, sharper at C8 = 2). MSFS ramps a cloud's density in over max(floor, step) of its depth units
+# (3-36 m near the camera, where the steps are short; C8 = 2: a third of that), crisp for clouds seen from afar, a cut
+# seen from inside the fringe. The view march's ramp: its input over 1 + (NEAR_EDGE_SOFT - 1) w and C8's sharpening
+# faded out by w, w = C0 (1 - smoothstep from NEAR_EDGE_M[0] to [1] of the sample's distance): a surface stays where
+# it is, it fades in over up to NEAR_EDGE_SOFT times the depth near the aircraft; farther clouds, the sun's march and
+# the shadows as before.
+NEAR_EDGE_SOFT = 4.0
+NEAR_EDGE_M = (300.0, 800.0)
 
 
 def find_cloud_edges(ir: Ir) -> dict:
     """The clouds' density ramp across each boundary, one per march: the view
-    march first, then the sun and moon marches where present. Also the view
+    march first, then the sun march and the line-segment light's (User[11] to
+    User[12]; lightning?) where present. Also the view
     march's depth into the cloud in metres (the numerator of the ramp's
     input). Returns {"ramps": [(x, sat)], "depth"}."""
     ramps = []
@@ -2286,22 +2338,111 @@ OPTICAL_STEP_TAU = 2.0
 # seen from farther keep their look.
 NEAR_FOG_VIS_M = (10.0, 1000.0)
 NEAR_FOG_PROFILE = 1.0 / 3.0
-NEAR_FOG_INNER_M = 1.5
+# (30 Nov, the user in the PMDG 737: fog in the cockpit, its far side 2-3 m from the eye; 1.5 m until then)
+NEAR_FOG_INNER_M = 3.0
 NEAR_FOG_FULL_M, NEAR_FOG_OUT_M = 100.0, 300.0
-# Where the fog starts: inside the cloud, by the view march's depth into it
-# (m, the input of MSFS's edge ramp, which fades every cloud in over ~150 m
-# about depth 0): none at NEAR_FOG_DEPTH_M[0], all from NEAR_FOG_DEPTH_M[1]
-# (smoothstep), and only where the sim's own extinction is a cloud's: none
-# below NEAR_FOG_SIGMA[0], all from NEAR_FOG_SIGMA[1] (1/m; a thin deck is
-# ~1e-3). Seen from outside or from its outer layer (skimming a deck's top),
-# a cloud looks as MSFS draws it, and its own fringe veils the fog's surface:
-# MSFS's renderer works at a reduced resolution, recalculates each pixel only
-# every few frames and steps 20 m at a time near the camera, which broke a
-# dense fog's surface right at the cloud's into bands and blocks.
-NEAR_FOG_DEPTH_M = (25.0, 75.0)
-NEAR_FOG_SIGMA = (1e-4, 5e-4)
+# How the fog fades in at a cloud's edge (24 Nov; the user: around thin
+# clouds the fog's hard edges show, and the aircraft's lights made them
+# plain): smoothstep over the depth into the cloud from NEAR_FOG_FADE_M[0] (its
+# surface, where MSFS's own edge ramp is half) to NEAR_FOG_FADE_M[1] (about
+# where MSFS's unsharpened ramp is full; C8 sharpens the cloud's own edge, 66 m
+# wide at C8 = 2, too narrow for the fog), the cloud's extinction at least that
+# times the fog's; and below NEAR_FOG_KNEE of the sim's own extinction the fog
+# follows it linearly (thin cloud, a deck's top and base thin out as the sim's
+# do). Before, the fog switched on over 50 m of depth (25-75 m inside) and
+# between extinctions 1e-4 and 5e-4 (the sim's visibility there 30 and 6 km):
+# a fog of 110 m visibility where the sim's is 6 km, 40 m (C33) in a core 20x
+# denser, so nearly even inside a cloud, its surface a wall in the cloud's
+# thin fringe. That was to keep the surface hidden in the fringe (MSFS's
+# renderer, at a reduced resolution, each pixel every few frames, 10-20 m
+# steps near the camera, broke a dense fog's surface into bands and blocks);
+# at night with the lamps on, it showed anyway. The earlier fog stays for
+# comparison with compute DebugCapture NEAR_FOG_OLD_BIT (C40 > 0, developers).
+NEAR_FOG_KNEE = 1e-3
+NEAR_FOG_FADE_M = (0.0, 150.0)
+# How far the fog reaches (24 Nov; the user: on the clouds' fringes the fog was a tube around the aircraft, fading out
+# in coarse steps): not by distance (full to 100 m, gone by 300 m: in thin cloud you see past that, a shell around
+# the camera, and the march's 10-20 m steps cut it into bands) but by the view's optical depth in front of the sample,
+# -ln T: the extra fog fades out from NEAR_FOG_TAU[0] to [1] (smoothstep; T 5 % to 0.7 %), where what's behind
+# hardly shows; and, so that clouds farther away keep their look, from NEAR_FOG_CAP_M[0] to [1] of distance.
+NEAR_FOG_TAU = (3.0, 5.0)
+NEAR_FOG_CAP_M = (600.0, 1500.0)
+# The march's steps near the camera (25 Nov; the user, just above a cloud: the fog began at a radius around the
+# camera in steps): MSFS steps 10 m + 0.6 % near the camera, sampling at each step's end without jitter (blended in
+# over the first kilometre); its own thin cloud averages many steps along a view, but in the in-cloud fog (up to 0.75
+# optical depth a step) a view sees one or two, and where the light changes with depth (a sunlit top, the lamps) the
+# fixed samples jumped from one band of it to the next: rings about the camera. Jittering them (tried 25 Nov) turned
+# the rings into noise the renderer's frame blending can't smooth near the camera (the blue noise's 64-pixel tile,
+# moving: the user saw it by day and more at night). Instead, with the fog on (not the earlier one), each step's
+# optical depth is at most NEAR_STEP_TAU[0] + NEAR_STEP_TAU[1] t (t its start, m) by the step before's extinction
+# (carried through the march), the first by C33's (3 / C33): more, finer steps only in dense fog near the camera.
+NEAR_STEP_TAU = (0.25, 0.25 / 50.0)
+# ... but no shorter than NEAR_STEP_MIN_M: the fog record for see-through surfaces takes a first sample nearer than
+# FOG_COCKPIT_M for the cockpit (left out); at C33 = 40 the first step is 3.3 m, at 30 it would be 2.5 m
+NEAR_STEP_MIN_M = 4.0
+NEAR_FOG_DEPTH_M = (25.0, 75.0)  # (the earlier fog's)
+NEAR_FOG_SIGMA = (1e-4, 5e-4)  # (the earlier fog's)
+NEAR_FOG_OLD_BIT = 1 << 11
 # ... and only above the reported cloud base (FOG_FLOOR, below): from it over this far up (m, linear)
 NEAR_FOG_FLOOR_FADE_M = 30.0
+# The fog field (28 Nov; the user: at a cloud's edge the in-cloud fog made harsh, coarse, fast-moving edges with
+# steps, and tube-like gradient steps around the camera, by day and at night). The fade above runs over MSFS's "depth
+# into the cloud", its shape value times 8000, which isn't metres: the weather volume's shape rises 3-35 of them per
+# metre and the erosion noise adds as much (captures 1168, 1174: 5-15 per metre at the surface), so the fog went from
+# none to full within 5-30 m, a wall that the march's fixed 4-10 m shells cut into terraces; and the GPU interpolates
+# the volume with 8-bit texel weights, 1/256 of a 370 m slice or a 600 m column, each step 5-50 % of the fog's
+# density there: stairs 1.5 m high, rings about the camera on every shell (1174: the profile's depths in plateaus).
+# Now the fog fades in by a field of its own, soft in metres whatever the cloud's shape does: on a lattice of
+# FOG_FIELD_CELL_M around the camera (FOG_FIELD_N points; fixed in the erosion noise's frame, position - Global[51],
+# whose 8 km jumps are whole windows, the indices wrap), each point holds m, the share of the cloud (a soft indicator
+# of MSFS's final depth, FOG_FIELD_EDGE) at FOG_FIELD_POINTS fixed points in a ball of FOG_FIELD_RADIUS_M around
+# it. The view march reads the 8 points around a sample (in float: no stairs) and the fog's fade is smoothstep of
+# sat(2 m - 1): none at a cloud's surface, full FOG_FIELD_RADIUS_M inside it (a model on 1174: 10-90 % over 33-59 m,
+# 5-29 m before; at most 4 % a metre, 23 % before). The field is filled by the march itself: each thread runs up to
+# FOG_FIELD_PROBES extra turns of its loop first (FOG_FIELD_TARGET a frame over all threads), each with the sample
+# moved to one of a lattice point's ball points, so MSFS's own density code (and every patch of ours in it) gives
+# the depth there; such a turn lights nothing, leaves the march's state as it was and never ends the loop. A quarter
+# of them go to the FOG_FIELD_NEAR points around the camera. A point's record (FOG_FIELD_BYTES): float m (-1: its first
+# samples, read as none; from FOG_FIELD_EARLY samples on -(2 + their mean so far), read as that mean, to its first
+# round's end: the ball's points are taken in an order, FOG_FIELD_ORDER, whose first few already cover it), then
+# (its window's tag + 1) <<
+# FOG_FIELD_TAG_SHIFT | the round's count << FOG_FIELD_COUNT_SHIFT | the indicator's sum (fixed point,
+# FOG_FIELD_ONE; an empty buffer's 0 is no point's tag, so its points start anew, as do those of a window the
+# camera has left: read as none until then); a round's mean goes into m by FOG_FIELD_BLEND; then, a byte each
+# (0-255 for 0-1), the m of the 8 points of the cube it is the low corner of (corner x + 2 y + 4 z, four to a
+# word), written by its probe turns, two bytes a turn (the cube's edge along x at y, z = the round's count's two
+# low bits; the point's own byte every turn): the reader takes the cube in that one load and interpolates between
+# the bytes
+# (reading the 8 points at once held 29 more vector registers there than anywhere else in the shader on AMD's
+# RDNA 4: a wave less per SIMD), and reads nothing where the sim's own extinction is 0 (no cloud, no fog). The fog's reach is the lattice's:
+# FOG_FIELD_REACH_M (horizontal radius, height: smoothstep out), instead of NEAR_FOG_CAP_M. With FOG_FIELD_BIT from
+# the add-on (its buffer holds the field); without it, or with the earlier fog, as before.
+FOG_FIELD_REGION = 0x1400000
+FOG_FIELD_N = (64, 32, 64)
+FOG_FIELD_CELL_M = 31.25
+FOG_FIELD_BYTES = 16
+FOG_FIELD_RADIUS_M = 80.0
+FOG_FIELD_POINTS = 32
+FOG_FIELD_EDGE = 30.0
+FOG_FIELD_BLEND = 0.5
+FOG_FIELD_EARLY = 8
+FOG_FIELD_ORDER = 13
+FOG_FIELD_BIT = 1 << 12
+FOG_FIELD_PROBES = 8
+FOG_FIELD_TARGET = 300000.0
+FOG_FIELD_NEAR = 16
+FOG_FIELD_REACH_M = ((600.0, 850.0), (300.0, 430.0))
+FOG_FIELD_GOLDEN = 2.399963229728653
+FOG_FIELD_ONE = 32767.0
+FOG_FIELD_COUNT_SHIFT, FOG_FIELD_TAG_SHIFT = 20, 25
+assert all(n & (n - 1) == 0 for n in (*FOG_FIELD_N, FOG_FIELD_NEAR, FOG_FIELD_POINTS)) and FOG_FIELD_POINTS <= 32
+assert 8000.0 / FOG_FIELD_CELL_M == 256 and all(256 % n == 0 for n in FOG_FIELD_N)
+assert FOG_FIELD_POINTS * FOG_FIELD_ONE < 1 << FOG_FIELD_COUNT_SHIFT
+assert FOG_FIELD_ORDER % 2 == 1 and 7 % 2 == 1  # (odd: each a permutation of the ball's points)
+assert FOG_FIELD_POINTS <= 1 << (FOG_FIELD_TAG_SHIFT - FOG_FIELD_COUNT_SHIFT) and 64 + 1 <= 1 << (32 - FOG_FIELD_TAG_SHIFT)
+# (the reader's points lie inside the window: a sample that far from the camera, a cell more, the camera's own cell)
+assert FOG_FIELD_REACH_M[0][1] + 2 * FOG_FIELD_CELL_M <= FOG_FIELD_N[0] // 2 * FOG_FIELD_CELL_M
+assert FOG_FIELD_REACH_M[1][1] + 2 * FOG_FIELD_CELL_M <= FOG_FIELD_N[1] // 2 * FOG_FIELD_CELL_M
 # Structure inside clouds (C34, apply_cloud_inside): the view march's erosion
 # noise looked up again at these periods (m; each divides 8 km, so the noise
 # frame's 8 km jumps stay whole tiles). The two octaves' difference times
@@ -2313,6 +2454,9 @@ INSIDE_SUN_M = 20.0
 INSIDE_DENSITY_GAIN, INSIDE_LIGHT_GAIN = 4.0, 4.0
 INSIDE_DENSITY_MIN, INSIDE_DENSITY_MAX = 0.05, 2.0
 INSIDE_LIGHT_RANGE = (0.3, 2.0)
+# ... faded out (smoothstep) from INSIDE_FADE_M to NEAR_FOG_OUT_M, where its lookups stop: the fog reaches farther
+# since 24 Nov (NEAR_FOG_TAU), and a cut there was a shell in thin cloud
+INSIDE_FADE_M = 200.0
 NOISE_8KM = "0x3F20624DE0000000"  # the 8 km erosion octave's coordinate scale (1 / 8000 m)
 
 
@@ -2345,7 +2489,572 @@ def find_view_extinction(ir: Ir) -> dict:
     return {"prod": prod, "sigma": sigma, "height": h}
 
 
-def apply_cloud_optical(ir: Ir) -> str:
+def cfg_blocks(ir: Ir) -> tuple:
+    """The function's blocks: ([(label, first line, its terminator's line)], {label: its successors, in the
+    terminator's order})."""
+    start = next(i for i, l in enumerate(ir.lines) if l.startswith("define ")) + 1
+    end = next(i for i in range(start, len(ir.lines)) if ir.lines[i].startswith("}"))
+    blocks, succ, label, first = [], {}, "%0", start
+    for i in range(start, end):
+        m = re.match(r"; <label>:(\d+)", ir.lines[i]) or re.match(r"([\w.]+):\s*$", ir.lines[i])
+        if m:
+            label, first = f"%{m[1]}", i
+        elif re.match(r"\s+(br|ret|switch) ", ir.lines[i]):
+            need(label not in succ, f"{label}: two terminators")
+            blocks.append((label, first, i))
+            succ[label] = re.findall(r"label (%[\w.]+)", ir.lines[i])
+    return blocks, succ
+
+
+def find_march_frame(ir: Ir, site: dict) -> dict:
+    """The view march's frame, in the stock IR (the fog field): the sample's position (pos: the position the
+    erosion noise's frame coordinates come from, find_noise_lookups' first group, with its Global cbuffer), the
+    camera's (origin: the position's loop phis start at origin + t0 dir), the sample's distance (dist, also the
+    noise's level of detail) and MSFS's depth into the cloud there (depth)."""
+    groups = find_noise_lookups(ir)
+    need(groups, "no erosion-noise lookups (position - Global[51]) * scale")
+    g = groups[0]
+    header, pre = site["header"], site["pre"]
+    origin = []
+    for p in g["pos"]:
+        need(block_of(ir, ir.defs[p]) == header, f"{p}: the first noise lookups' position isn't the view march's")
+        b = ir.binops.get(p)
+        need(b and b[0] == "fadd", f"{p}: the sample's position isn't a sum")
+        phis = [o for o in b[1:] if o in ir.defs and PHI.match(ir.lines[ir.defs[o]])
+                and block_of(ir, ir.defs[o]) == header]
+        need(len(phis) == 1, f"{p}: {len(phis)} loop phis in the sample's position")
+        m = re.match(rf"\s+{re.escape(phis[0])} = phi float \[ ({V}), ({V}) \], \[ ({V}), ({V}) \]$",
+                     ir.lines[ir.defs[phis[0]]])
+        need(m and pre in (m[2], m[4]), f"{phis[0]}: not a two-way phi from {pre}")
+        init = m[1] if m[2] == pre else m[3]
+        bi = ir.binops.get(init)
+        need(bi and bi[0] == "fadd", f"{init}: the march's first position isn't origin + t0 dir")
+        mul = [o for o in bi[1:] if ir.binops.get(o, ("",))[0] == "fmul"]
+        need(len(mul) == 1, f"{init}: {len(mul)} products in the march's first position")
+        o = bi[2] if bi[1] == mul[0] else bi[1]
+        need(o.startswith("%") and ir.defs[o] < block_label_at(ir, header), f"{init}: no camera position")
+        origin.append(o)
+    dist = find_ap_depth(ir)
+    need(block_of(ir, ir.defs[dist]) == header, f"{dist}: the sample's distance isn't the view march's")
+    # (the noise's level of detail is Global[52].w + log2 of that distance, in every lookup of the march)
+    for c0, _, _, _ in g["coords"]:
+        users = [i for i in ir.users(c0) if "@dx.op.sampleLevel.f32" in ir.lines[i]]
+        need(len(users) == 1, f"{c0}: {len(users)} noise lookups")
+        lod = re.sub(r"\s+;.*$", "", ir.lines[users[0]]).rstrip(")").rsplit("float ", 1)[1]
+        logs = []
+        todo = [lod]
+        while todo:
+            v = todo.pop()
+            if v in ir.unary and ir.unary[v][0] == "23":
+                logs.append(ir.unary[v][1])
+            elif ir.binops.get(v, ("",))[0] == "fadd":
+                todo += [o for o in ir.binops[v][1:] if o.startswith("%")]
+        need(logs == [dist], f"{c0}: the noise's level of detail from the logarithms of {logs}, not of {dist}")
+    depth = find_cloud_edges(ir)["depth"]
+    return {"pos": g["pos"], "global": g["global"], "origin": tuple(origin), "dist": dist, "depth": depth}
+
+
+def emit_fog_field_box(em: Emitter, pos, origin) -> str:
+    """The fog field's reach around the camera (FOG_FIELD_REACH_M): 1 inside, smoothstep out to 0, by the sample's
+    horizontal distance and its height from the camera's."""
+    d = [em.sub(pos[k], origin[k]) for k in range(3)]
+
+    def fade(x, a, b):
+        y = em.sat(em.mad(x, 1.0 / (b - a), -a / (b - a)))
+        return em.sub(1.0, em.mul(em.mul(y, y), em.mad(y, -2.0, 3.0)))
+    (a, b), (c, e) = FOG_FIELD_REACH_M
+    return em.mul(fade(em.sqrt(em.mad(d[0], d[0], em.mul(d[2], d[2]))), a, b), fade(em.unary(6, d[1]), c, e))
+
+
+def emit_fog_field_cell(em: Emitter, x: str, y: str, z: str) -> str:
+    """A lattice point's record's address (i32 lattice coordinates, wrapped into the window)."""
+    nx, ny, _ = FOG_FIELD_N
+    parts = [em.new(f"and i32 {v}, {n - 1}") for v, n in zip((x, y, z), FOG_FIELD_N)]
+    sy = em.new(f"shl i32 {parts[1]}, {nx.bit_length() - 1}")
+    sz = em.new(f"shl i32 {parts[2]}, {(nx * ny).bit_length() - 1}")
+    a = em.new(f"or i32 {em.new(f'or i32 {parts[0]}, {sy}')}, {sz}")
+    return em.new(f"add i32 {em.new(f'shl i32 {a}, {FOG_FIELD_BYTES.bit_length() - 1}')}, {FOG_FIELD_REGION}")
+
+
+def emit_fog_field_tag(em: Emitter, w) -> str:
+    """The tag of the window a lattice point is in (w: its i32 coordinates), plus 1: 1..64."""
+    tag = None
+    for c, n in enumerate(FOG_FIELD_N):
+        part = em.new(f"and i32 {em.new(f'lshr i32 {w[c]}, {n.bit_length() - 1}')}, 3")
+        tag = part if tag is None else em.new(f"or i32 {tag}, {em.new(f'shl i32 {part}, {2 * c}')}")
+    return em.new(f"add i32 {tag}, 1")
+
+
+def emit_fog_field_lattice(em: Emitter, pos, glob: str) -> tuple:
+    """The lattice point below a sample (i32 coordinates) and the sample's place in its cube (3 floats, 0-1)."""
+    g51 = em.load(glob, 51)
+    frac, lo = [], []
+    for k in range(3):
+        c = em.mul(em.sub(pos[k], em.ext(g51, k)), 1.0 / FOG_FIELD_CELL_M)
+        fl = em.unary(27, c)  # Round_ni
+        frac.append(em.sub(c, fl))
+        lo.append(em.new(f"fptosi float {fl} to i32"))
+    return lo, frac
+
+
+def emit_fog_field_m(em: Emitter, uav: str, w) -> str:
+    """A lattice point's m as the fog takes it: its record's, at least 0 (-1: its first samples), and 0 for a
+    record of another window (the camera moved on and no probe has been here since)."""
+    r = em.new(f"call %dx.types.ResRet.f32 @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle {uav}, "
+               f"i32 {emit_fog_field_cell(em, *w)}, i32 undef, i8 3, i32 4)")
+    m = em.new(f"extractvalue %dx.types.ResRet.f32 {r}, 0")
+    state = em.new(f"bitcast float {em.new(f'extractvalue %dx.types.ResRet.f32 {r}, 1')} to i32")
+    own = em.new(f"icmp eq i32 {em.new(f'lshr i32 {state}, {FOG_FIELD_TAG_SHIFT}')}, {emit_fog_field_tag(em, w)}")
+    return em.select(own, emit_fog_field_value(em, m), 0.0)
+
+
+def emit_fog_field_value(em: Emitter, m: str) -> str:
+    """A record's m as the fog takes it: at least 0 (-1: its first samples); below -1.5 a first mean, -(2 + it)."""
+    return em.select(em.cmp("olt", m, -1.5), em.sub(-2.0, m), em.max(m, 0.0))
+
+
+def emit_fog_field_byte(em: Emitter, value: str) -> str:
+    """A point's m (0-1) as its byte in a cube's record (i32, 0-255)."""
+    return em.new(f"fptoui float {em.mad(em.sat(value), 255.0, 0.5)} to i32")
+
+
+def emit_fog_field_read(em: Emitter, pos, glob: str, uav: str) -> str:
+    """The fog's fade at a sample from the field: the record of the lattice point below it holds its cube's 8
+    points' m, a byte each; m trilinear between them, none for a record of another window; smoothstep of
+    sat(2 m - 1)."""
+    lo, frac = emit_fog_field_lattice(em, pos, glob)
+    addr = em.new(f"add i32 {emit_fog_field_cell(em, *lo)}, 4")
+    r = em.new(f"call %dx.types.ResRet.f32 @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle {uav}, i32 {addr}, "
+               "i32 undef, i8 7, i32 4)")
+    state = em.new(f"bitcast float {em.new(f'extractvalue %dx.types.ResRet.f32 {r}, 0')} to i32")
+    own = em.new(f"icmp eq i32 {em.new(f'lshr i32 {state}, {FOG_FIELD_TAG_SHIFT}')}, {emit_fog_field_tag(em, lo)}")
+    words = [em.new(f"bitcast float {em.new(f'extractvalue %dx.types.ResRet.f32 {r}, {k}')} to i32") for k in (1, 2)]
+
+    def corner(c):
+        part = words[c // 4] if c % 4 == 0 else em.new(f"lshr i32 {words[c // 4]}, {8 * (c % 4)}")
+        if c % 4 != 3:
+            part = em.new(f"and i32 {part}, 255")
+        return em.new(f"uitofp i32 {part} to float")
+
+    def lerp(a, b, f):
+        return em.mad(em.sub(b, a), f, a)
+    xs = [lerp(corner(2 * k), corner(2 * k + 1), frac[0]) for k in range(4)]  # (corner x + 2 y + 4 z)
+    ys = [lerp(xs[0], xs[1], frac[1]), lerp(xs[2], xs[3], frac[1])]
+    m = em.select(own, em.mul(lerp(ys[0], ys[1], frac[2]), 1.0 / 255.0), 0.0)
+    u = em.sat(em.mad(m, 2.0, -1.0))
+    return em.mul(em.mul(u, u), em.mad(u, -2.0, 3.0))
+
+
+def fog_field_point(c) -> tuple:
+    """The c-th sample of a lattice point's ball, in units of the ball's radius (x, y up, z): the points are a
+    spiral over the sphere, the radii in an order of their own so that every part of the ball has its share; the
+    samples take them in the order c FOG_FIELD_ORDER mod their number, so the first few already cover the ball (the
+    probes' IR computes the same)."""
+    n = FOG_FIELD_POINTS
+    c = c * FOG_FIELD_ORDER % n
+    z = 1.0 - (2.0 * c + 1.0) / n
+    rho = math.sqrt(max(1.0 - z * z, 0.0))
+    r = ((c * 7 % n + 0.5) / n) ** (1.0 / 3.0)
+    return (r * rho * math.cos(c * FOG_FIELD_GOLDEN), r * z, r * rho * math.sin(c * FOG_FIELD_GOLDEN))
+
+
+def apply_fog_field(ir: Ir, site: dict, frame: dict, prod: str) -> str:
+    """ch_volumetric_clouds_render, the fog field (FOG_FIELD_*; last in patch_clouds): its reader at the in-cloud
+    fog (apply_cloud_optical's %mod.ff.F, in real turns of the march where the fog has any weight), and its probes:
+    the march's loop runs some turns first (none with the field off) whose sample is a lattice point's ball
+    point (the position and its distance from the camera, the values MSFS's density code starts from); at the
+    view extinction each stores its point's record. A probe turn takes the unlit way to the loop's latch, leaves
+    every value the loop carries as it was, and neither it nor the latch after it leaves the loop.
+    The turns are counted in the near steps' carried extinction (%mod.ns.sp, apply_near_steps: read only at the
+    loop's top): -n before the march, up by one a probe turn, the last one handing on the first real step's own
+    value; below -1/2 is a probe turn. Nothing of a probe turn is held through the march (a vector register each
+    on AMD, for every thread, in every turn): what it needs is worked out where it is used."""
+    t, dt, header = site["t"], site["dt"], site["header"]
+    pos, origin, dist, depth, glob = frame["pos"], frame["origin"], frame["dist"], frame["depth"], frame["global"]
+    for v in (*pos, *origin, dist, depth, prod, t, dt):
+        need(v in ir.defs, f"{v}: gone after the steps before")
+    # (the block before the loop as it is now: the steps before may have split the stock one)
+    m = re.match(rf"\s+{re.escape(t)} = phi float \[ (\S+), ({V}) \], \[ (\S+), ({V}) \]$", ir.lines[ir.defs[t]])
+    need(m, f"{t}: not a two-way phi")
+    back = [k for k in (1, 3) if ir.binops.get(m[k], ("",))[0] == "fadd" and set(ir.binops[m[k]][1:]) == {dt, t}]
+    need(len(back) == 1, f"{t}: no latch value t + dt")
+    latch, pre = (m[2], m[4]) if back[0] == 1 else (m[4], m[2])
+    tid = []
+    for c in (0, 1):
+        mt = re.search(rf"^\s+(%\d+) = call i32 @dx\.op\.threadId\.i32\(i32 93, i32 {c}\)", "\n".join(ir.lines), re.M)
+        need(mt, f"no thread id {c}")
+        tid.append(mt[1])
+    n_pts, (nx, ny, nz) = FOG_FIELD_POINTS, FOG_FIELD_N
+    rr = "%dx.types.ResRet.f32"
+    need("%mod.ns.sp" in ir.defs and "%mod.ns.i" in ir.defs, "no near steps (their carried extinction counts the turns)")
+
+    def camera(em: Emitter, tag: str) -> list:
+        """The camera's position worked out here again (cbuffer reads and a sum)."""
+        memo, lines = {}, []
+        out = [clone_chain(ir, o, {}, tag, lines, memo) for o in origin]
+        need(len(lines) <= 24, f"the camera's position takes {len(lines)} instructions")
+        em.lines += lines
+        return out
+    # ---- the reader, where the fog has any weight (real turns only)
+    at = ir.defs["%mod.nf.g0"]
+    need(ir.defs["%mod.nf.w"] in dominating_lines(ir, at) and all(ir.defs[p] in dominating_lines(ir, at) for p in pos),
+         "the fog's weight or the sample's position doesn't reach its fade")
+    need(ir.defs["%mod.nf.v"] in dominating_lines(ir, at), "the fog's extinction doesn't reach its fade")
+    rd = Emitter("ffr.")
+    rd.lines += capture_uav_lines("ffu")
+    fval = emit_fog_field_read(rd, pos, glob, "%mod.ffu.u")
+    before = ["  %mod.ff.c0 = and i1 %mod.fg.on, %mod.fg.real",
+              "  %mod.ff.c1 = fcmp fast ogt float %mod.nf.w, 0.000000e+00",
+              "  %mod.ff.c2 = fcmp fast ogt float %mod.nf.v, 0.000000e+00",  # (no cloud of the sim's: no fog)
+              "  %mod.ff.c3 = and i1 %mod.ff.c0, %mod.ff.c1",
+              "  %mod.ff.c = and i1 %mod.ff.c3, %mod.ff.c2"]
+    lines, names, edits = guard_block(ir, at, "%mod.ff.c", rd.lines, {"F": (fval, "0.000000e+00")}, "ff")
+    need(names["F"] == "%mod.ff.F", "the reader's name")
+    for j, new in edits:
+        ir.lines[j:j + 1] = new
+    ir.lines[at:at] = before + lines
+    ir.reindex()
+    # ---- before the march: the probes a thread makes, the camera's lattice point
+    k = block_label_at(ir, pre)
+    while not re.match(r"\s+(br|ret|switch) ", ir.lines[k]):
+        k += 1
+    need(ir.lines[k].strip() == f"br label {header}", f"{pre} doesn't enter the march")
+    uv = find_screen_uv(ir)
+    ok = dominating_lines(ir, k)
+    need(all(ir.defs[s] in ok for _, s in uv), "the screen's scale doesn't reach the march")
+    pitch = screen_pitch(ir)
+    pe = Emitter("fgi.")
+    per = pe.mul(pe.mul(uv[0][1], uv[1][1]), FOG_FIELD_TARGET * pitch * pitch)  # (the target over the threads)
+    # (the same in every thread: through WaveReadLaneFirst, a scalar register on AMD instead of a vector one)
+    want = pe.uniform(pe.min(pe.max(pe.unary(28, per), 1.0), float(FOG_FIELD_PROBES)))  # Round_pi
+    # (the turns' count: -n in the near steps' carried extinction, the first real step's own value with none)
+    pe.lines.append(f"  %mod.fg.si = select i1 %mod.fg.on, float {pe.sub(0.0, want)}, float %mod.ns.i")
+    frm = pe.new("lshr i32 %mod.nfc.flags, 16")
+    cs, ts = FOG_FIELD_COUNT_SHIFT, FOG_FIELD_TAG_SHIFT
+
+    def record(ps: Emitter, uav: str, whole: bool = False) -> dict:
+        """A probe turn's lattice point (by the thread's, the frame's and the turn's hash: a quarter of them near the
+        camera) and its record as it is now: the round's count and sum and m, or a fresh start for a record of
+        another window. Worked out where it is needed (the loop's top for the point, the store for the record): a
+        value held between them is a vector register through the whole march on AMD."""
+        g51 = ps.load(glob, 51)
+        eye = camera(ps, ps.prefix + "o")
+        cam = []
+        for c in range(3):
+            fl = ps.unary(27, ps.mul(ps.sub(eye[c], ps.ext(g51, c)), 1.0 / FOG_FIELD_CELL_M))
+            cam.append(ps.new(f"fptosi float {fl} to i32"))
+        h = ps.new(f"mul i32 {tid[0]}, 73856093")
+        h = ps.new(f"xor i32 {h}, {ps.new(f'mul i32 {tid[1]}, 19349663')}")
+        h = ps.new(f"xor i32 {h}, {ps.new(f'mul i32 {frm}, 83492791')}")
+        turn = ps.new("bitcast float %mod.ns.sp to i32")  # (the turn's count, as it rides: -n .. -1)
+        h = ps.new(f"xor i32 {h}, {ps.new(f'mul i32 {turn}, -1640531535')}")
+        for shift, mult in ((15, 741103597), (12, 695872825), (15, None)):
+            h = ps.new(f"xor i32 {h}, {ps.new(f'lshr i32 {h}, {shift}')}")
+            if mult:
+                h = ps.new(f"mul i32 {h}, {mult}")
+        near = ps.new(f"icmp ugt i32 {h}, {-(1 << 30) - 1}")  # (the hash's top two bits set: a quarter)
+        w, bit = [], 0
+        for c, n in enumerate(FOG_FIELD_N):
+            r = ps.new(f"and i32 {ps.new(f'lshr i32 {h}, {bit}')}, {n - 1}")
+            bit += n.bit_length() - 1
+            span = min(FOG_FIELD_NEAR, n)
+            rn = ps.new(f"add i32 {ps.new(f'and i32 {r}, {span - 1}')}, {-(span // 2)}")
+            rf = ps.new(f"add i32 {r}, {-(n // 2)}")
+            w.append(ps.new(f"add i32 {cam[c]}, {ps.new(f'select i1 {near}, i32 {rn}, i32 {rf}')}"))
+        tag = emit_fog_field_tag(ps, w)  # (1..64: never an empty record's 0)
+        addr = emit_fog_field_cell(ps, *w)
+        rec = ps.new(f"call {rr} @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle {uav}, i32 {addr}, i32 undef, "
+                     f"i8 {15 if whole else 3}, i32 4)")
+        m_old = ps.new(f"extractvalue {rr} {rec}, 0")
+        pk = ps.new(f"bitcast float {ps.new(f'extractvalue {rr} {rec}, 1')} to i32")
+        fresh = ps.new(f"icmp eq i32 {ps.new(f'lshr i32 {pk}, {ts}')}, {tag}")
+        cnt_old = ps.new(f"and i32 {ps.new(f'lshr i32 {pk}, {cs}')}, {(1 << (ts - cs)) - 1}")
+        cnt = ps.new(f"select i1 {fresh}, i32 {cnt_old}, i32 0")
+        sm_old = ps.new(f"and i32 {pk}, {(1 << cs) - 1}")
+        sm = ps.new(f"select i1 {fresh}, i32 {sm_old}, i32 0")
+        carry = ps.select(fresh, m_old, -1.0)
+        hi_bits = ps.new(f"or i32 {ps.new(f'shl i32 {tag}, {ts}')}, {ps.new(f'shl i32 {cnt}, {cs}')}")
+        state = ps.new(f"or i32 {hi_bits}, {sm}")
+        out = {"w": w, "addr": addr, "cnt": cnt, "carry": carry, "state": state, "g51": g51, "eye": eye}
+        if whole:  # (the cube's two words as they are: none for a record of another window)
+            out["cube"] = []
+            for k in (2, 3):
+                part = ps.new(f"extractvalue {rr} {rec}, {k}")
+                bits = ps.new(f"bitcast float {part} to i32")
+                out["cube"].append(ps.new(f"select i1 {fresh}, i32 {bits}, i32 0"))
+        return out
+    ir.lines[k:k] = pe.lines
+    ir.reindex()
+    # ---- the loop's header: the turn's count, a probe turn's point and its record
+    top = block_label_at(ir, header) + 1
+    while re.match(rf"\s+{V} = phi ", ir.lines[top]):
+        top += 1
+    j = ir.defs["%mod.ns.sp"]
+    msp = re.match(rf"(\s+%mod\.ns\.sp = phi float )\[ %mod\.ns\.i, ({V}) \], \[ ({V}), ({V}) \]$", ir.lines[j])
+    need(msp and msp[2] == pre and msp[4] == latch and msp[3] == prod and block_of(ir, j) == header,
+         "the near steps' carried extinction isn't the march's (from its first step's value, then the extinction)")
+    ir.lines[j] = f"{msp[1]}[ %mod.fg.si, {pre} ], [ %mod.fg.sn, {latch} ]"
+    head = []
+    # (an ordered compare, not fast: a real turn's extinction that isn't a number is a real turn)
+    after = ["  %mod.fg.probe = fcmp olt float %mod.ns.sp, -5.000000e-01",
+             "  %mod.fg.real = xor i1 %mod.fg.probe, true",
+             "  %mod.fg.sl = fcmp ogt float %mod.ns.sp, -1.500000e+00",  # (the last probe turn)
+             "  %mod.fg.sq = fadd float %mod.ns.sp, 1.000000e+00",
+             "  %mod.fg.spn = select i1 %mod.fg.sl, float %mod.ns.i, float %mod.fg.sq"]
+    ps = Emitter("fgs.")
+    ps.lines += capture_uav_lines("fgu")
+    at_top = record(ps, "%mod.fgu.u")
+    w, cnt, g51, eye = at_top["w"], at_top["cnt"], at_top["g51"], at_top["eye"]
+    which = ps.new(f"and i32 {ps.new(f'mul i32 {cnt}, {FOG_FIELD_ORDER}')}, {n_pts - 1}")  # (the sample's point)
+    cf = ps.new(f"uitofp i32 {which} to float")
+    z = ps.mad(cf, -2.0 / n_pts, 1.0 - 1.0 / n_pts)
+    rho = ps.sqrt(ps.max(ps.sub(1.0, ps.mul(z, z)), 0.0))
+    ang = ps.mul(cf, FOG_FIELD_GOLDEN)
+    perm = ps.new(f"and i32 {ps.new(f'mul i32 {which}, 7')}, {n_pts - 1}")
+    turn = ps.new(f"uitofp i32 {perm} to float")
+    rad = ps.mul(ps.exp2(ps.mul(ps.unary(23, ps.mad(turn, 1.0 / n_pts, 0.5 / n_pts)), 1.0 / 3.0)), FOG_FIELD_RADIUS_M)
+    rxz = ps.mul(rad, rho)
+    off = (ps.mul(rxz, ps.unary(12, ang)), ps.mul(rad, z), ps.mul(rxz, ps.unary(13, ang)))
+    pt = []
+    for c in range(3):
+        wf = ps.new(f"sitofp i32 {w[c]} to float")
+        pt.append(ps.add(ps.mad(wf, FOG_FIELD_CELL_M, off[c]), ps.ext(g51, c)))
+    d = [ps.sub(pt[c], eye[c]) for c in range(3)]
+    far = ps.max(ps.sqrt(ps.mad(d[0], d[0], ps.mad(d[1], d[1], ps.mul(d[2], d[2])))), 1.0)
+    outs = {"px": (pt[0], "0.000000e+00"), "py": (pt[1], "0.000000e+00"), "pz": (pt[2], "0.000000e+00"),
+            "pd": (far, "1.000000e+00")}
+    ir.lines[top:top] = head + after
+    ir.reindex()
+    at = top + len(head) + len(after)
+    lines, names, edits = guard_block(ir, at, "%mod.fg.probe", ps.lines, outs, "fgp")
+    for j, new in edits:
+        ir.lines[j:j + 1] = new
+    ir.lines[at:at] = lines
+    ir.reindex()
+    # ---- the sample of a probe turn: its position and distance in place of the ray's
+    for n, (v, name) in enumerate(zip((*pos, dist), ("px", "py", "pz", "pd"))):
+        j = ir.defs[v]
+        need(j > ir.defs[names["pd"]] and block_of(ir, j) == "%mod.fgp.join", f"{v}: not after the probe's point")
+        rhs = ir.lines[j].split(" = ", 1)[1]
+        ir.lines[j:j + 1] = [f"  %mod.fg.r{n} = {rhs}",
+                             f"  {v} = select i1 %mod.fg.probe, float {names[name]}, float %mod.fg.r{n}"]
+        ir.reindex()
+    # ---- at the view extinction: a probe turn stores its point's record
+    st = Emitter("fgw.")
+    x = st.sat(st.mad(depth, 0.5 / FOG_FIELD_EDGE, 0.5))
+    ind = st.mul(st.mul(x, x), st.mad(x, -2.0, 3.0))
+    ii = st.new(f"fptoui float {st.mad(ind, FOG_FIELD_ONE, 0.5)} to i32")
+    # (the point and its record again: the same hash as at the loop's top, the record as it is now)
+    st.lines += capture_uav_lines("fgv")
+    now = record(st, "%mod.fgv.u", whole=True)
+    st.lines += [f"  %mod.fgt.ad = add i32 {now['addr']}, 0",
+                 f"  %mod.fgt.st = or i32 {now['state']}, 0",
+                 f"  %mod.fgt.mc = call float @dx.op.binary.f32(i32 35, float {now['carry']}, float {now['carry']})"]
+    cnt1 = st.new(f"and i32 {st.new(f'lshr i32 %mod.fgt.st, {cs}')}, {(1 << (ts - cs)) - 1}")
+    cnt2 = st.new(f"add i32 {cnt1}, 1")
+    sm1 = st.new(f"and i32 %mod.fgt.st, {(1 << cs) - 1}")
+    sm2 = st.new(f"add i32 {sm1}, {ii}")
+    done = st.new(f"icmp uge i32 {cnt2}, {n_pts}")
+    mean = st.mul(st.new(f"uitofp i32 {sm2} to float"), 1.0 / (n_pts * FOG_FIELD_ONE))
+    mc = "%mod.fgt.mc"
+    first = st.cmp("olt", mc, 0.0)
+    commit = st.select(first, mean, st.mad(st.sub(mean, mc), FOG_FIELD_BLEND, mc))
+    # (a point's first round: -1, then from FOG_FIELD_EARLY samples on -(2 + their mean so far), a first mean)
+    enough = st.new(f"icmp uge i32 {cnt2}, {FOG_FIELD_EARLY}")
+    so_far = st.div(st.new(f"uitofp i32 {sm2} to float"), st.mul(st.new(f"uitofp i32 {cnt2} to float"), FOG_FIELD_ONE))
+    m_new = st.select(done, commit, st.select(first, st.select(enough, st.sub(-2.0, so_far), -1.0), mc))
+    going = st.new(f"or i32 {st.new(f'shl i32 {cnt2}, {cs}')}, {sm2}")
+    low = st.new(f"select i1 {done}, i32 0, i32 {going}")
+    tag_bits = st.new(f"and i32 %mod.fgt.st, {-(1 << ts)}")
+    word = st.new(f"bitcast i32 {st.new(f'or i32 {tag_bits}, {low}')} to float")
+    # the cube this point is the low corner of, a quarter of it a turn: its edge along x at y, z = the round's
+    # count's two low bits, the two points' m as bytes into their word (z) at their place (y); the rest as it is;
+    # the point's own byte (the first word's first) every turn. (More loads side by side here raise AMD's register
+    # count over the shader's most elsewhere: 7 by 15, 4 by 12.)
+    ybit = st.new(f"and i32 {cnt1}, 1")
+    zbit = st.new(f"and i32 {st.new(f'lshr i32 {cnt1}, 1')}, 1")
+    wy = st.new(f"add i32 {now['w'][1]}, {ybit}")
+    wz = st.new(f"add i32 {now['w'][2]}, {zbit}")
+    wx1 = st.new(f"add i32 {now['w'][0]}, 1")
+    edge = emit_fog_field_byte(st, emit_fog_field_m(st, "%mod.fgv.u", [now["w"][0], wy, wz]))
+    far_byte = emit_fog_field_byte(st, emit_fog_field_m(st, "%mod.fgv.u", [wx1, wy, wz]))
+    edge = st.new(f"or i32 {edge}, {st.new(f'shl i32 {far_byte}, 8')}")
+    shift = st.new(f"shl i32 {ybit}, 4")  # (0 or 16: the edge's place in its word)
+    placed = st.new(f"shl i32 {edge}, {shift}")
+    keep = st.new(f"xor i32 {st.new(f'shl i32 65535, {shift}')}, -1")
+    is_upper = st.new(f"icmp ne i32 {zbit}, 0")
+    old_word = st.new(f"select i1 {is_upper}, i32 {now['cube'][1]}, i32 {now['cube'][0]}")
+    new_word = st.new(f"or i32 {st.new(f'and i32 {old_word}, {keep}')}, {placed}")
+    own_byte = emit_fog_field_byte(st, emit_fog_field_value(st, m_new))
+    lower = st.new(f"select i1 {is_upper}, i32 {now['cube'][0]}, i32 {new_word}")
+    lower = st.new(f"or i32 {st.new(f'and i32 {lower}, -256')}, {own_byte}")
+    cube0 = st.new(f"bitcast i32 {lower} to float")
+    upper_word = st.new(f"select i1 {is_upper}, i32 {new_word}, i32 {now['cube'][1]}")
+    cube1 = st.new(f"bitcast i32 {upper_word} to float")
+    st.lines.append("  call void @dx.op.rawBufferStore.f32(i32 140, %dx.types.Handle %mod.fgv.u, i32 %mod.fgt.ad, "
+                    f"i32 undef, float {m_new}, float {word}, float {cube0}, float {cube1}, i8 15, i32 4)")
+    at = ir.defs[prod]
+    need(ir.defs[depth] in dominating_lines(ir, at), f"{depth}: the depth into the cloud doesn't reach the extinction")
+    lines, _, edits = guard_block(ir, at, "%mod.fg.probe", st.lines, {}, "fgt")
+    for j, new in edits:
+        ir.lines[j:j + 1] = new
+    ir.lines[at:at] = lines
+    ir.reindex()
+    # (the near steps' carried extinction: a real turn's own, a probe turn's count on by one; by the unlit way
+    # here, a lit step's is the extinction itself at the latch, below)
+    j = ir.defs[prod]
+    ir.lines[j + 1:j + 1] = [f"  %mod.fg.su = select i1 %mod.fg.probe, float %mod.fg.spn, float {prod}"]
+    ir.reindex()
+    # ---- a probe turn's way through the loop
+    blocks, succ = cfg_blocks(ir)
+    span = {name: (a, b) for name, a, b in blocks}
+    preds = {name: [p for p, s in succ.items() if name in s] for name in span}
+    loop, todo = {header, latch}, [latch]
+    while todo:
+        for p in preds[todo.pop()]:
+            if p not in loop:
+                loop.add(p)
+                todo.append(p)
+    need(pre not in loop and "%0" not in loop, "the march's loop reaches back to its entry")
+    need(set(preds[header]) == {pre, latch}, f"{header}: entered from {sorted(preds[header])}")
+    edits_, unlit, n_exit = [], [], 0
+
+    def force(block: str, stay: str, tag: str, probe: str = "%mod.fg.probe", real: str = "%mod.fg.real") -> None:
+        """block's two-way branch takes `stay` in a probe turn."""
+        j = span[block][1]
+        mb = re.match(rf"(\s+br i1 )({V})(, label ({V}), label ({V}).*)$", ir.lines[j])
+        need(mb and stay in (mb[4], mb[5]) and mb[4] != mb[5], f"{block}: no two-way branch with {stay}")
+        new = f"%mod.fg.{tag}"
+        how = f"or i1 {mb[2]}, {probe}" if mb[4] == stay else f"and i1 {mb[2]}, {real}"
+        edits_.append((j, [f"  {new} = {how}", f"{mb[1]}{new}{mb[3]}"]))
+    for b in sorted(loop - {latch}):
+        j = span[b][1]
+        need(re.match(r"\s+br ", ir.lines[j]), f"{b}: the loop's block doesn't end in a branch")
+        outside = [s for s in succ[b] if s not in loop]
+        need(len(outside) <= 1, f"{b}: leaves the loop twice")
+        if latch in succ[b] and len(succ[b]) == 2:
+            need(not outside, f"{b}: to the latch or out of the loop")
+            unlit.append(b)
+            force(b, latch, f"u{len(unlit)}")
+        elif outside:
+            need(len(succ[b]) == 2, f"{b}: leaves the loop without a condition")
+            force(b, next(s for s in succ[b] if s in loop), f"x{n_exit}")
+            n_exit += 1
+    need(len(unlit) == 1, f"{len(unlit)} two-way branches to the march's latch")
+    # the turns' count at the latch: a phi (no value of its own through the lit steps' work: the extinction is held
+    # there anyway). A real turn's at least 0, whatever the extinction is: only the counts are below 0, so the
+    # probe turns end: at most FOG_FIELD_PROBES of them, then every turn is the march's own
+    lit_way = [b for b in preds[latch] if b != unlit[0]]
+    need(len(preds[latch]) == 2 and len(lit_way) == 1 and block_of(ir, ir.defs["%mod.fg.su"]) == unlit[0],
+         f"{latch}: entered from {sorted(preds[latch])} (the unlit way and the lit steps' end)")
+    need(ir.defs[prod] in dominating_lines(ir, span[lit_way[0]][1]), f"{prod}: doesn't reach the lit steps' end")
+    la = span[latch][0] + 1
+    while re.match(rf"\s+{V} = phi ", ir.lines[la]):
+        la += 1
+    need(la < span[latch][1], f"{latch}: nothing between its phis and its branch")
+    # (... and whether the turn was a probe turn: the flag from the unlit way, false from a lit step: as a value
+    # held from the loop's top it would be alive through the lit steps' work)
+    edits_.append((la, [f"  %mod.fg.sp0 = phi float [ %mod.fg.su, {unlit[0]} ], [ {prod}, {lit_way[0]} ]",
+                        f"  %mod.fg.pl = phi i1 [ %mod.fg.probe, {unlit[0]} ], [ false, {lit_way[0]} ]",
+                        "  %mod.fg.pr = xor i1 %mod.fg.pl, true",
+                        "  %mod.fg.sx = call float @dx.op.binary.f32(i32 35, float %mod.fg.sp0, float 0.000000e+00)",
+                        "  %mod.fg.sn = select i1 %mod.fg.pl, float %mod.fg.sp0, float %mod.fg.sx",
+                        ir.lines[la]]))
+    need(set(succ[latch]) - loop and header in succ[latch] and len(succ[latch]) == 2,
+         f"{latch}: the latch doesn't branch to the header or out")
+    force(latch, header, "go", "%mod.fg.pl", "%mod.fg.pr")
+    # ... and the values the loop carries: unchanged by a probe turn. The latch's phis give them so by the unlit
+    # way; any other is held by a select with its phi: right where the turn works it out if that is at the loop's
+    # top (the step's start, the position: every later use takes the held value, so nothing waits for the latch),
+    # else at the latch
+    top_blocks = {header, "%mod.fgp.go", "%mod.fgp.join"}
+    a, b = span[latch]
+    latch_phis = {}
+    for i in range(a, b + 1):
+        if mp := re.match(rf"\s+({V}) = phi \S+ (.*)$", ir.lines[i]):
+            latch_phis[mp[1]] = dict((lab, val) for val, lab in re.findall(rf"\[ (\S+), ({V}) \]", mp[2]))
+    sel, early, carried = [], [], 0
+    a, b = span[header]
+    for i in range(a, b + 1):
+        mp = re.match(rf"\s+({V}) = phi (\S+) \[ (\S+), ({V}) \], \[ (\S+), ({V}) \]$", ir.lines[i])
+        if not mp:
+            need(" = phi " not in ir.lines[i], f"{header}: a phi that isn't two-way")
+            continue
+        name, ty = mp[1], mp[2]
+        need({mp[4], mp[6]} == {pre, latch}, f"{name}: not from {pre} and {latch}")
+        back = mp[3] if mp[4] == latch else mp[5]
+        carried += 1
+        if name == "%mod.ns.sp" or latch_phis.get(back, {}).get(unlit[0]) == name:
+            continue
+        new = f"%mod.fg.h{len(sel) + len(early)}"
+        hold = f"  {new} = select i1 %mod.fg.probe, {ty} {name}, {ty} {back}"
+        if back in ir.defs and block_of(ir, ir.defs[back]) == "%mod.fgp.join":
+            early.append((back, new, hold))
+            continue
+        sel.append(hold)
+        line, old = ir.lines[i], f"[ {back}, {latch} ]"
+        cut = line.rindex(old)
+        edits_.append((i, [line[:cut] + f"[ {new}, {latch} ]" + line[cut + len(old):]]))
+    j = span[latch][1]
+    for e in edits_:
+        if e[0] == j:
+            e[1][0:0] = sel
+    for j, new in sorted(edits_, key=lambda e: -e[0]):
+        ir.lines[j:j + 1] = new
+    ir.reindex()
+    for back, new, hold in early:  # (held where it is worked out: every use after it, the phis' too, takes it)
+        j = ir.defs[back]
+        pat = re.compile(rf"{re.escape(back)}(?![\w.])")
+        for i in range(len(ir.lines)):
+            if i != j and pat.search(ir.lines[i]):
+                need(i > j or " = phi " in ir.lines[i], f"{back}: used before it is worked out, line {i}")
+                ir.lines[i] = pat.sub(new, ir.lines[i])
+        ir.lines[j + 1:j + 1] = [hold]
+        ir.reindex()
+    held = len(sel) + len(early)
+    # ... and nothing else it stores: every other store in the blocks a probe turn can run is behind a branch that
+    # a probe turn doesn't take (the unlit way and ours)
+    blocks, succ = cfg_blocks(ir)
+    span = {name: (a, b) for name, a, b in blocks}
+    reach, todo = {header}, [header]
+    while todo:
+        blk = todo.pop()
+        nxt = succ[blk]
+        mb = re.match(rf"\s+br i1 ({V}), label ({V}), label ({V})", ir.lines[span[blk][1]])
+        if mb and mb[1] in ir.defs:
+            rhs = ir.lines[ir.defs[mb[1]]].split(" = ", 1)[1]
+            if mb[1] == "%mod.fg.probe" or re.fullmatch(rf"or i1 {V}, %mod\.fg\.(probe|pl)", rhs):
+                nxt = [mb[2]]
+            elif mb[1] == "%mod.ff.c" or re.fullmatch(rf"and i1 {V}, %mod\.fg\.(real|pr)", rhs):
+                nxt = [mb[3]]
+        for s in nxt:
+            if s not in reach and s != header:
+                reach.add(s)
+                todo.append(s)
+    stores = [blk for blk in sorted(reach) for i in range(span[blk][0], span[blk][1] + 1)
+              if re.search(r"@dx\.op\.(rawBufferStore|textureStore|bufferStore)", ir.lines[i])]
+    need(stores == ["%mod.fgt.go"], f"a probe turn stores in {stores}")
+    need(not reach - loop, f"a probe turn leaves the loop: {sorted(reach - loop)}")
+    # ... and what it stores comes from its own point alone: the depth's instructions, followed back to the probe's
+    # position and distance (taken as they are), use none of the values the loop carries nor the ray's own sample
+    carried_names = {re.match(rf"\s+({V}) = phi ", ir.lines[i])[1] for i in range(*span[header])
+                     if re.match(rf"\s+{V} = phi ", ir.lines[i])}
+    ray = carried_names | {f"%mod.fg.r{n}" for n in range(4)} | {dt} | {new for _, new, _ in early}
+    seen, todo = set(), [depth]
+    while todo:
+        v = todo.pop()
+        if v in seen or v in (*pos, dist) or v not in ir.defs:
+            continue
+        seen.add(v)
+        need(v not in ray, f"{depth}: the depth into the cloud comes from the ray's {v}, not only from the sample's position")
+        todo += re.findall(V, re.sub(r"\s+;.*$", "", ir.lines[ir.defs[v]].split(" = ", 1)[1]))
+    need(len(seen) > 10, f"{depth}: its instructions weren't followed")
+    return (f"fog field: {nx} x {ny} x {nz} points of {FOG_FIELD_CELL_M:g} m, up to {FOG_FIELD_PROBES} probe turns "
+            f"(the unlit branch in {unlit[0]}, {n_exit} other way(s) out held, {held} of {carried} carried "
+            f"values held by a select, {len(early)} of them at the loop's top)")
+
+
+def apply_cloud_optical(ir: Ir, front: str | None = None, frame: dict | None = None) -> str:
     """ch_volumetric_clouds_render: the clouds' optical thickness (C16-C19),
     exactly stock while C16 <= 0.
 
@@ -2372,11 +3081,17 @@ def apply_cloud_optical(ir: Ir) -> str:
         sigma_n = 3 / C33 * (sigma / 0.01)^(1/3)
     (C33: the visibility at a cumulus core), weighted by the sample's
     distance t: sat((t - 1.5) / 1.5) (1 - smoothstep(100, 300, t)), and by
-    the liquid share 1 - the ice blend above. The extra density starts inside
-    the cloud: times smoothstep over the sample's depth into it
-    (NEAR_FOG_DEPTH_M), and only where the sim's extinction is a cloud's
-    (NEAR_FOG_SIGMA): the extinction is r sigma' + e c w max(sigma_n -
-    sigma', 0), r the view ramp. And only above the reported cloud base:
+    the liquid share 1 - the ice blend above (the distance weight instead:
+    1 - smoothstep over the view's optical depth in front of the sample, -ln T
+    with T the march's transmittance (front: find_cloud_step's T),
+    NEAR_FOG_TAU, times 1 - smoothstep(NEAR_FOG_CAP_M, t); the window of
+    100-300 m only for the earlier fog); sigma_n times min(sigma /
+    NEAR_FOG_KNEE, 1). It fades in from the cloud's surface, f smoothstep over
+    the sample's depth into the cloud (NEAR_FOG_FADE_M): the extinction is
+    r sigma' + w max(f sigma_n - r sigma', 0), r the view ramp. (With NEAR_FOG_OLD_BIT, the
+    earlier fog: r sigma' + e c w max(sigma_n - sigma', 0) without the knee, e
+    smoothstep over the sample's depth into the cloud, NEAR_FOG_DEPTH_M, c the
+    share of a cloud's extinction, NEAR_FOG_SIGMA.) And only above the reported cloud base:
     w also times sat((h - floor) / NEAR_FOG_FLOOR_FADE_M), the floor from the
     debug buffer: the generator's from its layers while fresh (LAYER_FLOOR:
     presets, injected weather), else the nearest METAR's (FOG_FLOOR: live
@@ -2385,9 +3100,16 @@ def apply_cloud_optical(ir: Ir) -> str:
     reported base (OVC004 at EDDF: ~30 m above the field), and the fog took a
     camera there for the inside of the cloud. The sample is at the end of
     its step near the camera (MSFS jitters it only beyond 40 m), so a pixel
-    on the wing integrates exactly the cloud in front of it."""
+    on the wing integrates exactly the cloud in front of it.
+
+    With the fog field (%mod.fg.on: FOG_FIELD_BIT, the fog on and not the earlier one; frame: find_march_frame's)
+    the fade f is the field's at the sample (%mod.ff.F, apply_fog_field's reader) instead of the smoothstep over
+    MSFS's depth, and the reach by distance the field's (emit_fog_field_box) instead of NEAR_FOG_CAP_M."""
+    frame = frame or find_march_frame(ir, find_cloud_step(ir))
     v = find_view_extinction(ir)
     prod, sigma, h = v["prod"], v["sigma"], v["height"]
+    front = front or find_cloud_step(ir)["T"]
+    need(ir.defs[front] in dominating_lines(ir, ir.defs[prod]), f"{front}: the transmittance doesn't reach the extinction")
     edges = find_cloud_edges(ir)
     _, step = view_march_step(ir, edges["ramps"][0][0])
     need(ir.defs[step] < ir.defs[prod], f"{step}: the march step comes after the extinction")
@@ -2401,6 +3123,19 @@ def apply_cloud_optical(ir: Ir) -> str:
     fade_m = NEAR_FOG_OUT_M - NEAR_FOG_FULL_M
     span = NEAR_FOG_SIGMA[1] - NEAR_FOG_SIGMA[0]
     d0, d1 = NEAR_FOG_DEPTH_M
+    f0, f1 = NEAR_FOG_FADE_M
+    u0, u1 = NEAR_FOG_TAU
+    k0, k1 = NEAR_FOG_CAP_M
+    need(all(ir.defs[p] in dominating_lines(ir, i) for p in frame["pos"]),
+         "the sample's position doesn't reach the extinction")
+    # (the camera's position worked out here again, cbuffer reads and a sum: held from before the march it would be
+    # a vector register through it on AMD)
+    box = Emitter("fb.")
+    memo, eye_lines = {}, []
+    eye = [clone_chain(ir, o, {}, "fbo.", eye_lines, memo) for o in frame["origin"]]
+    need(len(eye_lines) <= 24, f"the camera's position takes {len(eye_lines)} instructions")
+    reach = emit_fog_field_box(box, frame["pos"], eye)
+    box.lines[0:0] = eye_lines
     lines = [
         f"  %mod.op.r = fmul fast float {sigma}, {f32(1.0 / OPTICAL_REF)}",
         "  %mod.op.l = call float @dx.op.unary.f32(i32 23, float %mod.op.r)",
@@ -2421,7 +3156,12 @@ def apply_cloud_optical(ir: Ir) -> str:
         f"  %mod.nf.r = fmul fast float {sigma}, {f32(1.0 / OPTICAL_REF)}",
         "  %mod.nf.l = call float @dx.op.unary.f32(i32 23, float %mod.nf.r)",
         f"  %mod.nf.e = fmul fast float %mod.nf.l, {f32(NEAR_FOG_PROFILE)}",
-        "  %mod.nf.p = call float @dx.op.unary.f32(i32 21, float %mod.nf.e)",
+        "  %mod.nf.p0 = call float @dx.op.unary.f32(i32 21, float %mod.nf.e)",
+        # ... below NEAR_FOG_KNEE linear in the sim's extinction (not with the earlier fog)
+        f"  %mod.nf.kn0 = fmul fast float {sigma}, {f32(1.0 / NEAR_FOG_KNEE)}",
+        "  %mod.nf.kn = call float @dx.op.binary.f32(i32 36, float %mod.nf.kn0, float 1.000000e+00)",
+        "  %mod.nf.kns = select i1 %mod.nfc.old, float 1.000000e+00, float %mod.nf.kn",
+        "  %mod.nf.p = fmul fast float %mod.nf.p0, %mod.nf.kns",
         "  %mod.nf.v = fmul fast float %mod.nf.p, %mod.cnk",
         f"  %mod.nf.i0 = fadd fast float {t}, {f32(-NEAR_FOG_INNER_M)}",
         f"  %mod.nf.i1 = fmul fast float %mod.nf.i0, {f32(1.0 / NEAR_FOG_INNER_M)}",
@@ -2433,7 +3173,30 @@ def apply_cloud_optical(ir: Ir) -> str:
         "float 3.000000e+00)",
         "  %mod.nf.xx = fmul fast float %mod.nf.x, %mod.nf.x",
         "  %mod.nf.ss = fmul fast float %mod.nf.xx, %mod.nf.x3",
-        "  %mod.nf.wo = fsub fast float 1.000000e+00, %mod.nf.ss",
+        "  %mod.nf.wo0 = fsub fast float 1.000000e+00, %mod.nf.ss",
+        # (the new fog: by the view's optical depth in front, -ln T, and the distance cap)
+        f"  %mod.nf.ta0 = call float @dx.op.binary.f32(i32 35, float {front}, float {f32(1e-30)})",
+        "  %mod.nf.ta1 = call float @dx.op.unary.f32(i32 23, float %mod.nf.ta0)",
+        f"  %mod.nf.ta2 = call float @dx.op.tertiary.f32(i32 46, float %mod.nf.ta1, float {f32(-math.log(2.0) / (u1 - u0))}, "
+        f"float {f32(-u0 / (u1 - u0))})",
+        "  %mod.nf.ta3 = call float @dx.op.unary.f32(i32 7, float %mod.nf.ta2)",
+        "  %mod.nf.ta4 = call float @dx.op.tertiary.f32(i32 46, float %mod.nf.ta3, float -2.000000e+00, "
+        "float 3.000000e+00)",
+        "  %mod.nf.ta5 = fmul fast float %mod.nf.ta3, %mod.nf.ta3",
+        "  %mod.nf.ta6 = fmul fast float %mod.nf.ta5, %mod.nf.ta4",
+        "  %mod.nf.ta = fsub fast float 1.000000e+00, %mod.nf.ta6",
+        f"  %mod.nf.cp0 = call float @dx.op.tertiary.f32(i32 46, float {t}, float {f32(1.0 / (k1 - k0))}, "
+        f"float {f32(-k0 / (k1 - k0))})",
+        "  %mod.nf.cp1 = call float @dx.op.unary.f32(i32 7, float %mod.nf.cp0)",
+        "  %mod.nf.cp2 = call float @dx.op.tertiary.f32(i32 46, float %mod.nf.cp1, float -2.000000e+00, "
+        "float 3.000000e+00)",
+        "  %mod.nf.cp3 = fmul fast float %mod.nf.cp1, %mod.nf.cp1",
+        "  %mod.nf.cp4 = fmul fast float %mod.nf.cp3, %mod.nf.cp2",
+        "  %mod.nf.cp = fsub fast float 1.000000e+00, %mod.nf.cp4",
+        *box.lines,
+        f"  %mod.nf.cq = select i1 %mod.fg.on, float {reach}, float %mod.nf.cp",
+        "  %mod.nf.wn = fmul fast float %mod.nf.ta, %mod.nf.cq",
+        "  %mod.nf.wo = select i1 %mod.nfc.old, float %mod.nf.wo0, float %mod.nf.wn",
         "  %mod.nf.lq0 = fsub fast float 1.000000e+00, %mod.op.iw",
         # ... above the reported cloud base only (FOG_FLOOR; -1e30 without one)
         f"  %mod.nf.fl0 = fsub fast float {h}, %mod.nfc.h",
@@ -2456,7 +3219,22 @@ def apply_cloud_optical(ir: Ir) -> str:
         f"float {f32(-NEAR_FOG_SIGMA[0] / span)})",
         "  %mod.nf.cs = call float @dx.op.unary.f32(i32 7, float %mod.nf.c0)",
         "  %mod.nf.x1 = fmul fast float %mod.nf.x0, %mod.nf.rs",
-        "  %mod.nf.x2 = fmul fast float %mod.nf.x1, %mod.nf.cs",
+        "  %mod.nf.xo = fmul fast float %mod.nf.x1, %mod.nf.cs",
+        # the fog fading in from the cloud's surface: w max(f sigma_n - r sigma', 0), f smoothstep over the depth
+        f"  %mod.nf.g0 = call float @dx.op.tertiary.f32(i32 46, float {depth}, float {f32(1.0 / (f1 - f0))}, "
+        f"float {f32(-f0 / (f1 - f0))})",
+        "  %mod.nf.g = call float @dx.op.unary.f32(i32 7, float %mod.nf.g0)",
+        "  %mod.nf.g2 = call float @dx.op.tertiary.f32(i32 46, float %mod.nf.g, float -2.000000e+00, "
+        "float 3.000000e+00)",
+        "  %mod.nf.g1 = fmul fast float %mod.nf.g, %mod.nf.g",
+        "  %mod.nf.gs = fmul fast float %mod.nf.g1, %mod.nf.g2",
+        "  %mod.nf.gf = select i1 %mod.fg.on, float %mod.ff.F, float %mod.nf.gs",  # (the field's fade)
+        "  %mod.nf.tn = fmul fast float %mod.nf.gf, %mod.nf.v",
+        f"  %mod.nf.bn = fmul fast float {ramp}, %mod.op.s",
+        "  %mod.nf.dn0 = fsub fast float %mod.nf.tn, %mod.nf.bn",
+        "  %mod.nf.dn = call float @dx.op.binary.f32(i32 35, float %mod.nf.dn0, float 0.000000e+00)",
+        "  %mod.nf.xn = fmul fast float %mod.nf.dn, %mod.nf.w",
+        "  %mod.nf.x2 = select i1 %mod.nfc.old, float %mod.nf.xo, float %mod.nf.xn",
         "  %mod.nf.xe = select i1 %mod.cnoff, float 0.000000e+00, float %mod.nf.x2",
     ]
     new = ir.lines[i].replace(f", {sigma}", ", %mod.op.s", 1) if b == sigma else \
@@ -2474,6 +3252,9 @@ def apply_cloud_optical(ir: Ir) -> str:
         "  %mod.nfc.flags = bitcast float %mod.nfc.f to i32",
         "  %mod.nfc.b = and i32 %mod.nfc.flags, 64",
         "  %mod.nfc.bound = icmp ne i32 %mod.nfc.b, 0",
+        # the earlier in-cloud fog, for comparison (developers: C40 > 0)
+        f"  %mod.nfc.ob = and i32 %mod.nfc.flags, {NEAR_FOG_OLD_BIT}",
+        "  %mod.nfc.old = icmp ne i32 %mod.nfc.ob, 0",
         f"  %mod.nfc.at = select i1 %mod.nfc.bound, i32 {FOG_FLOOR}, i32 0",
         "  %mod.nfc.uh = call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind "
         f"{{ i32 0, i32 0, i32 {MOD_SPACE}, i8 1 }}, i32 0, i1 false)",
@@ -2504,9 +3285,64 @@ def apply_cloud_optical(ir: Ir) -> str:
         "  %mod.nfc.lok1 = and i1 %mod.nfc.lok0, %mod.nfc.fresh",
         "  %mod.nfc.lok = and i1 %mod.nfc.lok1, %mod.nfc.bound",
         "  %mod.nfc.h = select i1 %mod.nfc.lok, float %mod.nfc.lh, float %mod.nfc.hm",
+        # the fog field: the add-on's buffer holds it, with the fog on and not the earlier one
+        f"  %mod.fg.b0 = and i32 %mod.nfc.flags, {FOG_FIELD_BIT}",
+        "  %mod.fg.b1 = icmp ne i32 %mod.fg.b0, 0",
+        "  %mod.fg.b2 = and i1 %mod.fg.b1, %mod.nfc.bound",
+        "  %mod.fg.o0 = or i1 %mod.cnoff, %mod.nfc.old",
+        "  %mod.fg.o1 = xor i1 %mod.fg.o0, true",
+        "  %mod.fg.on = and i1 %mod.fg.b2, %mod.fg.o1",
     ]
     return (f"cloud optical thickness: {prod} = ramp * {sigma}, altitude {h}; in-cloud fog at distance {t}, "
             f"floor at {FOG_FLOOR:#x}")
+
+
+def apply_near_steps(ir: Ir, site: dict, prod: str) -> str:
+    """ch_volumetric_clouds_render, with the in-cloud fog on (not off, %mod.cnoff, nor the earlier fog,
+    %mod.nfc.old): the view march's step min(10 m + 0.006 t, ...) is at most (NEAR_STEP_TAU[0] + NEAR_STEP_TAU[1] t)
+    / sigma_prev (but at least NEAR_STEP_MIN_M), sigma_prev the extinction of the step before (prod, carried through
+    the march in a phi), at the first step C33's (%mod.cnk); exactly stock otherwise. site: find_cloud_step's (the stock names)."""
+    t, dt = site["t"], site["dt"]
+    sel = re.match(rf"\s+{re.escape(dt)} = select i1 (\S+), float (\S+), float (\S+)$", ir.lines[ir.defs[dt]])
+    need(sel, f"{dt}: the step isn't a select")
+    mins = [o for o in sel.groups()[1:] if o in ir.defs
+            and re.match(rf"\s+{re.escape(o)} = call float @dx\.op\.binary\.f32\(i32 36, ", ir.lines[ir.defs[o]])]
+    need(len(mins) == 1, f"{dt}: {len(mins)} min() operands (the step before the march's end)")
+    m = mins[0]
+    # the loop: t's phi gives the preheader and the latch
+    ph = re.match(rf"\s+{re.escape(t)} = phi float \[ \S+, (\S+) \], \[ \S+, (\S+) \]$", ir.lines[ir.defs[t]])
+    need(ph, f"{t}: not a two-way phi")
+    pre, latch = ph.groups()
+    need(prod in ir.defs, f"{prod}: no extinction")
+    latch_end = block_label_at(ir, latch)
+    while not re.match(r"\s+(br|ret|switch) ", ir.lines[latch_end]):
+        latch_end += 1
+    need(ir.defs[prod] in dominating_lines(ir, latch_end), f"{prod}: doesn't reach the march's latch {latch}")
+    # the extinction carried: a phi beside t's
+    ir.lines[ir.defs[t]:ir.defs[t] + 1] = [
+        ir.lines[ir.defs[t]],
+        f"  %mod.ns.sp = phi float [ %mod.ns.i, {pre} ], [ {prod}, {latch} ]",
+    ]
+    ir.reindex()
+    i = ir.defs[m]
+    a, b = NEAR_STEP_TAU
+    ir.lines[i:i + 1] = [
+        ir.lines[i].replace(f"{m} = ", "%mod.ns.m0 = ", 1),
+        f"  %mod.ns.a = call float @dx.op.tertiary.f32(i32 46, float {t}, float {f32(b)}, float {f32(a)})",
+        f"  %mod.ns.s = call float @dx.op.binary.f32(i32 35, float %mod.ns.sp, float {f32(1e-6)})",
+        "  %mod.ns.l0 = fdiv fast float %mod.ns.a, %mod.ns.s",
+        f"  %mod.ns.l = call float @dx.op.binary.f32(i32 35, float %mod.ns.l0, float {f32(NEAR_STEP_MIN_M)})",
+        "  %mod.ns.m1 = call float @dx.op.binary.f32(i32 36, float %mod.ns.m0, float %mod.ns.l)",
+        f"  {m} = select i1 %mod.ns.keep, float %mod.ns.m0, float %mod.ns.m1",
+    ]
+    # ... the first step's: C33's extinction (read once at the entry, after the prologue)
+    after = next(k for k, l in enumerate(ir.lines) if l.startswith("  %mod.nfc.h = select "))  # (the fog's entry lines)
+    ir.lines[after + 1:after + 1] = [
+        "  %mod.ns.keep = or i1 %mod.cnoff, %mod.nfc.old",
+        "  %mod.ns.i = select i1 %mod.ns.keep, float 0.000000e+00, float %mod.cnk",
+    ]
+    ir.reindex()
+    return f"near steps at most {a:g} + {b:g} t optical depth (the step before's extinction {prod})"
 
 
 def dominating_lines(ir: Ir, at: int) -> set:
@@ -2645,8 +3481,9 @@ def apply_cloud_inside(ir: Ir, site: dict) -> str:
 
     The sim's clouds are almost uniform inside, so the in-cloud fog is a
     featureless veil. Within NEAR_FOG_OUT_M of the camera (in a guarded block,
-    so farther samples cost nothing), the view march's erosion noise is looked
-    up at the INSIDE_PERIODS_M, Earth-fixed through the noise frame:
+    so farther samples cost nothing; faded out from INSIDE_FADE_M, so nothing
+    jumps where it stops), the view march's erosion noise is looked up at the
+    INSIDE_PERIODS_M, Earth-fixed through the noise frame:
       - density: the fog's target extinction times
         m = clamp(1 + C34 * INSIDE_DENSITY_GAIN * (n1 - n2), INSIDE_DENSITY_MIN,
                   INSIDE_DENSITY_MAX),
@@ -2659,7 +3496,8 @@ def apply_cloud_inside(ir: Ir, site: dict) -> str:
     need(at is not None, "no in-cloud fog (apply_cloud_optical) to structure")
     t = re.match(r"  %mod\.nf\.i0 = fadd fast float (\S+), ", next(l for l in ir.lines if l.startswith("  %mod.nf.i0 = ")))[1]
     pre = Emitter("in.c.")
-    near = pre.cmp("olt", chain_at(ir, t, at, "in.t", pre.lines, {}), NEAR_FOG_OUT_M)
+    tt = chain_at(ir, t, at, "in.t", pre.lines, {})
+    near = pre.cmp("olt", tt, NEAR_FOG_OUT_M)
     cond = pre.new(f"and i1 {near}, {pre.new('xor i1 %mod.cisoff, true')}")
     body = Emitter("in.b.")
     # the noise frame and the 8 km lookup's lod, where the stock march computes
@@ -2684,6 +3522,11 @@ def apply_cloud_inside(ir: Ir, site: dict) -> str:
     n1, n2, ns = noise(c1, lod1), noise(c2, lod2), noise(cs, lod1)
     m = body.min(body.max(body.mad(body.sub(n1, n2), "%mod.cikd", 1.0), INSIDE_DENSITY_MIN), INSIDE_DENSITY_MAX)
     f = body.min(body.max(body.mad(body.sub(n1, ns), "%mod.cikl", 1.0), INSIDE_LIGHT_RANGE[0]), INSIDE_LIGHT_RANGE[1])
+    # (faded out toward NEAR_FOG_OUT_M)
+    xf = body.sat(body.mad(tt, 1.0 / (NEAR_FOG_OUT_M - INSIDE_FADE_M), -INSIDE_FADE_M / (NEAR_FOG_OUT_M - INSIDE_FADE_M)))
+    keep = body.sub(1.0, body.mul(body.mul(xf, xf), body.mad(xf, -2.0, 3.0)))
+    m = body.mad(body.sub(m, 1.0), keep, 1.0)
+    f = body.mad(body.sub(f, 1.0), keep, 1.0)
     lines, names, edits = guard_block(ir, at, cond, body.lines, {"m": (m, "1.000000e+00"), "f": (f, "1.000000e+00")},
                                       "in")
     # the fog's target extinction times m; the light factor once the fog's weight is known
@@ -2900,7 +3743,11 @@ def patch_forward_fog(text: str, world_only: bool = True, distance: str = "view"
     distance d: T = exp(-sigma clamp(d - NEAR_FOG_INNER_M, 0, NEAR_FOG_OUT_M)),
     sigma the cloud renderer's record (apply_cloud_fog_record) averaged over
     its fresh points (stale ones count as clear; those that see the cockpit,
-    their sample within FOG_COCKPIT_M, are left out). The fog colour L: the
+    their sample within FOG_COCKPIT_M, are left out); where the screen place
+    is known and the fog profile fresh around it (emit_profile_taus), instead
+    T = exp(-(tau(min(d, NEAR_FOG_OUT_M)) - tau(NEAR_FOG_INNER_M))), tau the profile's optical depth
+    along the fragment's own view (the cloud renderer's, as the airframe's
+    around it). The fog colour L: the
     merge's grid (FOG_GRID, patch_fog_scale), bilinear at the fragment's place
     on the screen over the cells with cloud enough (FOG_GRID_ALPHA), so it is
     the colour of the fog around it; else the record's radiance, bilinear
@@ -3092,6 +3939,15 @@ def patch_forward_fog(text: str, world_only: bool = True, distance: str = "view"
             light = [em.select(from_grid, em.mul(gsum[c], ginv), light[c]) for c in range(3)]
         dd = em.min(em.max(em.add(dist, -NEAR_FOG_INNER_M), 0.0), NEAR_FOG_OUT_M)
         T = em.exp2(em.mul(em.mul(sigma, dd), -1.4426950408889634))
+        if uv is not None:
+            # ... or, where the fog profile is fresh around the fragment, the cloud renderer's own optical depth along
+            # its view to its distance (25 Nov, the user: the spinning fan fogged later than the airframe around it,
+            # and sometimes only partly: the record's four points see only the first step near the camera)
+            ptaus, pfresh = emit_profile_taus(em, u, tuple(uv), dist, frame)
+            # (from NEAR_FOG_INNER_M, as the record's: nearer the guard leaves it stock)
+            ptau = em.sub(emit_profile_tau_at(em, ptaus, em.min(dist, NEAR_FOG_OUT_M)),
+                          emit_profile_tau_at(em, ptaus, f32(NEAR_FOG_INNER_M)))
+            T = em.select(pfresh, em.exp2(em.mul(ptau, -1.4426950408889634)), T)
         haze = em.sub(1.0, T)
         foggy = em.cmp("ogt", haze, 0.0)  # (no fog: exactly T src, whatever L)
         alpha = stores.get((0, 3), (0, "1.000000e+00"))[1]
@@ -3157,9 +4013,10 @@ def merge_colour(ir: Ir) -> tuple[list, str]:
     return rgb, a
 
 
-def patch_fog_scale(text: str) -> tuple[str, str]:
+def patch_fog_scale(text: str, lamps: bool = False) -> tuple[str, str]:
     """ph_volumetric_clouds_merge, for the forward pass's fog
-    (patch_forward_fog); output unchanged:
+    (patch_forward_fog); output unchanged (lamps: then the aircraft's lights in
+    the fog, apply_lamp_merge, which changes it while their switch is on):
       - its factor from the clouds' colour to the scene's, Global[86].x
         Global[86].y User[0].z^2 (this pass's User; the larger variants, which
         also read User[0].x, take User[0].x User[0].z), to FOG_SCALE with the
@@ -3239,9 +4096,11 @@ def patch_fog_scale(text: str) -> tuple[str, str]:
     body.lines.append(f"  call void @dx.op.rawBufferStore.f32(i32 140, %dx.types.Handle {u}, i32 {FOG_SCALE}, "
                       f"i32 undef, float %mod.fs.f, float {stamp}, float undef, float undef, i8 3, i32 4)")
     guarded("fs", cond, body.lines)
-    return finish(ir, debug_uav=True), (f"fog scale at {FOG_SCALE:#x}: G[86].x G[86].y U[0].z "
-                                        f"U[0].{'x' if 0 in comps else 'z'}; fog colour grid "
-                                        f"{FOG_GRID_N[0]} x {FOG_GRID_N[1]} at {FOG_GRID:#x}")
+    what = (f"fog scale at {FOG_SCALE:#x}: G[86].x G[86].y U[0].z U[0].{'x' if 0 in comps else 'z'}; fog colour grid "
+            f"{FOG_GRID_N[0]} x {FOG_GRID_N[1]} at {FOG_GRID:#x}")
+    if lamps:
+        what += "; " + apply_lamp_merge(ir)
+    return finish(ir, debug_uav=True), what
 
 
 def position_w(ir: Ir, w: bool = True) -> int:
@@ -3627,6 +4486,29 @@ def apply_cloud_shape(ir: Ir) -> str:
         else:  # (the cloud constant itself: a copy here held a register through the march on AMD)
             slope = []
         kq = f"{p}kq" if k == 0 else "%mod.cek"
+        if k == 0:
+            # ... and softer near the camera (NEAR_EDGE_*): the ramp's input over 1 + (NEAR_EDGE_SOFT - 1) w and the
+            # sharpening faded out by w, w = C0 (1 - smoothstep over the sample's distance, NEAR_EDGE_M); exactly
+            # as before where w is 0 (the lines the cloud types rewrite stay as they were: kq and the ceoff select)
+            need(ir.defs[t] < j, f"{t}: the sample's distance comes after the view ramp")
+            ne = Emitter("ne.")
+            nx = ne.sat(ne.mul(ne.sub(t, NEAR_EDGE_M[0]), 1.0 / (NEAR_EDGE_M[1] - NEAR_EDGE_M[0])))
+            far = ne.mul(ne.mul(nx, nx), ne.mad(nx, -2.0, 3.0))
+            w = ne.mul("%mod.cmix", ne.sub(1.0, far))
+            inv = ne.div(1.0, ne.mad(w, NEAR_EDGE_SOFT - 1.0, 1.0))
+            r2 = ne.sat(ne.sub(1.5, ne.exp2(ne.mul(ne.mul(x, inv), EDGE_SLOPE))))
+            k2 = ne.mad(ne.sub(1.0, kq), w, kq)
+            s2 = ne.sat(ne.mad(ne.sub(r2, 0.5), k2, 0.5))
+            soft_off = ne.cmp("ole", w, 0.0)
+            edits.append((j, [
+                ir.lines[j].replace(f"{ramp} = ", f"{p}r = ", 1),
+                f"  {p}c = fsub fast float {p}r, 5.000000e-01",
+                *slope,
+                *ne.lines,
+                f"  {p}o = select i1 %mod.ceoff, float {p}r, float {s2}",
+                f"  {ramp} = select i1 {soft_off}, float {p}o, float {s2}",
+            ]))
+            continue
         edits.append((j, [
             ir.lines[j].replace(f"{ramp} = ", f"{p}r = ", 1),
             f"  {p}c = fsub fast float {p}r, 5.000000e-01",
@@ -4466,7 +5348,9 @@ def shadow_map_pixel_lines(em: Emitter, dirs) -> dict:
     age = em.new(f"and i32 {em.new(f'sub i32 {frame}, {written}')}, 65535")
     fresh = em.new(f"icmp ule i32 {age}, {SIL_FRESH_FRAMES}")
     usable = em.new(f"and i1 {fresh}, {em.cmp('ogt', c0, 0.0)}")
-    ok = em.new(f"and i1 {em.new(f'and i1 {on}, {fset}')}, {usable}")
+    # (named: at night the window, in the sun's frame, gives way to the capsules along the moon, apply_cloud_moon)
+    ok = "%mod.shm.ok"
+    em.lines.append(f"  {ok} = and i1 {em.new(f'and i1 {on}, {fset}')}, {usable}")
     U = [comp(h1, k) for k in range(4)]
     V = [comp(h2, k) for k in range(4)]
     du = em.mad(U[2], dirs[2], em.mad(U[1], dirs[1], em.mul(U[0], dirs[0])))
@@ -4480,7 +5364,9 @@ def shadow_map_pixel_lines(em: Emitter, dirs) -> dict:
     hwritten = em.new(f"and i32 {hframe}, 65535")
     hage = em.new(f"and i32 {em.new(f'sub i32 {frame}, {hwritten}')}, 65535")
     hfresh = em.new(f"and i1 {em.new(f'and i1 {on}, {hset}')}, {em.new(f'icmp ule i32 {hage}, {SIL_FRESH_FRAMES}')}")
-    vcam = em.select(hfresh, em.sat(comp(h5, 0)), 1.0)
+    # (named: at night that header, the sun's terrain shadow at the camera, counts as 1, apply_cloud_moon)
+    vcam = "%mod.shm.vc"
+    em.lines.append(f"  {vcam} = select i1 {hfresh}, float {em.sat(comp(h5, 0))}, float 1.000000e+00")
     # the shadow is on with C12 > 0 and either the capsules (cockpit, span) or the window
     stale = em.new(f"xor i1 {ok}, true")
     off = em.new(f"or i1 %mod.cshoff0, {em.new(f'and i1 %mod.cshoff1, {stale}')}")
@@ -4958,8 +5844,8 @@ def apply_cloud_tilt_view(ir: Ir, march: dict | None, site: dict) -> str:
 # Developers, the cost profile (tools/build_ab.py --leave-out): cloud renderer features left out of patch_clouds, so
 # that the A/B mode measures what each one costs. Empty in every build.
 PROFILE_LEAVE_OUT: set[str] = set()
-CLOUD_FEATURES = ("haze", "optical", "untile", "detail", "shape", "types", "ms", "phase", "inside", "fogrec", "tilt",
-                  "dump")
+CLOUD_FEATURES = ("haze", "optical", "untile", "detail", "shape", "types", "ms", "phase", "ambient", "inside", "fogrec",
+                  "tilt", "moon", "lights", "dump")
 
 
 # The lean set (2026-11-19): the cloud renderer without the features few use that slow it by their mere presence, the
@@ -4979,6 +5865,11 @@ def patch_clouds(text: str, lean: bool = False) -> tuple[str, str]:
     ir = Ir(text)
     inside_site = find_inside_site(ir)  # (in the stock IR; applied last)
     march = find_sun_march(ir, find_cloud_ms(ir))  # (likewise)
+    moon_site = find_cloud_moon(ir)  # (likewise)
+    light_site = find_cloud_step(ir)  # (likewise)
+    field_frame = find_march_frame(ir, light_site)  # (likewise)
+    ambient_site = find_cloud_ambient(ir)  # (likewise)
+    view_ext = find_view_extinction(ir)["prod"]  # (likewise: the name stays when apply_cloud_optical rewrites it)
     leave_out = set(PROFILE_LEAVE_OUT) | (set(LEAN_LEAVE_OUT) if lean else set())
     need(leave_out <= set(CLOUD_FEATURES), f"unknown cloud features: {sorted(leave_out - set(CLOUD_FEATURES))}")
 
@@ -4989,7 +5880,7 @@ def patch_clouds(text: str, lean: bool = False) -> tuple[str, str]:
         ir.reindex()
         return out
     colour = step("haze", apply_cloud_ap)
-    optical = step("optical", apply_cloud_optical)  # (before apply_cloud_shape renames the edge ramps)
+    optical = step("optical", apply_cloud_optical, light_site["T"], field_frame)  # (before apply_cloud_shape renames the edge ramps)
     untile = step("untile", apply_cloud_untile)  # (its offset coordinates keep their names; the finer octave inherits them)
     optical += "; " + untile
     detail = step("detail", apply_cloud_detail)
@@ -4997,6 +5888,7 @@ def patch_clouds(text: str, lean: bool = False) -> tuple[str, str]:
     types = step("types", apply_cloud_types)
     ms = step("ms", apply_cloud_ms)
     phase = step("phase", apply_cloud_phase)
+    phase += "; " + step("ambient", apply_cloud_ambient, ambient_site)
     inside = step("inside", apply_cloud_inside, inside_site)
     inside += "; " + step("fogrec", apply_cloud_fog_record, inside_site)
     inside += "; " + step("tilt", apply_cloud_tilt_view, march, inside_site)
@@ -5016,9 +5908,15 @@ def patch_clouds(text: str, lean: bool = False) -> tuple[str, str]:
                                  for n, v in [(f"%mod.gl.t{k}", 0.0) for k in range(3)] + [("%mod.sh.f", 1.0)]
                                  if re.search(rf"{re.escape(n)}(?![\w.])", body) and n not in ir.defs]
         ir.reindex()
+    moon = step("moon", apply_cloud_moon, moon_site)  # (last: it swaps the Light values the steps before find by their loads)
+    moon += "; " + step("lights", apply_cloud_fog_profile, light_site)  # (after it: its own sun reads stay the sun's)
+    if "optical" not in leave_out:
+        # (late: the copies the steps before make of the march's chains, light_volume_at_camera's, keep MSFS's step)
+        optical += "; " + apply_near_steps(ir, light_site, view_ext)
+        optical += "; " + apply_fog_field(ir, light_site, field_frame, view_ext)  # (last: every value the loop carries)
     user = step("dump", append_user_dump)
     return finish(ir, cloud=True, debug_uav=True), (f"{colour}; {optical}; {detail}; {shape}; {types}; {ms}; {phase}; "
-                                                    f"{inside}; {user}")
+                                                    f"{inside}; {moon}; {user}")
 
 
 DEBUG_REGION_SHADOW = 2048       # ch_deferred_shadows: its 720-byte shadow cbuffer, 43 registers
@@ -7978,10 +8876,2141 @@ def append_user_dump(ir: Ir) -> str:
     return "User dump" + (", sky light SH" if sh else "")
 
 
+FRUSTUM_SIGMA_SCALE = 0.1  # the frustum pass's extinction (1/m) per unit of its cloud term, as the view march's: 0.1 c
+
+
+def frustum_taps(ir: Ir) -> list[dict]:
+    """ch_volumetric_clouds_frustrum_pass1's density taps, in order: per tap the product of its boundary ramp and
+    its cloud term c = |2g - 1|^2 ("prod", "c"), the taps' spacing in metres ("step", the ramp's own: len / 3 of
+    the slice) and the tap's altitude ("height", before the weather volume's max(0, h) / 16000)."""
+    edges = find_cloud_edges(ir)
+    heights = []
+    for n, (kind, a, b) in ir.binops.items():
+        if kind != "fmul" or VOLUME_HEIGHT_SCALE not in (a, b):
+            continue
+        m = a if b == VOLUME_HEIGHT_SCALE else b
+        mm = re.match(rf"\s+{re.escape(m)} = call float @dx\.op\.binary\.f32\(i32 35, float (\S+), float (\S+)\)",
+                      ir.lines[ir.defs[m]] if m in ir.defs else "")
+        if mm and "0.000000e+00" in (mm[1], mm[2]):
+            h = mm[2] if mm[1] == "0.000000e+00" else mm[1]
+            if h.startswith("%"):
+                heights.append((ir.defs[n], h))
+    taps = []
+    for x, ramp in edges["ramps"]:
+        users = [n for n, (kind, a, b) in ir.binops.items() if kind == "fmul" and ramp in (a, b)]
+        need(len(users) == 1, f"{ramp}: {len(users)} products with the ramp")
+        prod = users[0]
+        _, a, b = ir.binops[prod]
+        c = b if a == ramp else a
+        need(c in ir.binops and ir.binops[c][0] == "fmul" and ir.binops[c][1] == ir.binops[c][2],
+             f"{prod}: the cloud term {c} isn't a square")
+        _, step = view_march_step(ir, x)
+        before = [(i, h) for i, h in heights if i < ir.defs[prod]]
+        need(before, f"{prod}: no weather-volume altitude before it")
+        taps.append({"prod": prod, "c": c, "step": step, "height": max(before)[1]})
+    return taps
+
+
+def patch_cloud_frustum(text: str) -> tuple[str, str]:
+    """ch_volumetric_clouds_frustrum_pass1: the cloud frustum volume with the clouds' optical thickness (C16-C19,
+    apply_cloud_optical's), exactly stock while that's off (%mod.cooff: C16 <= 0 or Mod Clouds off).
+
+    MSFS fades what it draws after the clouds by this volume: city lights and the other light points, glows, glass,
+    particles (notes/fog-and-transparents.md). With the stock extinction they shone through the mod's denser
+    clouds (#28). Per slice the pass takes 3 density taps; at each, its cloud term c (the extinction 0.1 c times
+    the boundary ramp, rain added unchanged) becomes 10 sigma'(0.1 c, h), sigma' the view march's mapping with
+    the tap's altitude h, without its cap per step (OPTICAL_STEP_TAU: the view march's against its jittered surface,
+    which would let a dense far slice through e^-6 where stock lets through nothing). Not in it, the view march's
+    alone: the cloud types (C23-C27), crisper edges (C8), the in-cloud fog (C33, C34)."""
+    ir = Ir(text)
+    taps = frustum_taps(ir)
+    need(len(taps) == 3, f"{len(taps)} density taps (3 expected)")
+    steps = {t["step"] for t in taps}
+    need(len(steps) == 1, f"the taps' spacings differ: {sorted(steps)}")
+    # the slice's optical depth: exp2(-0.1 spacing log2(e) sum), spacing = k (2n + 1): its literal from k
+    step = steps.pop()
+    kind, a, b = ir.binops.get(step, ("", "", ""))
+    need(kind == "fmul" and (a.startswith("%")) != (b.startswith("%")), f"{step}: the spacing isn't n times a literal")
+    n, k = (a, b) if a.startswith("%") else (b, a)
+    scale = [float(literal_value(o)) for kind2, a2, b2 in ir.binops.values() if kind2 == "fmul" and n in (a2, b2)
+             for o in (a2, b2) if o != n and not o.startswith("%") and o != k]
+    want = -FRUSTUM_SIGMA_SCALE * float(literal_value(k)) * LOG2E_F
+    need(any(abs(s / want - 1) < 1e-5 for s in scale), f"no extinction scale {want:.6g} beside the spacing ({scale})")
+    for i, tap in reversed(list(enumerate(taps))):
+        em = Emitter(f"fr{i}.")
+        s = em.mul(tap["c"], FRUSTUM_SIGMA_SCALE)
+        p = em.exp2(em.mul(em.unary(23, em.mul(s, 1.0 / OPTICAL_REF)), "%mod.cog"))
+        w = em.mul(p, "%mod.cok")
+        iw = em.sat(em.mul(em.add(em.sub(tap["height"], "%mod.coh"), OPTICAL_ICE_BLEND_M), 1.0 / OPTICAL_ICE_BLEND_M))
+        m = em.mad(em.sub(em.mul(s, "%mod.coki"), w), iw, w)
+        cn = em.select("%mod.cooff", tap["c"], em.mul(m, 1.0 / FRUSTUM_SIGMA_SCALE))
+        at = ir.defs[tap["prod"]]
+        lhs, rhs = ir.lines[at].split(" = ", 1)
+        new = re.sub(rf"{re.escape(tap['c'])}(?![\w.])", cn, rhs, count=1)
+        need(new != rhs, f"{tap['prod']}: couldn't substitute the cloud term")
+        ir.lines[at:at + 1] = em.lines + [f"{lhs} = {new}"]
+        ir.reindex()
+    return finish(ir, cloud=True), f"cloud frustum: optical thickness at {len(taps)} density taps"
+
+
+# ---- Moonlit clouds (2026-11-22). MSFS lights its clouds by the moon (Light c2 its direction, c3 its illuminance,
+# the moon's extinction map) through the sky visibility above each sample alone: the light volume's .g, which scales
+# the ambient too. Nothing is computed toward the moon. ch_cloudLightMap marches along c0 only, and at night that
+# march goes below the ground at once and stores 0 (.r, the visibility toward the light). So the moon adds no lit
+# side, no shaded side and no bright edges: it brightens clouds in the ambient's own pattern, and auto exposure takes
+# that out (the user, 22 Nov: clouds don't reflect moonlight at all). All 140 variants alike.
+# Once the sun is well below the horizon, the clouds' whole sunlight path points at the moon instead:
+# ch_cloudLightMap marches toward c2 (patch_cloud_light_map), and the cloud renderer reads c2, c3 and the moon's
+# extinction map in place of c0, c1 and the sun's (apply_cloud_moon), with every mod feature on that path. The
+# sunlight has left the clouds by then (a cloud at 15 km sees the sun to about 4 deg below the horizon). The moon
+# fades in on that path from MOON_SUN_SIN[0] to MOON_SUN_SIN[1] below the horizon (its visibility S' scaled), while
+# the sim's flat moon term fades out. Only with Mod Clouds on (C0 > 0); exactly stock otherwise and by day.
+# Other readers of the light volume's .r at night: the sun's in-scatter in the aerial perspective (ps_deferredRendering)
+# and the screen's cloud shadow for the sun's direct light (ph_volumetric_clouds_shadow's .x), both times the sun's
+# light, 0 at night; the ground's direct moonlight takes that shadow's .y (the sky visibility), unchanged.
+MOON_SUN_SIN = (math.sin(math.radians(6.0)), math.sin(math.radians(10.0)))
+
+
+def light_cbuffer(ir: Ir) -> str:
+    """The annotated handle of the Light cbuffer (176 bytes: c0 the sun's direction, c1 its illuminance, c2 the
+    moon's direction, c3 its illuminance)."""
+    found = [h for h, (_, size) in ir.cbs.items() if size == 176]
+    need(len(found) == 1, f"{len(found)} Light cbuffers")
+    return found[0]
+
+
+def light_extracts(ir: Ir, light: str, reg: int) -> dict:
+    """The components 0-2 of the Light cbuffer's register reg, but the night switch's: {component: [names]}."""
+    out = {}
+    for name, (load, comp) in ir.extracts.items():
+        if comp < 3 and not name.startswith("%mod.mn") and ir.loads.get(load) == (light, reg):
+            out.setdefault(comp, []).append(name)
+    return out
+
+
+def moon_night_lines(em: Emitter, light: str) -> dict:
+    """The night switch from the Light cbuffer (its annotated handle light): night once the sun is MOON_SUN_SIN[0]
+    below the horizon with Mod Clouds on; the moon's share, 0 to 1 from MOON_SUN_SIN[0] to MOON_SUN_SIN[1] below
+    (its weight w on the light's path, select(night, share, 1); the flat moon term's, keep = 1 - share at night);
+    the moon's direction (c2) and illuminance (c3). Uniform values (Emitter.uniform)."""
+    sy = em.uniform(em.ext(em.load(light, 0), 1))
+    below = em.cmp("olt", sy, -MOON_SUN_SIN[0])
+    night = em.new(f"and i1 {below}, {em.cmp('ogt', '%mod.cmix', 0.0)}")
+    em.lines.append(f"  %mod.mn.day = xor i1 {night}, true")
+    share = em.sat(em.mul(em.sub(em.sub(0.0, sy), MOON_SUN_SIN[0]), 1.0 / (MOON_SUN_SIN[1] - MOON_SUN_SIN[0])))
+    moon_dir, moon_e = em.load(light, 2), em.load(light, 3)
+    return {"night": night, "w": em.uniform(em.select(night, share, 1.0)),
+            "keep": em.uniform(em.select(night, em.sub(1.0, share), 1.0)),
+            "dir": [em.uniform(em.ext(moon_dir, k)) for k in range(3)],
+            "e": [em.uniform(em.ext(moon_e, k)) for k in range(3)]}
+
+
+def swap_light_lines(ir: Ir, names: dict, night: str, alt: list, tag: str) -> list:
+    """Edits (line index, lines): each stock component k of a Light register (names, light_extracts') becomes
+    select(night, alt[k], its own value) under its own name, so that every use, the sim's and ours, reads it."""
+    edits = []
+    for k, group in names.items():
+        for i, name in enumerate(group):
+            at = ir.defs[name]
+            em = Emitter(f"{tag}{k}.{i}.")
+            own = em.new(ir.lines[at].split(" = ", 1)[1])
+            pick = em.select(night, alt[k], own)
+            edits.append((at, em.lines + [f"  {name} = call float @dx.op.waveReadLaneFirst.f32(i32 118, float {pick})"]))
+    return edits
+
+
+def operand_sub(line: str, old: str, new: str) -> str:
+    """line with the operand old replaced by new on its right-hand side."""
+    lhs, rhs = line.split(" = ", 1) if " = " in line else ("", line)
+    rhs = re.sub(rf"{re.escape(old)}(?![\w.])", new, rhs)
+    return f"{lhs} = {rhs}" if lhs else rhs
+
+
+def apply_edits(ir: Ir, edits: list) -> None:
+    """Replaces each line index by its lines, from the bottom up; then reindexes."""
+    for at, lines in sorted(edits, key=lambda e: e[0], reverse=True):
+        ir.lines[at:at + 1] = lines
+    ir.reindex()
+
+
+SAMPLE = re.compile(rf"^\s+({V}) = call %dx\.types\.ResRet\.f32 @dx\.op\.sampleLevel\.f32\(i32 62, "
+                    rf"%dx\.types\.Handle ({V}), %dx\.types\.Handle ({V}), (.*?)\)(\s+;.*)?$")
+
+
+def find_cloud_moon(ir: Ir) -> dict:
+    """ch_volumetric_clouds_render's light terms, in the stock IR: per channel the sun's E_c P_c S' t_c (Light c1,
+    its phase, the visibility S', the sun's extinction map; P_c and S' in either order) and the sim's moon term (X_c c3_c) t'_c, X_c the moon's
+    phase (in some variants times a tint) times the sky visibility above (moon_products: {M_c: X_c}); the two maps'
+    samples (at the same coordinates)."""
+    light = light_cbuffer(ir)
+    sun_e, moon_e = light_extracts(ir, light, 1), light_extracts(ir, light, 3)
+    need(sorted(sun_e) == [0, 1, 2], "the sun's illuminance (c1)")
+    need(sorted(moon_e) == [0, 1, 2] and all(len(v) == 1 for v in moon_e.values()), "the moon's illuminance (c3)")
+
+    def fmul_users(v):
+        return [(n, b if a == v else a) for n, (op, a, b) in ir.binops.items() if op == "fmul" and v in (a, b)]
+    # the moon term: (X_c c3_c) t'_c (X_c the same for every channel, or the phase times a tint per channel)
+    xs, moon_samples = {}, set()
+    for k, (e,) in moon_e.items():
+        users = fmul_users(e)
+        need(len(users) == 1, f"{e}: {len(users)} products with the moon's illuminance")
+        m, x = users[0]
+        xs[m] = x
+        outer = fmul_users(m)
+        need(len(outer) == 1 and outer[0][1] in ir.resret and ir.resret[outer[0][1]][1] == k,
+             f"{m}: not times the moon's extinction map")
+        moon_samples.add(ir.resret[outer[0][1]][0])
+    need(len(moon_samples) == 1, "the moon's map in several samples")
+    moon_sample = moon_samples.pop()
+    # the sun term: ((E_c f) f') t_c, {f, f'} the phase P_c (it reaches the phase's blend toward 1/4 pi,
+    # find_cloud_ms) and S' (it doesn't), in either order
+    adds = find_cloud_ms(ir)["adds"]
+    sprime, sun_maps = set(), {}
+    for k, group in sun_e.items():
+        for e in group:
+            for ep, f1 in fmul_users(e):
+                for eps, f2 in fmul_users(ep):
+                    for _, t in fmul_users(eps):
+                        if not (t in ir.resret and ir.resret[t][1] == k):
+                            continue
+                        phase = [f for f in (f1, f2) if any(reaches(ir, f, add) for add in adds)]
+                        need(len(phase) == 1, f"channel {k}: {len(phase)} of {f1}, {f2} are the sun's phase")
+                        sprime.add(f2 if phase[0] == f1 else f1)
+                        need(sun_maps.get(k, t) == t, f"channel {k}: two of the sun's maps")
+                        sun_maps[k] = t
+    need(len(sprime) == 1, f"{len(sprime)} candidates for the sun's visibility S' ({sorted(sprime)[:4]})")
+    need(sorted(sun_maps) == [0, 1, 2], f"the sun's map in channels {sorted(sun_maps)}")
+    sun_samples = {ir.resret[t][0] for t in sun_maps.values()}
+    need(len(sun_samples) == 1, "the sun's map in several samples")
+    sun_sample = sun_samples.pop()
+    m11, m12 = (SAMPLE.match(ir.lines[ir.defs[s]]) for s in (sun_sample, moon_sample))
+    need(m11 and m12 and m11[4] == m12[4], "the sun's and the moon's maps at different coordinates")
+    # the terrain map's ramp in S = ramp * T (find_sun_march's "layer"; Global[92]'s map, the sun's shadow of the
+    # terrain: 0 low down at night, 1 by day under an overcast), in 60 of the 140 variants
+    visible = ir.unary[find_cloud_ms(ir)["s"]][1]
+    layer = None
+    if ir.binops.get(visible, ("",))[0] == "fmul":
+        factors = ir.binops[visible][1:]
+        is_phi = [bool(PHI.match(ir.lines[ir.defs[o]])) if o in ir.defs else False for o in factors]
+        if sum(is_phi) == 1:
+            layer = factors[0] if is_phi[1] else factors[1]
+    return {"layer": layer, "moon_products": xs, "moon_sample": moon_sample, "sun_sample": sun_sample,
+            "sun_maps": sun_maps, "sprime": sprime.pop()}
+
+
+def apply_cloud_moon(ir: Ir, site: dict) -> str:
+    """ch_volumetric_clouds_render, moonlit clouds (MOON_SUN_SIN): at night the sun's direction, illuminance and
+    extinction map become the moon's (Light c0 -> c2, c1 -> c3, the sun's map -> the moon's), the light's
+    visibility S' is scaled by the moon's share w and the sim's flat moon term by keep = 1 - w. The light volume
+    then holds the visibility toward the moon (patch_cloud_light_map). Every use of these, the sim's and the mod's,
+    follows: the phase and its forward lobe, the ambient's side toward the light, the short march, multiple
+    scattering, C5, powder, C34 and C36. site: find_cloud_moon's, from the stock IR; runs last, as the steps
+    before find the stock values by their loads."""
+    for v in (site["moon_sample"], site["sun_sample"], site["sprime"], *site["moon_products"], *site["moon_products"].values(),
+              *site["sun_maps"].values(), *([site["layer"]] if site["layer"] else [])):
+        need(v in ir.defs, f"{v}: gone after the steps before")
+    light = light_cbuffer(ir)
+    sun_dir, sun_e = light_extracts(ir, light, 0), light_extracts(ir, light, 1)
+    need(sorted(sun_dir) == [0, 1, 2] and sorted(sun_e) == [0, 1, 2], "the sun's direction and illuminance")
+    em = Emitter("mn.")
+    mn = moon_night_lines(em, light)
+    edits = [(ir.defs[light], [ir.lines[ir.defs[light]], *em.lines])]
+    edits += swap_light_lines(ir, sun_dir, mn["night"], mn["dir"], "mnd")
+    edits += swap_light_lines(ir, sun_e, mn["night"], mn["e"], "mne")
+    # the sun's extinction map -> the moon's: a copy of the moon's sample (the same coordinates) beside the sun's
+    sun_at = ir.defs[site["sun_sample"]]
+    m12 = SAMPLE.match(ir.lines[ir.defs[site["moon_sample"]]])
+    copies = []
+    for tag, h in (("h", m12[2]), ("s", m12[3])):
+        line = ir.lines[ir.defs[h]]
+        binding = re.search(rf"%dx\.types\.Handle ({V}),", line.split(" = ", 1)[1])[1]
+        need(ir.defs.get(binding, -1) < sun_at, f"{binding}: defined after the sun's map")
+        copies.append(f"  %mod.mnt.{tag} = {line.split(' = ', 1)[1]}")
+    copies.append(f"  %mod.mnt.v = call %dx.types.ResRet.f32 @dx.op.sampleLevel.f32(i32 62, "
+                  f"%dx.types.Handle %mod.mnt.h, %dx.types.Handle %mod.mnt.s, {m12[4]})")
+    edits.append((sun_at, [ir.lines[sun_at], *copies]))
+    for k, v in site["sun_maps"].items():
+        at = ir.defs[v]
+        edits.append((at, [ir.lines[at].replace(f"{v} = ", f"%mod.mnt.u{k} = ", 1),
+                           f"  %mod.mnt.m{k} = extractvalue %dx.types.ResRet.f32 %mod.mnt.v, {k}",
+                           f"  {v} = select i1 {mn['night']}, float %mod.mnt.m{k}, float %mod.mnt.u{k}"]))
+    # S' times w, in every use
+    sp = site["sprime"]
+    users = ir.users(sp)
+    need(users, f"{sp}: no uses")
+    for i in users:
+        ir.lines[i] = operand_sub(ir.lines[i], sp, "%mod.mn.sw")
+    at = ir.defs[sp]
+    while PHI.match(ir.lines[at + 1]):
+        at += 1
+    edits.append((at, [ir.lines[at], f"  %mod.mn.sw = fmul fast float {sp}, {mn['w']}"]))
+    # the sun's terrain shadow (Global[92]'s map) is no shadow of the moon's: 1 at night, in every use
+    if site["layer"]:
+        lv = site["layer"]
+        for i in ir.users(lv):
+            ir.lines[i] = operand_sub(ir.lines[i], lv, "%mod.mn.layer")
+        at = ir.defs[lv]
+        while PHI.match(ir.lines[at + 1]):
+            at += 1
+        edits.append((at, [ir.lines[at], f"  %mod.mn.layer = select i1 {mn['night']}, float 1.000000e+00, float {lv}"]))
+    # ... nor is its value at the camera (ch_deferred_shadows' header), the glory's and the aircraft shadow's gate
+    if "%mod.shm.vc" in ir.defs:
+        k = ir.defs["%mod.shm.vc"]
+        need(k > ir.defs[light], "the camera's terrain shadow comes before the Light cbuffer")
+        edits.append((k, [ir.lines[k].replace("%mod.shm.vc = ", "%mod.shm.vc0 = ", 1),
+                          f"  %mod.shm.vc = select i1 {mn['night']}, float 1.000000e+00, float %mod.shm.vc0"]))
+    # the aircraft's shadow: its window holds the sun's shadow map (the sun's frame); at night the capsules along
+    # the moon instead (the glory and the capsules follow the swapped direction)
+    if "%mod.shm.ok" in ir.defs:
+        k = ir.defs["%mod.shm.ok"]
+        need(k > ir.defs[light], "the shadow window's switch comes before the Light cbuffer")
+        edits.append((k, [ir.lines[k].replace("%mod.shm.ok = ", "%mod.shm.ok0 = ", 1),
+                          "  %mod.shm.ok = and i1 %mod.shm.ok0, %mod.mn.day"]))
+    # the sim's moon term times keep: each channel's factor X_c, once per value
+    kept = {}
+    for m, x in site["moon_products"].items():
+        kept.setdefault(x, []).append(m)
+    for j, (x, ms) in enumerate(kept.items()):
+        for m in ms:
+            ir.lines[ir.defs[m]] = operand_sub(ir.lines[ir.defs[m]], x, f"%mod.mn.x{j}")
+        first = min(ir.defs[m] for m in ms)
+        edits.append((first, [f"  %mod.mn.x{j} = fmul fast float {x}, {mn['keep']}", ir.lines[first]]))
+    apply_edits(ir, edits)
+    n_dir = sum(len(g) for g in sun_dir.values())
+    return f"moonlit clouds: {n_dir} sun-direction reads, S' {sp}, the moon's map beside {site['sun_sample']}"
+
+
+def patch_cloud_light_map(text: str) -> tuple[str, str]:
+    """ch_cloudLightMap, MSFS's cloud light volume (.r the visibility toward the light, .g the sky's above, .b the
+    ground's below, .a the city light): at night (moon_night_lines) its march goes toward the moon (Light c2) in
+    place of the sun (c0), for the clouds' moonlight (apply_cloud_moon). Exactly stock otherwise."""
+    ir = Ir(text)
+    light = light_cbuffer(ir)
+    sun_dir = light_extracts(ir, light, 0)
+    need(sorted(sun_dir) == [0, 1, 2], "the sun's direction (c0)")
+    em = Emitter("mn.")
+    mn = moon_night_lines(em, light)
+    edits = [(ir.defs[light], [ir.lines[ir.defs[light]], *em.lines])]
+    edits += swap_light_lines(ir, sun_dir, mn["night"], mn["dir"], "mnd")
+    apply_edits(ir, edits)
+    return finish(ir, cloud=True), f"cloud light volume: toward the moon at night ({sum(map(len, sun_dir.values()))} reads)"
+
+
+# ---- The light list's capture (22 Nov 2026; developers only): the sim's local lights as
+# cs_ApplyLights reads them, CBufferLightList_Z (64528 bytes: 192 ShaderOmni_Z of 20 registers each, then 192
+# bounding spheres from register 3840, the count in register 4032 .x). On capture with the 20 MB debug buffer
+# (DebugCapture bits 0 and 7); the add-on writes <id>_lights.f32 (tools/light_list_view.py):
+#   LIGHT_LIST_REGION  uint4 (stamp, the count, the registers, 0), then from +256 every register as stored
+# (Aircraft lights in cloud, built on it 22-23 Nov, were removed on 24 Nov: notes/aircraft-lights.md.)
+LIGHT_LIST_REGION = 0x1250000
+LIGHT_LIST_REGS = 64528 // 16
+LIGHT_LIST_BYTES = 256 + 16 * LIGHT_LIST_REGS
+LIGHT_LIST_BITS = 1 | 128  # capture armed, the 20 MB buffer
+LIGHT_LIST_ROW = 1024  # the threads that copy: x < LIGHT_LIST_ROW, register y * LIGHT_LIST_ROW + x
+assert 4 * LIGHT_LIST_ROW >= LIGHT_LIST_REGS
+# (between the storm towers' marks and the camera volume's tint, which it writes every frame)
+assert TOWER_REGION + 8 * TYPES_N ** 2 <= LIGHT_LIST_REGION
+assert LIGHT_LIST_REGION + LIGHT_LIST_BYTES <= CAMVOL_TINT_REGION
+
+
+def capture_uav_lines(tag: str) -> list[str]:
+    """%mod.<tag>.u: the debug buffer (u0 space50)."""
+    return [f"  %mod.{tag}.uh = call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind "
+            f"{{ i32 0, i32 0, i32 {MOD_SPACE}, i8 1 }}, i32 0, i1 false)",
+            f"  %mod.{tag}.u = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %mod.{tag}.uh, "
+            "%dx.types.ResourceProperties { i32 4107, i32 0 })"]
+
+
+def light_list_capture_lines(tid: dict, lists: list) -> list[str]:
+    """On capture (developers only): the light list (CBufferLightList_Z) at LIGHT_LIST_REGION, one register per
+    thread (x < LIGHT_LIST_ROW: register y * LIGHT_LIST_ROW + x); ends in its block mod.ll.end."""
+    t = "%dx.types.CBufRet.f32"
+    lines = capture_flag_lines("ll", LIGHT_LIST_BITS) + [
+        f"  %mod.ll.xi = icmp ult i32 {tid[0]}, {LIGHT_LIST_ROW}",
+        f"  %mod.ll.k0 = mul i32 {tid[1]}, {LIGHT_LIST_ROW}",
+        f"  %mod.ll.k = add i32 %mod.ll.k0, {tid[0]}",
+        f"  %mod.ll.ki = icmp ult i32 %mod.ll.k, {LIGHT_LIST_REGS}",
+        "  %mod.ll.in = and i1 %mod.ll.xi, %mod.ll.ki",
+        "  %mod.ll.go = and i1 %mod.ll.on, %mod.ll.in",
+        "  br i1 %mod.ll.go, label %mod.ll.dump, label %mod.ll.end",
+        "",
+        "mod.ll.dump:",
+        f"  %mod.ll.r = call {t} @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle {lists[0]}, i32 %mod.ll.k)",
+        *[f"  %mod.ll.v{c} = extractvalue {t} %mod.ll.r, {c}" for c in range(4)],
+        *capture_uav_lines("ll"),
+        "  %mod.ll.a0 = shl i32 %mod.ll.k, 4",
+        f"  %mod.ll.a = add i32 %mod.ll.a0, {LIGHT_LIST_REGION + 256}",
+        "  call void @dx.op.rawBufferStore.f32(i32 140, %dx.types.Handle %mod.ll.u, i32 %mod.ll.a, i32 undef, "
+        "float %mod.ll.v0, float %mod.ll.v1, float %mod.ll.v2, float %mod.ll.v3, i8 15, i32 4)",
+        "  %mod.ll.first = icmp eq i32 %mod.ll.k, 0",
+        "  br i1 %mod.ll.first, label %mod.ll.hdr, label %mod.ll.end",
+        "",
+        "mod.ll.hdr:",
+        f"  %mod.ll.c = call {t} @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle {lists[0]}, "
+        f"i32 {LIGHT_LIST_REGS - 1})",
+        f"  %mod.ll.cf = extractvalue {t} %mod.ll.c, 0",
+        "  %mod.ll.cn = bitcast float %mod.ll.cf to i32",
+    ]
+    store_words("%mod.ll.u", str(LIGHT_LIST_REGION), ["%mod.ll.stamp", "%mod.ll.cn", str(LIGHT_LIST_REGS), "0"],
+                lines, "ll.hw")
+    return lines + ["  br label %mod.ll.end", "", "mod.ll.end:"]
+
+
+# ---- Aircraft lights in cloud, the mod's own (started over on 24 Nov 2026: notes/aircraft-lights.md, "Start over"
+# and "Step 3"). One switch, C39 (the add-on sets the bits below while it's on, and skips the sim's own beams):
+#   1. the lamps' copy: every frame the first thread of cs_ApplyLights copies the sim's exterior lights (bit 24 of a
+#      light's flags) within LAMP_SELECT_M of the camera, up to LAMP_MAX in the list's order, to LAMP_REGION (compute
+#      DebugCapture LAMPS_ON_BIT, with the 20 MB buffer):
+#        +0   uint4 (stamp (frame & 0xFFFF) | 0x10000, the count, the beams' narrowing N (float, LAMP_BEAM_FLOAT; for
+#             the captures), the glow's strength (float, LAMP_GLOW_FLOAT))
+#        +16  per lamp 3 float4: (its position from the camera (m), its range R (m)), (its axis: from where it shines
+#             toward the lamp, the cone's z), (its colour times intensity, the cone's w); a spot's cone is
+#             sat(dot(axis, toward the lamp) z + w)^3, a point light's z = 0, w = 1. One record more after LAMP_MAX:
+#             where the lights not taken are written (no branch in the copy).
+#      cs_ApplyLights runs after the clouds' merge in the frame, so the merge reads the last frame's copy.
+#   2. the fog profile (apply_cloud_fog_profile): the cloud renderer's optical depth along the view at FOG_PROFILE_D
+#      from the camera, on a grid over the screen;
+#   3. the light (patch_lamp_merge): in the clouds' merge, per pixel, each lamp's light scattered by that fog up to
+#      the scene's depth, at the render's full resolution (graphics DebugCapture OWN_LIGHTS_BIT).
+LIGHT_REGS = 20  # a light in the list (ShaderOmni_Z): 20 registers
+LIGHT_MAX = 192
+LIGHT_COUNT_REG = 4032  # the count, .x
+# ... (28 Nov, for every light of every aircraft: the sim's own beam shader, ph_deferred_omni_volumetric_spot and
+# _disk (one code), read again; notes/aircraft-lights.md "Every light") the copy is now of every light the mod can
+# stand in for, the candidates: exterior, within LAMP_FADE_M[1] of the camera, not an ortho light (flag 8 without 64,
+# 4 or 2: a parallel beam in a proxy volume the list doesn't describe), not one without falloff (flag 0x4000), its
+# distance scale r2.w 1, not a fill (LAMP_FILL_LUX, 1 Dec) (emit_lamp_taken: the sim's beam shaders use the same
+# rule, patch_beam_own, so each light has one beam, the sim's or ours); up to LIGHT_MAX, all of the list, at
+# LAMP_RAW_REGION:
+#   +0   uint (stamp (frame & 0xFFFF) | 0x10000, written last), uint count, float N (the beams' narrowing,
+#        LAMP_BEAM_FLOAT), float the glow's strength (LAMP_GLOW_FLOAT), float the texture's strength
+#        (LAMP_TEX_FLOAT), 3 spare
+#   +32  per candidate 4 float4: (its position from the camera (m), its range R (m)), (its axis: from where it shines
+#        toward the lamp, the cone's z), (its colour times intensity times its share, the cone's w), (a disk's apex
+#        offset (m), the falloff's constant c, the source's radius r (m), 1 for a disk: the half space in front of
+#        it). The cone sat(dot(axis, toward the apex) z + w)^3, the apex the lamp's place, a disk's that many
+#        metres behind it along the axis (the sim: min(r6.x r3.x, LAMP_DISK_OFFSET_MAX)); a point light's z = 0,
+#        w = 1 (flag 64, or none of 4 and 2). The falloff 1 / (t^2 + c), t = max(d - r, 0): c 1 with flag 0x100000,
+#        else max(r, 0.01)^2 / 2 (at least LAMP_FALL_MIN: the view through a lamp is 1 / h bright). The share: 1
+#        within LAMP_FADE_M[0], smoothly to 0 at LAMP_FADE_M[1], where the sim's own beam takes over (its shader
+#        draws the rest: no light's beam vanishes or doubles at a distance).
+#        One record more after LIGHT_MAX: where the lights not taken are written (no branch in the copy).
+# The tracer (shaders/src/lamp_shadows.hlsl, LAMP_SHADOW_*) picks the LAMP_MAX most important of them every frame
+# (LAMP_IMPORTANCE_M: max colour / (d^2 + LAMP_IMPORTANCE_M^2), how bright the fog about the lamp is from the
+# camera; each times sat((importance / the first one left out's - 1) / LAMP_RANK_FADE): a lamp fades in and out
+# of the selection) and writes the lamps the merge reads, LAMP_REGION:
+#   +0   uint stamp ((frame & 0xFFFF) | LAMP_STAMP_BIT), uint count, float the glow's strength, float the texture's
+#        strength now (LAMP_TEX_*)
+#   +16  float3 the texture's offset (texels, LAMP_TEX_*), float the fog's extinction at the camera (FOG_REGION's
+#        record, FOG_NEAR_FILL_M)
+#   +32  uint the texture's volume written (LAMP_TEX_MAGIC), 7 spare
+#   +64  per lamp 5 float4: the candidate's 4, then (a spot's or disk's free length along its axis (m; 1e9: free)
+#        or how much of a point light the camera sees (0-1), the glow's power factor (its cone's solid angle times
+#        LAMP_GLOW / (LAMP_GLOW_SAMPLES 16 pi^2); 0 under LAMP_GLOW_CUT of the strongest lamp's power), its shadow
+#        map's byte address (uint), 0). In the order of their importance, the brightest first (LAMP_CULL).
+LAMP_RAW_REGION = 0x1241000
+LAMP_RAW_HEADER = 32
+LAMP_RAW_RECORD = 64
+LAMP_RAW_BYTES = LAMP_RAW_HEADER + (LIGHT_MAX + 1) * LAMP_RAW_RECORD
+LAMP_REGION = 0x1260000
+LAMP_MAX = 32
+LAMP_RECORD = 80
+LAMP_HEADER = 64
+LAMP_BYTES = LAMP_HEADER + LAMP_MAX * LAMP_RECORD
+LAMP_FADE_M = (250.0, 300.0)
+LAMP_SELECT_M = LAMP_FADE_M[1]
+LAMP_EXTERIOR = 1 << 24
+LAMP_FALL_MIN = 0.01
+LAMP_DISK_OFFSET_MAX = 4.0
+LAMP_SCALE_TOL = 1e-3
+# A light still brighter than this at its range (max colour / R^2 > LAMP_FILL_LUX, lux) is a fill, not a lamp: the
+# mod doesn't stand in for it (emit_lamp_taken), the sim draws it as stock. (1 Dec: the Fenix's landing and wing
+# lights come with fills that light the nacelles and the wing, spots of 63,000-188,000 cd cut at 4-8 m with a 1 deg
+# edge, Volumetric=0 in their effect files: the sim draws no beam for them, the mod drew hard, bright cones aimed at
+# the engines. The light list doesn't carry the volumetric factor, and the sim draws beams for a few lights only, so
+# it can't tell. In 158 captured lists (737, Fenix and others) every other exterior light ends at 102 lux or less,
+# the Fenix's beacon at 78, its fills at 243-5,400.)
+LAMP_FILL_LUX = 150.0
+LAMP_IMPORTANCE_M = 10.0
+LAMP_RANK_FADE = 0.5
+# The lamps' table's stamp carries this bit, not the candidates' 0x10000 (28 Nov: its layout changed; a merge and a
+# tracer of different builds, as after a reload of the compute shaders alone in a running sim, each read the
+# other's table as not written: no light, not a misread one). (30 Nov: 0x40000, the maps in their lamps' frames,
+# LAMP_FRAME_*; 0x20000 from 28 Nov until then: the same records, the maps in the world's axes.) (1 Dec: 0x80000, the
+# maps on the beams' axes and soft, LAMP_SHADOW_*; their texels and the frames' radius differ.)
+LAMP_STAMP_BIT = 0x80000
+LAMP_STAMP_30NOV = 0x40000
+LAMP_STAMP_28NOV = 0x20000
+assert TOWER_REGION + 8 * TYPES_N * TYPES_N <= LAMP_RAW_REGION and LAMP_RAW_REGION + LAMP_RAW_BYTES <= LIGHT_LIST_REGION
+LAMPS_ON_BIT = 1 << 10  # compute DebugCapture: the switch (the copy, the fog profile)
+# The beams narrowed in the fog (25 Nov, the user's photo of an airliner's landing lights in fog: narrow shafts, the fog
+# between them dark; the sim's cones are for lighting the ground: the Fenix's landing light is full to 10 deg, half at
+# 33, ends at 75): the copy divides each spot's angles by C41 (the add-on's tunable, 1 = the aircraft's own cone; the
+# add-on writes its square N into CloudParams float LAMP_BEAM_FLOAT, a spare one after the cloud constants, 0 read as
+# 1). In the cone's cos domain 1 - cos scales by N: cone(1 - N (1 - cos)) = sat(cos N z + w + (1 - N) z)^3, so the
+# record's z and w become N z and w + (1 - N) z; the beam, its bounced light and its glow (the cone's solid angle)
+# follow: the narrowed cone is the lamp, in its power too (26 Nov: the glow from the aircraft's own cone, 16 times the
+# narrowed one's power at C41 = 4, lit the whole cloud at 10 m visibility; a real landing light's spill is faint).
+# Point lights unchanged.
+LAMP_BEAM_FLOAT = 159
+# The glow's strength: C42 times LAMP_GLOW (1: as Monte Carlo has it, LAMP_GLOW_*), to tune by eye; the add-on writes
+# it into CloudParams float LAMP_GLOW_FLOAT, the copy into the lamps' header word 3 for the merge. It scales with the
+# cloud's density (thin fog: a faint glow, dense cloud: bright). (25 Nov, 8, for the cockpit's soft glow at 40 m
+# visibility; at 10 m the whole cloud lit up, ten times Monte Carlo's light, 26 Nov.)
+LAMP_GLOW_FLOAT = 158
+# The texture's strength (LAMP_TEX_*: the cloud's wisps in the beams, 28 Nov): C44, the add-on writes it into CloudParams
+# float LAMP_TEX_FLOAT (0: none, an add-on without it), the copy passes it on.
+LAMP_TEX_FLOAT = 161
+OWN_LIGHTS_BIT = 1 << 14  # graphics DebugCapture: the same (the merge's light)
+LAMP_FRESH_FRAMES = 4
+
+
+def emit_lamp_taken(em: Emitter, flags: str, r2w: str, d2: str, colour: list, rng: str) -> dict:
+    """Whether the mod stands in for a light of the sim's list (its flags, i32; its distance scale r2.w; its squared
+    distance from the camera; its colour times intensity r2.xyz; its range r3.y): exterior, within LAMP_FADE_M[1], a
+    kind the merge models (not ortho, not without falloff, scale 1), not a fill (at its range at most LAMP_FILL_LUX).
+    Returns the i1s take, cone (a spot's or a disk's cone), disk, fall1 (flag 0x100000) and the floats sim (the sim's
+    own beam's share, 0 within LAMP_FADE_M[0], smoothly 1 at LAMP_FADE_M[1]; meaningful where exterior and modelled)
+    and own (1 - sim)."""
+    def bit(mask):
+        return em.new(f"icmp ne i32 {em.new(f'and i32 {flags}, {mask}')}, 0")
+    ext, fpoint, fdisk, fspot, fortho = bit(LAMP_EXTERIOR), bit(64), bit(4), bit(2), bit(8)
+    nofall, fall1 = bit(0x4000), bit(0x100000)
+    npoint = em.new(f"xor i1 {fpoint}, true")
+    ds = em.new(f"or i1 {fdisk}, {fspot}")
+    cone = em.new(f"and i1 {npoint}, {ds}")
+    disk = em.new(f"and i1 {npoint}, {fdisk}")
+    nds = em.new(f"xor i1 {ds}, true")
+    ortho = em.new(f"and i1 {em.new(f'and i1 {npoint}, {nds}')}, {fortho}")
+    unmodelled = em.new(f"or i1 {ortho}, {nofall}")
+    scale_ok = em.cmp("ole", em.unary(6, em.sub(r2w, 1.0)), LAMP_SCALE_TOL)  # FAbs
+    fill = em.cmp("ogt", em.max(em.max(colour[0], colour[1]), colour[2]), em.mul(em.mul(rng, rng), LAMP_FILL_LUX))
+    lamp = em.new(f"and i1 {scale_ok}, {em.new(f'xor i1 {fill}, true')}")
+    modelled = em.new(f"and i1 {em.new(f'xor i1 {unmodelled}, true')}, {lamp}")
+    ours = em.new(f"and i1 {ext}, {modelled}")
+    near = em.cmp("olt", d2, LAMP_FADE_M[1] ** 2)
+    take = em.new(f"and i1 {ours}, {near}")
+    t = em.sat(em.mul(em.sub(em.sqrt(d2), LAMP_FADE_M[0]), 1.0 / (LAMP_FADE_M[1] - LAMP_FADE_M[0])))
+    sim = em.mul(em.mul(t, t), em.mad(t, -2.0, 3.0))
+    return {"take": take, "ours": ours, "cone": cone, "disk": disk, "fall1": fall1, "sim": sim, "own": em.sub(1.0, sim)}
+
+
+def light_list_lamp_lines(tid: dict, lists: list, glob: str) -> list[str]:
+    """The candidates' copy (LAMP_RAW_REGION) by the dispatch's first thread, a loop over the light list; ends in
+    its block mod.lp.end. The header last: the stamp (the frame | 0x10000), the count, the settings."""
+    t = "%dx.types.CBufRet.f32"
+    lst = lists[0]
+    lines = [
+        f"  %mod.lp.r0 = call {t} @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %mod.ah, i32 0)",
+        f"  %mod.lp.f0 = extractvalue {t} %mod.lp.r0, 0",
+        "  %mod.lp.flags = bitcast float %mod.lp.f0 to i32",
+        f"  %mod.lp.bb = and i32 %mod.lp.flags, {DEBUG_BUFFER_TYPES}",
+        "  %mod.lp.bound = icmp ne i32 %mod.lp.bb, 0",
+        f"  %mod.lp.sb = and i32 %mod.lp.flags, {LAMPS_ON_BIT}",
+        "  %mod.lp.sw = icmp ne i32 %mod.lp.sb, 0",
+        "  %mod.lp.frame = lshr i32 %mod.lp.flags, 16",
+        f"  %mod.lp.tx = icmp eq i32 {tid[0]}, 0",
+        f"  %mod.lp.ty = icmp eq i32 {tid[1]}, 0",
+        "  %mod.lp.t0 = and i1 %mod.lp.tx, %mod.lp.ty",
+        "  %mod.lp.go = and i1 %mod.lp.bound, %mod.lp.t0",
+        "  br i1 %mod.lp.go, label %mod.lp.pre, label %mod.lp.end",
+        "",
+        "mod.lp.pre:",
+        *capture_uav_lines("lp"),
+        f"  %mod.lp.cr = call {t} @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle {lst}, i32 {LIGHT_COUNT_REG})",
+        f"  %mod.lp.cf = extractvalue {t} %mod.lp.cr, 0",
+        "  %mod.lp.cn0 = bitcast float %mod.lp.cf to i32",
+        f"  %mod.lp.cbig = icmp ugt i32 %mod.lp.cn0, {LIGHT_MAX}",
+        f"  %mod.lp.cn1 = select i1 %mod.lp.cbig, i32 {LIGHT_MAX}, i32 %mod.lp.cn0",
+        "  %mod.lp.cn = select i1 %mod.lp.sw, i32 %mod.lp.cn1, i32 0",
+        f"  %mod.lp.cam = call {t} @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle {glob}, i32 132)",
+        f"  %mod.lp.bf = extractvalue {t} %mod.cr{LAMP_BEAM_FLOAT // 4}, {LAMP_BEAM_FLOAT % 4}",
+        f"  %mod.lp.gf = extractvalue {t} %mod.cr{LAMP_GLOW_FLOAT // 4}, {LAMP_GLOW_FLOAT % 4}",
+        f"  %mod.lp.tf = extractvalue {t} %mod.cr{LAMP_TEX_FLOAT // 4}, {LAMP_TEX_FLOAT % 4}",
+        "  %mod.lp.gk = call float @dx.op.binary.f32(i32 35, float %mod.lp.gf, float 0.000000e+00)",
+        "  %mod.lp.bn = call float @dx.op.binary.f32(i32 35, float %mod.lp.bf, float 1.000000e+00)",
+        "  %mod.lp.tk1 = call float @dx.op.binary.f32(i32 35, float %mod.lp.tf, float 0.000000e+00)",
+        f"  %mod.lp.tk0 = call float @dx.op.binary.f32(i32 36, float %mod.lp.tk1, float {f32(LAMP_TEX_MAX)})",
+        *[f"  %mod.lp.c{k} = extractvalue {t} %mod.lp.cam, {k}" for k in range(3)],
+        "  %mod.lp.any = icmp ne i32 %mod.lp.cn, 0",
+        "  br i1 %mod.lp.any, label %mod.lp.loop, label %mod.lp.done",
+        "",
+        "mod.lp.loop:",
+        "  %mod.lp.i = phi i32 [ 0, %mod.lp.pre ], [ %mod.lp.i1, %mod.lp.loop ]",
+        "  %mod.lp.n = phi i32 [ 0, %mod.lp.pre ], [ %mod.lp.n1, %mod.lp.loop ]",
+        f"  %mod.lp.b0 = mul i32 %mod.lp.i, {LIGHT_REGS}",
+    ]
+    for r in (0, 1, 2, 3, 6):
+        reg = f"%mod.lp.b{r}"
+        if r:
+            lines.append(f"  {reg} = add i32 %mod.lp.b0, {r}")
+        lines.append(f"  %mod.lp.q{r} = call {t} @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle {lst}, i32 {reg})")
+        lines += [f"  %mod.lp.q{r}.{k} = extractvalue {t} %mod.lp.q{r}, {k}" for k in range(4)]
+    lines += [
+        "  %mod.lp.lf = bitcast float %mod.lp.q0.3 to i32",
+        *[f"  %mod.lp.x{k} = fsub fast float %mod.lp.q0.{k}, %mod.lp.c{k}" for k in range(3)],
+        "  %mod.lp.d2 = call float @dx.op.dot3.f32(i32 55, float %mod.lp.x0, float %mod.lp.x1, float %mod.lp.x2, "
+        "float %mod.lp.x0, float %mod.lp.x1, float %mod.lp.x2)",
+    ]
+    em = Emitter("lp.k.")
+    k = emit_lamp_taken(em, "%mod.lp.lf", "%mod.lp.q2.3", "%mod.lp.d2", [f"%mod.lp.q2.{c}" for c in range(3)],
+                        "%mod.lp.q3.1")
+    # (a spot's or disk's cone, narrowed, LAMP_BEAM_FLOAT: z N, w + (1 - N) z; a point light's z = 0, w = 1)
+    z = em.select(k["cone"], "%mod.lp.q3.2", 0.0)
+    w = em.select(k["cone"], "%mod.lp.q3.3", 1.0)
+    zn = em.mul(z, "%mod.lp.bn")
+    wn = em.mad(em.sub(1.0, "%mod.lp.bn"), z, w)
+    off = em.select(k["disk"], em.min(em.mul("%mod.lp.q6.0", "%mod.lp.q3.0"), LAMP_DISK_OFFSET_MAX), 0.0)
+    rm = em.max("%mod.lp.q3.0", 0.01)
+    c = em.select(k["fall1"], 1.0, em.max(em.mul(em.mul(rm, rm), 0.5), LAMP_FALL_MIN))
+    hs = em.select(k["disk"], 1.0, 0.0)
+    col = [em.mul(f"%mod.lp.q2.{i}", k["own"]) for i in range(3)]
+    lines += em.lines + [
+        f"  %mod.lp.take = and i1 {k['take']}, {k['take']}",
+        f"  %mod.lp.zn = fadd fast float {zn}, 0.000000e+00",
+        f"  %mod.lp.wn = fadd fast float {wn}, 0.000000e+00",
+        f"  %mod.lp.slot = select i1 %mod.lp.take, i32 %mod.lp.n, i32 {LIGHT_MAX}",
+        f"  %mod.lp.a0 = mul i32 %mod.lp.slot, {LAMP_RAW_RECORD}",
+        f"  %mod.lp.a = add i32 %mod.lp.a0, {LAMP_RAW_REGION + LAMP_RAW_HEADER}",
+        "  %mod.lp.a1 = add i32 %mod.lp.a, 16",
+        "  %mod.lp.a2 = add i32 %mod.lp.a, 32",
+        "  %mod.lp.a3 = add i32 %mod.lp.a, 48",
+    ]
+    for addr, comps in (("%mod.lp.a", ["%mod.lp.x0", "%mod.lp.x1", "%mod.lp.x2", "%mod.lp.q3.1"]),
+                        ("%mod.lp.a1", ["%mod.lp.q1.0", "%mod.lp.q1.1", "%mod.lp.q1.2", "%mod.lp.zn"]),
+                        ("%mod.lp.a2", [col[0], col[1], col[2], "%mod.lp.wn"]),
+                        ("%mod.lp.a3", [off, c, "%mod.lp.q3.0", hs])):
+        lines.append(f"  call void @dx.op.rawBufferStore.f32(i32 140, %dx.types.Handle %mod.lp.u, i32 {addr}, "
+                     "i32 undef, " + ", ".join(f"float {x}" for x in comps) + ", i8 15, i32 4)")
+    lines += [
+        "  %mod.lp.tk = zext i1 %mod.lp.take to i32",
+        "  %mod.lp.n1 = add i32 %mod.lp.n, %mod.lp.tk",
+        "  %mod.lp.i1 = add i32 %mod.lp.i, 1",
+        "  %mod.lp.more = icmp ult i32 %mod.lp.i1, %mod.lp.cn",
+        "  br i1 %mod.lp.more, label %mod.lp.loop, label %mod.lp.done",
+        "",
+        "mod.lp.done:",
+        "  %mod.lp.nf = phi i32 [ 0, %mod.lp.pre ], [ %mod.lp.n1, %mod.lp.loop ]",
+        "  %mod.lp.st0 = and i32 %mod.lp.frame, 65535",
+        "  %mod.lp.stamp = or i32 %mod.lp.st0, 65536",
+    ]
+    lines.append("  %mod.lp.bni = bitcast float %mod.lp.bn to i32")
+    lines.append("  %mod.lp.gki = bitcast float %mod.lp.gk to i32")
+    lines.append("  %mod.lp.tki = bitcast float %mod.lp.tk0 to i32")
+    # (the settings first, the stamp and the count last: a reader that finds the stamp changed read a copy in the making)
+    store_words("%mod.lp.u", str(LAMP_RAW_REGION + 16), ["%mod.lp.tki", "0", "0", "0"], lines, "lp.hx")
+    store_words("%mod.lp.u", str(LAMP_RAW_REGION), ["%mod.lp.stamp", "%mod.lp.nf", "%mod.lp.bni", "%mod.lp.gki"], lines,
+                "lp.hw")
+    return lines + ["  br label %mod.lp.end", "", "mod.lp.end:"]
+
+
+def patch_light_list(text: str, capture: bool = False) -> tuple[str, str]:
+    """cs_ApplyLights, after the pass's own work (its output unchanged): every frame the lamps' copy
+    (light_list_lamp_lines, LAMP_RAW_REGION); with capture (developers: patch_all's developer_args), on capture also
+    the whole light list (light_list_capture_lines, LIGHT_LIST_REGION)."""
+    ir = Ir(text)
+    rets = [i for i, l in enumerate(ir.lines) if l.strip() == "ret void"]
+    need(len(rets) == 1, f"{len(rets)} returns")
+    tid = {int(c): n for n, c in re.findall(r"^\s+(%[\w.]+) = call i32 @dx\.op\.threadId\.i32\(i32 93, i32 ([01])\)",
+                                             text, re.M)}
+    need(sorted(tid) == [0, 1], "no 2D thread id")
+    lists = [h for h, (_, size) in ir.cbs.items() if size == 16 * LIGHT_LIST_REGS]
+    need(len(lists) == 1, f"{len(lists)} light lists")
+    glob = [h for h, (_, size) in ir.cbs.items() if size == 4800]
+    need(len(glob) == 1, f"{len(glob)} Global cbuffers")
+    lines = light_list_lamp_lines(tid, lists, glob[0])
+    if capture:
+        lines += light_list_capture_lines(tid, lists)
+    ir.lines[rets[0]:rets[0] + 1] = lines + ["  ret void"]
+    ir.reindex()
+    what = f"the lamps every frame at {LAMP_RAW_REGION:#x}"
+    if capture:
+        what += f", the light list on capture at {LIGHT_LIST_REGION:#x}"
+    return finish(ir, cloud=True, debug_uav=True), what
+
+
+def loop_block(ir: Ir, at: int, cond: str, carried: dict, body: list[str], more: str, outputs: dict,
+               tag: str) -> tuple[list, list]:
+    """Splits the block holding line `at` just before it into a loop that runs while cond holds at its start and
+    `more` after each pass (guard_block's split, with a back edge): carried {name: (type, initial value, the next
+    pass's value from body)} are the loop's phis; outputs {name: (type, the value after the last pass, the value
+    if it never ran)} come out of the exit block's phis. Returns the lines to put before line `at` and the edits of
+    the phis in the block's successors (its tail, with the terminator, is now the exit block)."""
+    head = block_of(ir, at)
+    need(head != "%0", f"line {at}: in the entry block")
+    k = at
+    while not re.match(r"\s+(br|ret|switch) ", ir.lines[k]):
+        k += 1
+    loop, done = f"%mod.{tag}.loop", f"%mod.{tag}.done"
+    lines = [f"  br i1 {cond}, label {loop}, label {done}", "", f"{loop[1:]}:"]
+    lines += [f"  {n} = phi {ty} [ {init}, {head} ], [ {nxt}, {loop} ]" for n, (ty, init, nxt) in carried.items()]
+    lines += body + [f"  br i1 {more}, label {loop}, label {done}", "", f"{done[1:]}:"]
+    lines += [f"  {n} = phi {ty} [ {last}, {loop} ], [ {skip}, {head} ]" for n, (ty, last, skip) in outputs.items()]
+    edits = []
+    for label in sorted(set(re.findall(r"label (%[\w.]+)", ir.lines[k]))):
+        top = [i for i, l in enumerate(ir.lines)
+               if re.match(rf"; <label>:{re.escape(label[1:])}\b", l) or l.rstrip() == f"{label[1:]}:"]
+        need(len(top) == 1, f"no block {label}")
+        i = top[0] + 1
+        while re.match(rf"\s+{V} = phi ", ir.lines[i]):
+            new = re.sub(rf"\[ ([^\[\]]+?), {re.escape(head)} \]", rf"[ \1, {done} ]", ir.lines[i])
+            if new != ir.lines[i]:
+                edits.append((i, [new]))
+            i += 1
+    return lines, edits
+
+
+def find_cloud_step(ir: Ir) -> dict:
+    """ch_volumetric_clouds_render's view march, in the stock IR (the aircraft lights' fog profile): per channel the sum of a sample's
+    direct light (sun and moon) and its ambient (sums); the sample's extinction sigma and exp(-sigma dt) (e), its
+    step dt and the step's start t (the march's loop phi); the view's transmittance before it as the march applies
+    it to near samples (t < 3 km); the view direction (dirs); the march's loop header and the block before it
+    (pre); the stock phase's lobes (g_fwd, g_back)."""
+    def users(v, op):
+        return [n for n, (o, a, b) in ir.binops.items() if o == op and v in (a, b)]
+
+    def other(n, v):
+        _, a, b = ir.binops[n]
+        return b if a == v else a
+    # the step's integration per channel: D = (X - e X) / sigma, X = Y sigma, Y = T_ap S + I_ap, e = exp(...)
+    chains = []
+    for dv, (o, num, sigma) in ir.binops.items():
+        if o != "fdiv" or num not in ir.binops or ir.binops[num][0] != "fsub":
+            continue
+        x, p_ = ir.binops[num][1:]
+        if ir.binops.get(p_, ("",))[0] != "fmul" or x not in ir.binops[p_][1:]:
+            continue
+        e = other(p_, x)
+        if not (e in ir.unary and ir.unary[e][0] == OP_EXP):
+            continue
+        if ir.binops.get(x, ("",))[0] != "fmul" or sigma not in ir.binops[x][1:]:
+            continue
+        y = other(x, sigma)
+        if ir.binops.get(y, ("",))[0] != "fadd":
+            continue
+        for v1 in ir.binops[y][1:]:
+            if ir.binops.get(v1, ("",))[0] != "fmul":
+                continue
+            tap = [f for f in ir.binops[v1][1:] if f in ir.defs and PHI.match(ir.lines[ir.defs[f]])]
+            if len(tap) == 1:
+                chains.append({"int": dv, "sigma": sigma, "e": e, "v1": v1, "tap": tap[0], "S": other(v1, tap[0])})
+    need(len(chains) == 3, f"{len(chains)} integrated channels")
+    sigmas, es = {c["sigma"] for c in chains}, {c["e"] for c in chains}
+    need(len(sigmas) == 1 and len(es) == 1, f"the step's sigma {sorted(sigmas)}, exp {sorted(es)}")
+    chains.sort(key=lambda c: ir.defs[c["v1"]])
+    # (R, G, B: each channel's light from the sun's illuminance in that channel, Light c1, followed through phis)
+    sun_e = light_extracts(ir, light_cbuffer(ir), 1)
+    for k, c in enumerate(chains):
+        seen, todo, hit = set(), [c["S"]], set()
+        while todo and len(seen) < 6000:
+            v = todo.pop()
+            if v in seen or v not in ir.defs:
+                continue
+            seen.add(v)
+            hit |= {j for j, names in sun_e.items() if v in names}
+            todo += re.findall(rf"{V}", re.sub(r"\s+;.*$", "", ir.lines[ir.defs[v]].split(" = ", 1)[1]))
+        need(hit == {k}, f"{c['S']}: channel {k}'s light from the sun's channels {sorted(hit)}")
+    sigma, e = sigmas.pop(), es.pop()
+    leaves, stack = [], [ir.unary[e][1]]
+    while stack:
+        v = stack.pop()
+        if v != sigma and ir.binops.get(v, ("",))[0] == "fmul" and len(leaves) < 4:
+            stack += list(ir.binops[v][1:])
+        else:
+            leaves.append(v)
+    rest = [v for v in leaves if v not in (sigma, NEG_LOG2E)]
+    need(sorted(leaves) == sorted([sigma, NEG_LOG2E] + rest) and len(rest) == 1 and len(leaves) == 3,
+         f"{e}: not exp2(dt sigma -log2 e) ({leaves})")
+    dt = rest[0]
+    starts = [other(n, dt) for n in users(dt, "fadd") if other(n, dt) in ir.defs
+              and PHI.match(ir.lines[ir.defs[other(n, dt)]])]
+    need(len(starts) == 1, f"{dt}: {len(starts)} sums with a loop phi (the step's start)")
+    t = starts[0]
+    m = re.match(rf"\s+{re.escape(t)} = phi float \[ ({V}), ({V}) \], \[ ({V}), ({V}) \]$", ir.lines[ir.defs[t]])
+    need(m, f"{t}: not a two-way phi")
+    latch = [k for k in (1, 3) if ir.binops.get(m[k], ("",))[0] == "fadd" and set(ir.binops[m[k]][1:]) == {dt, t}]
+    need(len(latch) == 1, f"{t}: no latch value t + dt")
+    pre = m[4] if latch[0] == 1 else m[2]
+    header = block_of(ir, ir.defs[t])
+    # the transmittance the march applies to near samples: the phi times the step's result in the branch taken
+    # for t < 3 km
+    near_blocks = set()
+    for line in ir.lines:
+        if mm := re.match(rf"\s+br i1 ({V}), label ({V}), label ({V})", line):
+            c = mm[1]
+            cm = re.match(rf"\s+{re.escape(c)} = fcmp fast olt float {V}, 3\.000000e\+03", ir.lines[ir.defs[c]]) \
+                if c in ir.defs else None
+            if cm:
+                near_blocks.add(mm[2])
+    need(near_blocks, "no near/far branch at 3 km")
+    ints = [c["int"] for c in chains]
+    need(ints, "no integrated step (L (1 - e))")
+    fronts = set()
+    for i in ints:
+        for n in users(i, "fmul"):
+            o = other(n, i)
+            if o in ir.defs and PHI.match(ir.lines[ir.defs[o]]) and block_of(ir, ir.defs[n]) in near_blocks:
+                fronts.add(o)
+    need(len(fronts) == 1, f"{len(fronts)} near transmittances")
+    ms = find_cloud_ms(ir)
+    need(ms["cos"] in ir.dot3, f"{ms['cos']}: the sun-view cos is not a dot3")
+    ops = ir.dot3[ms["cos"]]
+    light = light_cbuffer(ir)
+    sun_dir = {n for g in light_extracts(ir, light, 0).values() for n in g}
+    dirs = list(ops[:3]) if set(ops[3:]) <= sun_dir else list(ops[3:])
+    need(not set(dirs) & sun_dir, "no view direction in the sun-view cos")
+    blends = find_phase_blends(ir)
+    return {"chains": chains, "sigma": sigma, "e": e, "dt": dt, "t": t, "T": fronts.pop(), "pre": pre,
+            "header": header, "dirs": dirs, "g_fwd": blends[0][3], "g_back": blends[0][4]}
+
+
+# The fog profile (apply_cloud_fog_profile): on a FOG_PROFILE_N grid over the screen, each cell's line of sight's
+# optical depth at FOG_PROFILE_D from the camera, recorded by the one thread whose pixel this frame is nearest the
+# cell's centre (within half the threads' spacing: 4 pixels in the interleaved variants, 1 in the others) while the
+# switch is on. Per cell FOG_PROFILE_CELL bytes: float4 the optical depths, then uint stamp (frame & 0xFFFF) | 0x10000, the
+# distance to the scene's surface along the cell's ray (the march ends there), and the last lit step's extinction
+# and the optical depth it reaches at the surface (the fog just before a surface, carried on behind it). The thread
+# clears its cell before the march and stores a depth in the step that passes it; steps without cloud aren't lit
+# and store nothing, so a depth after clear air reads 0: the reader takes the running maximum (the depth only
+# grows), which also covers a march that ended before the depth (out of the cloud layer, or opaque). Depths beyond
+# the cell's surface are unknown (the airframe in front, 24 Nov: cells whose ray hit the engine read as clear air,
+# the light missing around it in cell-sized blocks): the reader takes them from the neighbouring cells that see past
+# it, else carries the fog before the surface on (patch_lamp_merge).
+# 160 x 90 (24 Nov; 64 x 36 before, 40 pixels a cell at 1440p: the lit fog ended in cell-sized steps where the cloud
+# was patchy, entering and leaving it, captures 1052-1059): the cells need a thread each, so the cloud renderer's
+# threads (a quarter of the render resolution each way) at least 160 x 90, a render of 640 x 360 or more.
+FOG_PROFILE_REGION = 0xF00000
+FOG_PROFILE_N = (160, 90)
+FOG_PROFILE_D = (6.0, 20.0, 60.0, 180.0)
+FOG_PROFILE_CELL = 32
+# The reader's weight of a cell by how far it sees against the pixel's own depth m = min(depth, FOG_PROFILE_D[-1]):
+# 1 where the cell's surface is FOG_PROFILE_SEES[1] of m away or more, FOG_PROFILE_SHORT where FOG_PROFILE_SEES[0] or
+# less (a ramp between); stale cells (clear) 1. A cell whose ray ends at the airframe knows nothing of the fog behind
+# it, and carrying its fog on overstates it where the cloud ends a little beyond (24 Nov, capture 1059: around the
+# nose a rectangle of lit fog in the sky next to it, cell by cell); for a pixel on the airframe its own cells count
+# fully (all see as far as the pixel: plain bilinear, smooth over the airframe; per depth weights, 24 Nov, made steps
+# along the engine's outline, capture 1046). The switch comes where the pixel's depth jumps, at the airframe's edge.
+FOG_PROFILE_SEES = (0.5, 0.9)
+FOG_PROFILE_SHORT = 0.02
+# A cell whose surface is nearer than the march's first lit step (it ends 8-9 m out, captures 1097-1100) knows no fog
+# at all: its march had no lit step, so no depth and no extinction before the surface (25 Nov, capture 1100, a cabin
+# view of the wing: the lamps' light gone on everything within ~8.5 m, the wing, the ground below the window, in
+# cell blocks; in a cockpit view the taxi light's fog before the nose would go too). For the aircraft lights (not the
+# forward pass: the sim's own fog has the same gap there, and a fan fogged where its nacelle isn't would show) such a
+# cell, surface within FOG_NEAR_FILL_M and no extinction stored, takes the fog at the camera: the fog record's
+# (FOG_REGION) mean extinction over its fresh points that see beyond FOG_COCKPIT_M, constant along the view; and the
+# merge's cap (the clouds' own opacity at the pixel, which has the same gap) at least that fog to min(s1, FOG_NEAR_FILL_M).
+# 30 Nov: none (0). The march's near steps end at the surface since 25 Nov, so a cell with fog before its surface
+# has a lit step; one without has no fog to speak of there, or is inside the clear 3 m. And the record's extinction
+# is the mean of its lit points only: at a cloud's edge, of the one point that sees cloud, so the airframe within
+# 12 m glowed white in the lamps where nothing around it did (the user, the Fenix, screenshot v3k0aRm9Rm).
+FOG_NEAR_FILL_M = 0.0
+# The aircraft lights read the profile smoothly (25 Nov, captures 1102-1105, the user: in cloud "very coarse"): across
+# the screen a cubic B-spline over 4 x 4 cells instead of bilinear over 2 x 2 (a denser part of the cloud was lit in
+# cell-sized steps, its edge the cells' staircase), and along the view a monotone cubic through the depths (Fritsch-
+# Carlson: each knot's slope the weighted harmonic mean of its segments', 0 where one is flat; the last segment's slope
+# beyond), so the extinction is continuous: piecewise linear, it jumped at each knot, and a cloud ending between 20 and
+# 60 m ended at 60 m sharply, every sample crossing it a ring about the lamps (1105). Its inverse (where the glow's
+# points go) stays piecewise linear. The forward pass keeps the bilinear, linear profile (its fog matches the sim's).
+FOG_PROFILE_SMOOTH = True
+# Every lit step also writes the optical depth at its end into each depth beyond it (2 Dec, captures 1216-1224, the
+# user: at a cloud's edge the lit fog ripped into hard cuts that danced about the aircraft). Until then a depth was
+# written only by a lit step that held it: one passed in clear air stayed 0, and the reader carried the depth before
+# it on, so a cloud the view entered and left between two depths was lost. Every ray grazing a cloud body's rim
+# left it before the next depth, so the lamps lit a body only where the view turned opaque before a depth (the
+# march ends at 1 % transmittance: 4.6) or was still inside at it: from clear to fully lit between neighbouring
+# cells (1216: optical depth 0.04 next to 4.78, 0.65 deg apart), on lines that moved with the camera's 60 and 180 m
+# shells. The cells read as clear beside a body had marched through cloud of its extinction (0.03/m; truly clear
+# sky, as above a top in 1217, has no lit step at all).
+FOG_PROFILE_AHEAD = True
+assert CLOUD_GEN_REGION + CG_END <= FOG_PROFILE_REGION
+assert FOG_PROFILE_REGION + FOG_PROFILE_N[0] * FOG_PROFILE_N[1] * FOG_PROFILE_CELL <= TYPES_REGION
+# (a step never passes two of them: the march's near steps are 10 m + 0.6 %, under the smallest gap)
+assert all(b - a > 10.0 + 0.006 * b for a, b in zip(FOG_PROFILE_D, FOG_PROFILE_D[1:]))
+
+
+def block_label_at(ir: Ir, label: str) -> int:
+    """The line of block label's label (not the entry block)."""
+    top = [i for i, l in enumerate(ir.lines)
+           if re.match(rf"; <label>:{re.escape(label[1:])}\b", l) or l.rstrip() == f"{label[1:]}:"]
+    need(len(top) == 1, f"no block {label}")
+    return top[0]
+
+
+def screen_pitch(ir: Ir) -> int:
+    """The cloud renderer's pixels from one thread's to the next's: 4 in the interleaved variants (a 4 x 4 pattern
+    with a per-frame offset: the thread id shifted left by 2), else 1."""
+    text = "\n".join(ir.lines)
+    tid = re.search(r"^\s+(%\d+) = call i32 @dx\.op\.threadId\.i32\(i32 93, i32 0\)", text, re.M)
+    need(tid, "no thread id")
+    return 4 if re.search(rf"^\s+%[\w.]+ = shl i32 {tid[1]}, 2$", text, re.M) else 1
+
+
+def apply_cloud_fog_profile(ir: Ir, site: dict) -> str:
+    """ch_volumetric_clouds_render, the fog profile (FOG_PROFILE_REGION; with the 20 MB buffer bound, DebugCapture
+    DEBUG_BUFFER_TYPES: the aircraft lights read it, and the forward pass's fog, 25 Nov): the thread at a cell's centre clears its cell before the march (and stamps
+    it) and, in a lit step [t, t + dt) that holds one of FOG_PROFILE_D, stores the view's optical depth there:
+    -ln T + sigma (D - t), T the view's transmittance before the step (find_cloud_step's site); every lit step also
+    stores the optical depth at its end, -ln T + sigma dt, into each depth D >= t + dt (FOG_PROFILE_AHEAD)."""
+    v1s = [c["v1"] for c in site["chains"]]
+    for v in (*v1s, site["sigma"], site["dt"], site["t"], site["T"]):
+        need(v in ir.defs, f"{v}: gone after the steps before")
+    uv = find_screen_uv(ir)
+    t = site["t"]
+    m = re.match(rf"\s+{re.escape(t)} = phi float \[ ({V}|\S+), ({V}) \], \[ ({V}|\S+), ({V}) \]$",
+                 ir.lines[ir.defs[t]])
+    need(m, f"{t}: not a two-way phi")
+    need(site["pre"] in (m[2], m[4]), f"{t}: no value from {site['pre']}")
+    # the scene's surface along the ray: the march's end is min(the cloud layer's exit, it), the step
+    # dt = min(..., end - t); it's the square root of the position's squared length, before the march
+    sel = re.match(rf"\s+{re.escape(site['dt'])} = select i1 \S+, float (\S+), float (\S+)", ir.lines[ir.defs[site['dt']]])
+    need(sel, f"{site['dt']}: not a select")
+    ends = [ir.binops[o][1] for o in sel.groups() if ir.binops.get(o, ("",))[0] == "fsub" and ir.binops[o][2] == t]
+    need(len(ends) == 1, f"{site['dt']}: {len(ends)} differences end - t")
+    me = re.match(rf"\s+{re.escape(ends[0])} = call float @dx\.op\.binary\.f32\(i32 36, float (\S+), float (\S+)\)",
+                  ir.lines[ir.defs[ends[0]]])
+    need(me, f"{ends[0]}: the march's end isn't a min")
+    surf = [o for o in me.groups() if o in ir.unary and ir.unary[o][0] == OP_SQRT]
+    need(len(surf) == 1 and ir.defs[surf[0]] < block_label_at(ir, site["header"]),
+         f"{ends[0]}: no surface distance (a square root before the march)")
+    surf = surf[0]
+    # ---- before the march (the block before its loop): the recording thread, its cell
+    pre = Emitter("fp.")
+    flags = pre.new(f"bitcast float {pre.ext(pre.load('%mod.ah', 0), 0)} to i32")
+    bound = pre.new(f"icmp ne i32 {pre.new(f'and i32 {flags}, {DEBUG_BUFFER_TYPES}')}, 0")
+    cell, near = [], []
+    pitch = screen_pitch(ir)
+    for (u, sc), n in zip(uv, FOG_PROFILE_N):
+        f = pre.max(pre.min(pre.mul(u, float(n)), n - 0.5), 0.0)
+        i0 = pre.new(f"fptoui float {f} to i32")
+        centre = pre.mul(pre.add(pre.new(f"uitofp i32 {i0} to float"), 0.5), 1.0 / n)
+        off = pre.sub(u, centre)
+        half = pre.mul(sc, 0.5 * pitch)
+        near.append(pre.new(f"and i1 {pre.cmp('oge', off, pre.sub(0.0, half))}, {pre.cmp('olt', off, half)}"))
+        cell.append(i0)
+    rec = pre.new(f"and i1 {bound}, {pre.new(f'and i1 {near[0]}, {near[1]}')}")
+    # (one thread a cell: its pixel this frame within [-1/2, 1/2) of the threads' spacing from the cell's centre)
+    index = pre.new(f"add i32 {pre.new(f'mul i32 {cell[1]}, {FOG_PROFILE_N[0]}')}, {cell[0]}")
+    addr = pre.new(f"add i32 {pre.new(f'mul i32 {index}, {FOG_PROFILE_CELL}')}, {FOG_PROFILE_REGION}")
+    body = Emitter("fp.c.")
+    body.lines += capture_uav_lines("fpc")
+    frame = body.new(f"and i32 {body.new(f'lshr i32 {flags}, 16')}, 65535")
+    stamp = body.new(f"bitcast i32 {body.new(f'or i32 {frame}, 65536')} to float")
+    body.lines.append(f"  call void @dx.op.rawBufferStore.f32(i32 140, %dx.types.Handle %mod.fpc.u, i32 {addr}, "
+                      "i32 undef, float 0.000000e+00, float 0.000000e+00, float 0.000000e+00, float 0.000000e+00, "
+                      "i8 15, i32 4)")
+    a16 = body.new(f"add i32 {addr}, 16")
+    body.lines.append(f"  call void @dx.op.rawBufferStore.f32(i32 140, %dx.types.Handle %mod.fpc.u, i32 {a16}, "
+                      f"i32 undef, float {stamp}, float {surf}, float 0.000000e+00, float 0.000000e+00, i8 15, i32 4)")
+    k = block_label_at(ir, site["pre"])
+    while not re.match(r"\s+(br|ret|switch) ", ir.lines[k]):
+        k += 1
+    need(ir.lines[k].strip() == f"br label {site['header']}", f"{site['pre']} doesn't enter the march")
+    lines, _, edits = guard_block(ir, k, rec, body.lines, {}, "fpi")
+    for j, new in edits:
+        ir.lines[j:j + 1] = new
+    ir.lines[k:k] = pre.lines + lines
+    ir.reindex()
+    # ---- per lit step, before its light sums: the depth it passes
+    at = min(ir.defs[v] for v in v1s)
+    for v in (site["sigma"], site["dt"], site["T"]):
+        need(ir.defs[v] < at, f"{v}: defined after the step's light sums")
+    st = Emitter("fp.s.")
+    b = st.add(t, site["dt"])
+    hit, which, dist = None, "0", f32(FOG_PROFILE_D[0])
+    for n, dd in enumerate(FOG_PROFILE_D):
+        here = st.new(f"and i1 {st.cmp('ole', t, dd)}, {st.cmp('ogt', b, dd)}")
+        hit = here if hit is None else st.new(f"or i1 {hit}, {here}")
+        if n:
+            which = st.new(f"select i1 {here}, i32 {n}, i32 {which}")
+            dist = st.select(here, dd, dist)
+    tau0 = st.mul(st.unary(23, st.max(site["T"], 1e-30)), -math.log(2.0))
+    tau = st.mad(site["sigma"], st.sub(dist, t), tau0)
+    tau_s = st.mad(site["sigma"], st.sub(surf, t), tau0)
+    cond = st.new(f"and i1 {rec}, {hit}")
+    sb = Emitter("fp.d.")
+    sb.lines += capture_uav_lines("fpd")
+    a = sb.new(f"add i32 {addr}, {sb.new(f'shl i32 {which}, 2')}")
+    sb.lines.append(f"  call void @dx.op.rawBufferStore.f32(i32 140, %dx.types.Handle %mod.fpd.u, i32 {a}, i32 undef, "
+                    f"float {tau}, float undef, float undef, float undef, i8 1, i32 4)")
+    lines, _, edits = guard_block(ir, at, cond, sb.lines, {}, "fps")
+    for j, new in edits:
+        ir.lines[j:j + 1] = new
+    ir.lines[at:at] = st.lines + lines
+    ir.reindex()
+    # ... and every lit step the optical depth at its end into every depth beyond it (FOG_PROFILE_AHEAD, 2 Dec): the last
+    # lit step before a depth leaves the view's optical depth there when the step that passes it is in clear air (the
+    # transmittance only changes in lit steps), and the steps after it don't touch it
+    for n, dd in enumerate(FOG_PROFILE_D if FOG_PROFILE_AHEAD else ()):
+        at = min(ir.defs[v] for v in v1s)
+        pv = Emitter(f"fp.p{n}.")
+        end = pv.add(t, site["dt"])
+        tau_b = pv.mad(site["sigma"], site["dt"], pv.mul(pv.unary(23, pv.max(site["T"], 1e-30)), -math.log(2.0)))
+        ahead = pv.new(f"and i1 {rec}, {pv.cmp('ole', end, dd)}")
+        sq = Emitter(f"fp.q{n}.")
+        sq.lines += capture_uav_lines(f"fpq{n}")
+        aq = sq.new(f"add i32 {addr}, {4 * n}")
+        sq.lines.append(f"  call void @dx.op.rawBufferStore.f32(i32 140, %dx.types.Handle %mod.fpq{n}.u, i32 {aq}, "
+                        f"i32 undef, float {tau_b}, float undef, float undef, float undef, i8 1, i32 4)")
+        lines, _, edits = guard_block(ir, at, ahead, sq.lines, {}, f"fpq{n}")
+        for j, new in edits:
+            ir.lines[j:j + 1] = new
+        ir.lines[at:at] = pv.lines + lines
+        ir.reindex()
+    # ... and every lit step before the last depth its extinction and the optical depth it reaches at the surface (the
+    # last one before the surface stays; a surface beyond the last depth: every depth known, it isn't used)
+    at = min(ir.defs[v] for v in v1s)
+    ce = Emitter("fp.f.")
+    early = ce.new(f"and i1 {rec}, {ce.cmp('olt', t, FOG_PROFILE_D[-1])}")
+    se = Emitter("fp.e.")
+    se.lines += capture_uav_lines("fpe")
+    a24 = se.new(f"add i32 {addr}, 24")
+    se.lines.append(f"  call void @dx.op.rawBufferStore.f32(i32 140, %dx.types.Handle %mod.fpe.u, i32 {a24}, i32 undef, "
+                    f"float {site['sigma']}, float {tau_s}, float undef, float undef, i8 3, i32 4)")
+    lines, _, edits = guard_block(ir, at, early, se.lines, {}, "fpe")
+    for j, new in edits:
+        ir.lines[j:j + 1] = new
+    ir.lines[at:at] = ce.lines + lines
+    ir.reindex()
+    return (f"aircraft lights' fog profile: {FOG_PROFILE_N[0]} x {FOG_PROFILE_N[1]} cells, the march's step "
+            f"{site['dt']} at {t}")
+
+
+# The light (patch_lamp_merge): per pixel, per lamp, the in-scattering of the fog along the view from the camera to
+# min(the scene's depth, LAMP_S_END), sampled in the angle seen from the lamp (equiangular) at LAMP_SAMPLES points
+# with a per-pixel jitter (TAA averages it), the fog from the profile. Phase: LAMP_PHASE's lobes (g, weight) for the
+# light that scattered once; the light that scattered more: weight LAMP_MS_WEIGHT (1 - e^-tau) e^(-LAMP_MS_DECAY tau),
+# tau the light's path's optical depth, in HG(LAMP_MS_G) through a cone that widens with the path's transport depth
+# (LAMP_MS_TRANSPORT tau: 1 - cos divided by 1 + LAMP_MS_SPREAD of it). No light where the profile has no fog up to
+# LAMP_S_END (LAMP_TAU_MIN), nor from lamps whose range the ray doesn't pass.
+LAMP_SAMPLES = 4
+LAMP_S_END = 250.0
+LAMP_TAU_MIN = 1e-3
+# The light that scattered once: cloud droplets' phase (25 Nov, the user: the glow in front of the airframe looked
+# unrealistic; captures 1107-1110, the camera beside the beam: the fog in front of the fuselage and engines, 4-14 m
+# out, veiled them as bright as the fog beyond). Droplets of ~10 um scatter mostly forward (Mie: at 90 deg 0.15-0.2
+# of isotropic, a back lobe for the bow and glory); the earlier 0.5 HG(0.8) + 0.5 isotropic gave 0.047/sr at 90 deg,
+# three to four times that. Now 0.023 at 90 deg, 0.055 at 180, 4.9 straight ahead (1.8 before): looking along a
+# beam toward its lamp it's as bright or brighter, from its side about half.
+LAMP_PHASE = ((0.85, 0.75), (-0.3, 0.25))
+LAMP_MS_G = 0.3
+LAMP_MS_WEIGHT, LAMP_MS_DECAY = 0.75, 0.35
+LAMP_MS_TRANSPORT, LAMP_MS_SPREAD = 0.15, 3.0
+# The samples where the light is (24 Nov, the user: the glow grainy; per frame the beam's 4 samples over the whole ray
+# varied by 40-80 %, most of them outside its cone): the light that scattered once is sampled where the ray is in
+# the lamp's cone, the light that scattered more where it's in the widened cone (the widening at most
+# LAMP_MS_WIDEN_MAX, at a light path's optical depth of 4: beyond, its weight is under 5 %), each LAMP_SAMPLES points;
+# cones wider than LAMP_CONE_WIDE (cos half-angle) and point lights over the whole ray.
+LAMP_MS_WIDEN_MAX = 1.0 + LAMP_MS_SPREAD * LAMP_MS_TRANSPORT * 4.0
+LAMP_CONE_WIDE = 0.2
+# Each sample in the middle of its share of the angle, the same in every pixel and frame (25 Nov, the Fenix: its
+# landing lights are broad and bright, full to 10 deg, half at 33, the edge at 75; the per-pixel jitter, interleaved
+# gradient noise, showed as a diagonal hatch the upscaler didn't smooth). Within the cone's and the range's stretch the
+# light varies smoothly, so the fixed points are a quadrature without noise (as the glow's).
+LAMP_SAMPLE_AT = 0.5
+# A stretch of the view in a lamp's cone shorter than this (m) isn't sampled (28 Nov, the cost: most lamps in reach of
+# a pixel miss its view with their cone; they cost the glow and the stretch's ends only).
+LAMP_STRETCH_MIN = 1e-3
+# ... nor one that can't matter (28 Nov, captures 1129 and 1132, the Fenix: a 219-unit light 9 m from the camera
+# sampled on 91 % of the screen beside the 281,843-unit landing light; the landing light's own bounced light sampled
+# on all of it, on 83 % under 2 % of its glow there): the tracer hands the lamps over brightest first
+# (LAMP_IMPORTANCE_M), and a stretch's light is left out when its upper bound is under LAMP_CULL of the light the
+# lamps before it and its own glow already gave the pixel. The bounds, both times the lamp's brightest channel, the
+# profile's largest extinction (LAMP_SIGMA_BOUND times its steepest segment: the monotone cubic's slope is at most
+# that, measured on 4000 random profiles and by its form) and the texture's 1 + its strength:
+# per sample (their places are needed anyway; the fog's read, the shadow map's and the texture's wait for the bound)
+# e^-tau at the last knot before the sample, the window, the falloff, and
+#   - the cone's stretch: the cone and the phase there (the light's own path dims it no further: at most 1);
+#   - the widened cone's: the cone widened by the largest the light's path can have there (its optical depth at
+#     most the largest extinction times its length), the phase there, the bounced part at most LAMP_MS_WEIGHT
+#     min(that depth, LAMP_MS_EMS_MAX).
+LAMP_CULL = 0.01
+# ... or under LAMP_FLOOR on the screen's linear scale (the light times the scene's pre-exposure, Global[86].x: a
+# tenth of an 8-bit step at black; the brightest lamp has no lamps before it, and with the glow off, C42 = 0,
+# nothing else to stand against).
+LAMP_FLOOR = 5e-5
+LAMP_SIGMA_BOUND = 1.5
+LAMP_MS_EMS_MAX = max((1 - math.exp(-0.001 * i)) * math.exp(-LAMP_MS_DECAY * 0.001 * i) for i in range(1, 20001))
+# A lamp's glow only if its power is LAMP_GLOW_CUT of the strongest lamp's or more (the tracer zeroes the others'
+# power factor; the nav lights' and the wing lights' beside the landing lights': four glows a pixel saved).
+LAMP_GLOW_CUT = 0.005
+# The airframe in the lamps' light (25 Nov, the Fenix: its broad landing lights lit the fog through the wing, the
+# engines and the fuselage, and the air in its cabin). Tried in screen space first: each sample of the light that
+# scattered once tested against the depth buffer toward its lamp (the airframe's outline stamped across the fog in
+# steps, 11:19), then per lamp how much of it the camera sees, with the light from 4 m on in cockpit views (captures
+# 1095-1100: the beam still through the engines and wings, aimed spots in front of the engine; a distance limit
+# in the cabin): the depth buffer can't know what's behind a surface. The user (25 Nov): one solution for every
+# aircraft, nothing per model; ray tracing is fine, a guard, and without it the sim's own cones.
+# Now the airframe from MSFS's ray-tracing scene (its TLAS, only with Raytraced Shadows; the add-on keeps the sim's
+# own beams without it): right after ch_deferred_shadows (the TLAS is fresh there and bound, compute DebugCapture
+# LAMP_SHADOW_TLAS_BIT; cs_ApplyLights runs on the async queue while the next frame's TLAS is built), the add-on
+# dispatches shaders/src/lamp_shadows.hlsl, one group per lamp of the copy (the previous frame's, as the merge reads
+# it): the distance from the lamp to the first surface in each of LAMP_SHADOW_N x LAMP_SHADOW_N directions, an
+# octahedral map of the sphere in the world's axes (until 30 Nov; now in the frame of the part the lamp sits on,
+# LAMP_FRAME_* below) (rays from LAMP_SHADOW_START_M out, past its own fitting, at most
+# LAMP_SHADOW_RAY_M; RAY_INSTANCE_MASK, the aircraft's shadow's); lamps at one place (within LAMP_SHADOW_SAME_M)
+# share the first one's map. At LAMP_SHADOW_REGION: uint4 (stamp, the copy's stamp it traced, the copy's count, 0),
+# per lamp the map it uses (uint), then from LAMP_SHADOW_MAPS per map (LAMP_SHADOW_N + 1)^2 texels' 2 x 2 bilinear
+# footprints: footprint (x, y) the distances at map texels (x - 1, y - 1), (x, y - 1), (x - 1, y), (x, y) (outside
+# the map mirrored across its edge, as the octahedron folds), unorm16 of LAMP_SHADOW_RAY_M (65535: no surface), two
+# per uint. The merge lights a sample (the beam's, the bounced light's) by how far its lamp reaches toward it: per
+# footprint texel 1 up to the distance there, 0 LAMP_SHADOW_SOFT_M beyond, bilinear; the glow by how far the lamp
+# reaches toward the camera (whether the camera sees it). The engines and wings between a lamp and the fog, the
+# hull around a cabin camera, any aircraft; parts a lamp's own fitting (within LAMP_SHADOW_START_M) don't count.
+LAMP_SHADOW_REGION = 0x1261000
+LAMP_SHADOW_MAPS = LAMP_SHADOW_REGION + 256
+LAMP_SHADOW_N = 48
+LAMP_SHADOW_MAP_BYTES = LAMP_SHADOW_N ** 2 * 4  # (1 Dec: a word a texel, LAMP_SHADOW_CODES below; footprints before)
+LAMP_SHADOW_BYTES = LAMP_SHADOW_MAPS - LAMP_SHADOW_REGION + LAMP_MAX * LAMP_SHADOW_MAP_BYTES
+LAMP_SHADOW_START_M = 0.35
+LAMP_SHADOW_RAY_M = 80.0
+LAMP_SHADOW_SAME_M = 0.01
+# Each texel the nearest distance of the texels within LAMP_SHADOW_ERODE of it (closing openings up to two texels
+# wide: 25 Nov, capture 1112, a slit 1-2 texels wide just above the landing light, past the wing's skin at 0.35-0.5 m
+# to 2.4-5 m, lit a thin sheet of fog above the wing; a lamp has a size, and the TLAS's meshes may have cracks). Real
+# openings lose a rim of a texel (3.75 deg).
+LAMP_SHADOW_ERODE = 1
+LAMP_SHADOW_TLAS_BIT = 32  # compute DebugCapture bit 5: MSFS's TLAS bound (t0 space50)
+# The maps on the beams' axes, soft (1 Dec, the user, the A320neo at night in cloud, cockpit shots 20:24:43-54: the
+# beams "triangly, like big pixels"; they must be soft and round like the sim's own). Contrast-stretched, the lit fog
+# ahead showed blocks 3.75 deg across, square to the screen, and "tents" of diagonal edges: the octahedral map's
+# texels near its pole, each yes or no, bilinear between them (a corner blocked: a diagonal edge). Now:
+#   - a cone's map covers the cone only: the octahedral square zoomed onto its beam, [-s, s]^2 of it, out to
+#     LAMP_SHADOW_COVER times where the cone falls to LAMP_SHADOW_CUT^3 (5 %) of its most (at least
+#     LAMP_SHADOW_MIN_RAD), s = sin / (sin + cos) of that angle. A 14 deg landing light 0.48 deg a texel at the middle
+#     (3.75 before), the Fenix's broad ones (5 % at 58 deg) 1.8. To LAMP_SHADOW_FULL_RAD or more, a point light, a disk:
+#     the whole sphere (s = 1, as before; its edges read across the folds). Lookups past the square take its edge (the
+#     cone's light is under 5 % of its most there; the bounced light is soft anyway). The map's frame: a cone's or
+#     disk's on its beam, about it the lamp's part's frame (LAMP_FRAME_*: no turn about the beam in a turn either); a
+#     point light's the part's own. The same rays a map as before (48 x 48). (Lambert's azimuthal projection first:
+#     its whole-sphere map squeezed the rim, 4 texels 74 deg radially near the antipode.)
+#   - each texel pre-filtered: the blocked texels (eroded a texel, as before) weighted LAMP_SHADOW_WEIGHTS over
+#     LAMP_SHADOW_TAPS each way (a Gaussian of LAMP_SHADOW_BLUR texels: a penumbra of about 1.5 deg on a landing
+#     light, as from a lamp 0.2 m across 5 m from the nose), b in 8 bits; and the nearest and farthest of their
+#     distances, lo and hi, LAMP_SHADOW_CODES codes of log distance from LAMP_SHADOW_START_M to LAMP_SHADOW_RAY_M (12
+#     bits each; none: all ones). Word: b | lo << 8 | hi << 20. A point r from the lamp: 1 - b sat((code(r) - lo) /
+#     (hi - lo + LAMP_SHADOW_SOFT_CODES)): lit before every blocking surface about its direction, shadowed by the
+#     blocked part beyond them all, between them in proportion to the log distance (the wing at 2 m over half of a
+#     direction's neighbourhood and the runway at 60 m over the rest: the fog at 30 m 80 % shadowed, 50 % in truth;
+#     two numbers can't tell where between the mass is). The 4 texels about the direction: their b, lo and hi
+#     bilinear first, then the one ramp (a division a lookup, not 4).
+#   - lamps share a map only at one place with the same map: cones or disks with the same zoom and beam
+#     (LAMP_SHADOW_SAME_BEAM), or point lights; and only the first of such (a lamp whose map is another's never traces
+#     its own: a chain of sharing read a map nobody wrote).
+# Preview (scratchpad beam_preview.py, two landing lights beside a fuselage seen from the cockpit, the merge's model):
+# the deployed maps put a hard dark block of 2 x 3 texels between the beams; these, smooth.
+LAMP_SHADOW_CUT = 0.05 ** (1.0 / 3.0)
+LAMP_SHADOW_COVER = 1.25
+LAMP_SHADOW_MIN_RAD = math.radians(4.0)
+LAMP_SHADOW_FULL_RAD = math.radians(90.0)
+LAMP_SHADOW_BLUR = 1.6
+LAMP_SHADOW_TAPS = 4
+# (rounded to float32, as the tracer has them: struct's "f")
+LAMP_SHADOW_WEIGHTS = tuple(struct.unpack("<f", struct.pack("<f", math.exp(-0.5 * (i / LAMP_SHADOW_BLUR) ** 2) / sum(
+    math.exp(-0.5 * (k / LAMP_SHADOW_BLUR) ** 2) for k in range(-LAMP_SHADOW_TAPS, LAMP_SHADOW_TAPS + 1))))[0]
+    for i in range(LAMP_SHADOW_TAPS + 1))
+LAMP_SHADOW_CODES = 4095
+LAMP_SHADOW_PER_OCT = LAMP_SHADOW_CODES / math.log2(LAMP_SHADOW_RAY_M / LAMP_SHADOW_START_M)
+LAMP_SHADOW_SOFT_CODES = LAMP_SHADOW_PER_OCT * math.log2(1.02)
+LAMP_SHADOW_SAME_BEAM = 0.999999
+LAMP_SHADOW_NONE = 0xFFFF
+# The lamps MSFS's list leaves out for the view (1 Dec, the user: "light appearing and disappearing when moving the
+# camera around"). The list holds only the lights whose bounding sphere is in the view: in 149 captures, of about
+# 10,000 lights none lay outside it, 15 % of the cabin's right at its edge. A lamp whose cone leaves the view drops out,
+# and with it its glow and bounced light all about the aircraft. The sphere, from the captures (every one to 1e-6): a
+# spot's half its range R along its beam, R sqrt(1.25 - cos) across (its cone's own edge, before the narrowing C41,
+# at most 89.5 deg, LAMP_CACHE_COS_MIN); a point light's R about it. So the tracer keeps the frame's lamps
+# (LAMP_CACHE_REGION, two by the frame's parity, LAMP_CACHE_BYTES each: the rows; the lamp in its mount's own space,
+# from the TLAS's matrix (its place, its axis, the mount's point its ray met) and that instance's id; the stamp, a mount
+# or not; when first listed, since when kept; the ray to the mount; its move a frame) and the next frame continues each
+# with the copy's candidate of its kind (range, cone, axis) within LAMP_CACHE_MATCH_M + LAMP_CACHE_MATCH_PART of its
+# distance of where it is foreseen (its place, its move, the camera's), or, gone from the copy, keeps it: if it was
+# listed LAMP_CACHE_STEADY frames (not a strobe's flash), kept less than LAMP_CACHE_KEEP, its mount found again where
+# foreseen (the same instance; the lamp in it as left), and its sphere past a side of the view by more than its radius
+# less LAMP_CACHE_EDGE of it (one gone while in view was switched off). The kept lamps rank with the copy's. Only with
+# the 24 MB buffer (FOG_FIELD_BIT; C40 below 0 leaves it off too).
+LAMP_CACHE_REGION = 0x1600000
+LAMP_CACHE_BYTES = 144
+LAMP_CACHE_STEADY = 30
+LAMP_CACHE_KEEP = 1800
+LAMP_CACHE_MATCH_M = 1.0
+LAMP_CACHE_MATCH_PART = 0.02
+LAMP_CACHE_EDGE = 0.02
+LAMP_CACHE_COS_MIN = math.cos(math.radians(89.5))
+# The maps in the airframe's frame (30 Nov, the user in the PMDG 737: in a turn blocks of the landing lights' beams
+# danced, in straight flight they stood; seven shots, 10:35:55-10:36:04: the nose's shadow between the two beams, its
+# shape changing in a rhythm of about 1.5 s). The maps were in the world's axes: flying straight, the airframe stands
+# still in them; in a turn it turns through their texels (3.75 deg, and the erosion's rim of one more): at 30 deg of
+# bank and 250 kt 2.5 deg/s, a shadow's edge hops a texel every 1.5 s. Now each map is traced in the frame of the
+# part of the scene its lamp sits on. MSFS's TLAS instances carry their objects' matrices
+# (cs_RayTracingBuildInstanceBuffer copies each object's 3 x 4 into its D3D12_RAYTRACING_INSTANCE_DESC), and an
+# inline ray query hands back the hit one's (CommittedObjectToWorld3x4). The part: a spot's or disk's, the first one
+# behind the lamp along its axis within LAMP_FRAME_MOUNT_M (its mount: the axis turns with the lamp, so it's the same
+# point of the same part every frame; never what the beam falls on: near the ground that is the terrain and the
+# scenery, another part every few metres); a point light's, or with no mount found, the nearest within
+# LAMP_FRAME_RAY_M in LAMP_FRAME_DIRS directions (the world's: the cube's faces and corners); rays from the lamp
+# itself (t from 0) against the shadow casters (RAY_INSTANCE_MASK). A part whose axes are the world's own (within
+# LAMP_FRAME_WORLD) is passed over: nothing that turns with an aircraft, and what geometry kept in the world's space
+# would look like (should the sim keep a flexing wing so, the lamp takes the fuselage's frame). The frame: the
+# matrix's first two columns (the part's own x and y axes in the world) made orthonormal, c0 and c1, and
+# c2 = c0 x c1; nothing found, or a matrix without two such axes: the world's axes (the maps as before). A texel's
+# ray is c0 n.x + c1 n.y + c2 n.z (n its octahedral direction); the axis' probes sit about the axis by the same
+# frame. At LAMP_FRAME_REGION, per lamp (LAMP_FRAME_BYTES): float3 c0, float the part's distance (-1: none), float3
+# c1, uint (how it was found: 1 its mount, 2 the nearest, 0 not; + 4: a part with the world's axes was passed over)
+# << 24 | its instance id (24 bits) (the last two for the captures:
+# <id>_lamp_frames.f32). A lamp that uses an earlier one's map carries that lamp's frame (worked out again from its
+# record: the same rays). The merge turns the view's direction and the lamp's place into the frame once a stretch,
+# d' and q'; a sample's direction from the lamp is then s d' - q' (emit_lamp_frame). A tracer and a merge of
+# different builds: LAMP_STAMP_BIT.
+LAMP_FRAME_REGION = LAMP_REGION + LAMP_BYTES
+LAMP_FRAME_BYTES = 32
+LAMP_FRAME_MOUNT_M = 5.0
+LAMP_FRAME_RAY_M = 20.0
+LAMP_FRAME_WORLD = 1e-6
+LAMP_FRAME_DIAG = 0.5773502691896258
+LAMP_FRAME_DIRS = ((1.0, 0.0, 0.0), (-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, -1.0, 0.0), (0.0, 0.0, 1.0),
+                   (0.0, 0.0, -1.0)) + tuple(
+    tuple(LAMP_FRAME_DIAG * (-1.0 if k >> b & 1 else 1.0) for b in range(3)) for k in range(8))
+assert LAMP_FRAME_REGION + LAMP_MAX * LAMP_FRAME_BYTES <= LAMP_SHADOW_REGION and LAMP_FRAME_BYTES == 1 << 5
+# The glow without map lookups, and the airframe in it (28 Nov): the tracer probes each lamp itself. A spot's or disk's
+# axis, LAMP_AXIS_PROBES rays (the axis and four 3.75 deg about it, LAMP_AXIS_PROBE_TAN): the part that runs free
+# (to LAMP_SHADOW_RAY_M) and the others' mean length; the glow's power is the part of the beam that scatters before
+# the airframe, open + (1 - open)(1 - e^(-sigma length)), its source no farther than half that length when none runs
+# free. A point light (1 Dec): the same over LAMP_FRAME_DIRS rays in its map's frame (the part's: they turn with the
+# aircraft), how much of its light gets out past the airframe. Until then the part of 9 rays toward the camera that
+# reached it: the glow, the light the cloud all around scatters, went out and came back as the camera moved behind
+# the fuselage or a wing (the user, 1 Dec: light appearing and disappearing when moving the camera).
+LAMP_AXIS_PROBES = 5
+LAMP_AXIS_PROBE_TAN = 0.0655
+# The cloud's wisps in the beams (28 Nov, the user: texture in the beams, a sense of speed as clouds pass by; the fog
+# profile is smooth, and real cloud is patchy at every scale, which a beam shows as it sweeps through). A volume of
+# LAMP_TEX_N^3 texels of LAMP_TEX_TEXEL_M, periodic, fixed in the air: value noise in LAMP_TEX_OCTAVES (cell size in
+# texels, weight, seed; a hash of the cell's corner, smooth between), stretched about its mean by LAMP_TEX_GAIN to
+# 0-255; the tracer writes it once into LAMP_TEX_REGION (8 bytes a texel: its trilinear cell's 8 corners, one
+# rawBufferLoad a lookup), then (a frame later, LAMP_TEX_PENDING) LAMP_TEX_MAGIC in the lamps' header. Its axes are the world's turned by LAMP_TEX_ROT
+# (no heading flies along the lattice: the pattern doesn't repeat for kilometres), its offset (texels, in the
+# lamps' header) moves with the camera: the tracer adds LAMP_TEX_ROT (the camera's move this frame, Global[132] -
+# Global[133]: where it was a frame ago) / LAMP_TEX_TEXEL_M once a frame (a move over LAMP_TEX_CUT_M is a camera
+# cut: nothing; paused: nothing moves). The merge scales each stretch's scattering by 1 + a (2 n - 1), at least 0, n
+# the texture at two points of the stretch, a the strength C44 (LAMP_TEX_FLOAT, 0 to LAMP_TEX_MAX) times
+# sqrt(LAMP_TEX_FEATURE_M / the stretch's length) at most 1 (a long stretch averages its wisps). The glow isn't
+# textured (it's the sum over the whole view).
+# Streaks (29 Nov; the user: the wisps could be stronger, the setting up to 2): until then the strength fell with the
+# camera's speed, 1 / sqrt(1 + (texels a frame / 4)^2), since a texture that passes more than a wisp a frame only
+# flickers: at the user's 7 m a frame it left 0.19 of 0.7. Now, faster than LAMP_TEX_STREAK texels a frame, the
+# texture stretches along the camera's way by k = texels a frame / LAMP_TEX_STREAK, so it passes at that pace
+# whatever the speed, as streaks: the lattice coordinates lose their part along g, c - (c . g) g, with g =
+# sqrt(1 - 1 / k) times the way's direction (the lattice's axes), eased toward that by LAMP_TEX_STREAK_BLEND a frame
+# (the lamps' header's row 3; it stays while nothing moves: paused). The offset advances by the stretched move, so
+# the air's wisps stay where they are while g holds.
+LAMP_TEX_REGION = 0xF80000
+LAMP_TEX_N = 32
+LAMP_TEX_BYTES = 8 * LAMP_TEX_N ** 3
+LAMP_TEX_TEXEL_M = 0.5
+LAMP_TEX_MAGIC = 0x31584554
+# (the dispatch that writes the volume marks it LAMP_TEX_PENDING | its frame; a later frame's makes that the magic:
+# a group that starts after group 0's store, in the writing dispatch, still finds no magic and writes its texels)
+LAMP_TEX_PENDING = 0x50000000
+LAMP_TEX_MAX = 2.0
+LAMP_TEX_STREAK = 2.0
+LAMP_TEX_STREAK_BLEND = 0.1
+LAMP_TEX_STILL_M = 1e-4
+LAMP_TEX_CUT_M = 150.0
+LAMP_TEX_GAIN = 2.4
+# (28 Nov, a preview from the merge's model, a beam across the view in fog of 40 m: texels of 1.5 m and cells of
+# 12 and 6 m gave faint blobs, +-11 %; 0.5 m and cells of 4 and 2 m read as wisps, +-28 % at strength 0.7)
+LAMP_TEX_OCTAVES = ((8, 0.55, 1), (4, 0.45, 2))
+LAMP_TEX_ROT = ((0.703061, -0.678074, 0.214289), (0.527295, 0.294895, -0.796867), (0.477142, 0.673240, 0.564875))
+LAMP_TEX_FEATURE_M = 6.0
+assert FOG_PROFILE_REGION + FOG_PROFILE_N[0] * FOG_PROFILE_N[1] * FOG_PROFILE_CELL <= LAMP_TEX_REGION
+assert LAMP_TEX_REGION + LAMP_TEX_BYTES <= TYPES_REGION and LAMP_TEX_N & (LAMP_TEX_N - 1) == 0
+LAMP_SHADOW_THREADS = 576  # the tracer's group: 4 rays a thread
+assert 16 + 4 * LAMP_MAX <= LAMP_SHADOW_MAPS - LAMP_SHADOW_REGION
+assert LAMP_REGION + LAMP_BYTES <= LAMP_SHADOW_REGION and LAMP_SHADOW_REGION + LAMP_SHADOW_BYTES <= CAMVOL_TINT_REGION
+assert LAMP_SHADOW_N * LAMP_SHADOW_N % LAMP_SHADOW_THREADS == 0
+# The diffuse glow (24 Nov, the user: from outside, a few visibility distances away, the beams vanish; real cloud
+# glows around the aircraft from light that scattered many times): cloud droplets hardly absorb, so each lamp's power
+# P = I Omega (its intensity times its cone's solid angle) diffuses through the cloud, fluence
+# P e^(-r / LAMP_GLOW_LENGTH) / (4 pi D r') with D = 1 / (3 sigma (1 - LAMP_GLOW_G)) the diffusion length,
+# r' = sqrt(r^2 + D^2) (diffusion holds a few transport lengths out; nearer, the beam), its source a transport length
+# ahead of a spot along its beam (at most LAMP_GLOW_SHIFT_MAX) past where the cloud starts, sigma the cloud's mean
+# extinction over LAMP_GLOW_SIGMA_M from there; the escape through the cloud's sides and edges as LAMP_GLOW_LENGTH. The camera sees fluence / 4 pi
+# (isotropic) scattered by the fog in front of it: LAMP_GLOW_SAMPLES points along the view placed by its
+# transmittance (fixed, at the middles of equal shares), (1 - e^-tau) times their mean. Times LAMP_GLOW.
+LAMP_GLOW = 1.0
+# ... (25 Nov, the user's cockpit video in cloud with the landing lights on: the windshield one soft even glow; from the
+# Fenix's cockpit ahead was dark, the glow 0: it was gated by the camera seeing the lamp, and the landing lights are
+# under the wings) a spot's glow is gated by its beam reaching the glow's source (its shadow map, toward the source),
+# a point light's by it reaching the camera; and its power is the aircraft's own cone's (LAMP_BEAM_*: the narrowed
+# core makes the shafts, the rest, a lamp's spill, only diffuses: from the cockpit 1.4 against 0.09, capture 1125)
+# ... only from lamps in reach, each glow point times the lamp's own window by its distance to the lamp, sat(1 -
+# (d^2 / R^2)^2)^2 as its direct light (25 Nov, the Fenix: spots of 4-6.5 m range and 125 000-165 000 intensity stacked
+# at its landing lights glowed over 100 m, centred along their beams where no light is)
+# ... (26 Nov, the user at 10 m visibility, the Fenix at night: "flying through a big illuminated cloud", the airframe
+# washed out; captures 1129-1133: the glow ~12 on every pixel of fog, the beams' own light at most 2) calibrated against
+# Monte Carlo (backward paths from the camera, next-event estimation toward the lamp, the droplet phase LAMP_PHASE, no
+# absorption; checked against diffusion theory, 0.0216 against 0.0215; notes/aircraft-lights.md): the landing lights
+# of captures 1129 (the cabin), 1127 (the cockpit) and 1133 (outside), 8 directions each, at extinction 0.035 and
+# 0.17 /m (40 and 10 m visibility in the sim). The light that scattered more than once, against the bounced light plus
+# the glow: before, x 9.7 too bright on average, up to 42 (the aircraft's own cone's power times C42 = 8; even over
+# the screen where Monte Carlo has 3-4 x more on the beams' side); now x 1.0, typically within x 1.5, at most x 3. The
+# power the drawn (narrowed) cone's; the transport the phase's own (LAMP_GLOW_G its mean cosine: the backscatter lobe
+# turns light within a few metres; with 0.85 the transport length was 39 m at 10 m visibility); the source half a
+# mean free path along the beam (LAMP_GLOW_SOURCE_MFP, at most LAMP_GLOW_SHIFT_MAX), r' = sqrt(r^2 + (LAMP_GLOW_NEAR
+# D)^2) (the source's size, a quarter of the diffusion length); the extinction at least the fog record's around the
+# aircraft (FOG_NEAR_FILL_M's: the clouds' own opacity at a pixel stops at ~97 %, so over LAMP_GLOW_SIGMA_M the cloud
+# read half its density, and per pixel it carried the clouds' noise into the glow).
+LAMP_GLOW_SAMPLES = 4
+LAMP_GLOW_G = sum(w * g for g, w in LAMP_PHASE)  # 0.5625
+LAMP_GLOW_LENGTH = 120.0
+LAMP_GLOW_SOURCE_MFP = 0.5
+LAMP_GLOW_SHIFT_MAX = 30.0
+LAMP_GLOW_NEAR = 0.25
+LAMP_GLOW_SIGMA_M = 40.0
+# ... measured from where the cloud starts along the view (its optical depth LAMP_GLOW_ENTRY), and a spot's source a
+# transport length inside it (24 Nov, the user: beams into a cloud bank ahead lit only its surface: from clear air the
+# glow had taken the clear air's extinction, nearly none, and its source sat at the lamp)
+LAMP_GLOW_ENTRY = 0.05
+
+
+def emit_profile_taus(em: Emitter, u: str, uv: tuple, s1: str, frame: str, near_sigma: str | None = None,
+                      smooth: bool = False) -> tuple:
+    """The fog profile (FOG_PROFILE_REGION) at screen place uv for a view to distance s1 (the aircraft lights' and the
+    forward pass's fog): the optical
+    depths at FOG_PROFILE_D, bilinear between the cells (a depth beyond a cell's surface the fog before it carried
+    on; each cell weighted by how far it sees against s1, FOG_PROFILE_SEES and FOG_PROFILE_SHORT; cells older than
+    LAMP_FRESH_FRAMES clear), monotone. u: the debug buffer's UAV handle; frame: DebugCapture's frame (i32);
+    near_sigma: the fog's extinction at the camera, for cells without fog before a surface within FOG_NEAR_FILL_M
+    (the aircraft lights only); smooth: a cubic B-spline over 4 x 4 cells (FOG_PROFILE_SMOOTH) instead of bilinear.
+    Returns (the 4 depths, i1 whether any of its cells is fresh)."""
+    # how far a cell must see to count fully for this pixel (FOG_PROFILE_SEES)
+    i_reach = em.div(1.0 / (FOG_PROFILE_SEES[1] - FOG_PROFILE_SEES[0]), em.max(em.min(s1, FOG_PROFILE_D[-1]), 0.1))
+    sees0 = -FOG_PROFILE_SEES[0] / (FOG_PROFILE_SEES[1] - FOG_PROFILE_SEES[0])
+    # the fog: the profile's cells around the pixel, bilinear
+    taus = []
+    corners = []
+    fr = []
+    for c, (uv, n) in enumerate(zip(uv, FOG_PROFILE_N)):
+        gc = em.max(em.min(em.mad(uv, float(n), -0.5), n - 1.0), 0.0)
+        fl = em.unary(27, gc)  # Round_ni
+        i0 = em.new(f"fptoui float {fl} to i32")
+        i1 = em.new(f"select i1 {em.new(f'icmp ult i32 {i0}, {n - 1}')}, i32 {em.new(f'add i32 {i0}, 1')}, i32 {i0}")
+        if smooth:  # (the cells before and after too, held at the screen's edges)
+            im = em.new(f"select i1 {em.new(f'icmp ugt i32 {i0}, 0')}, i32 {em.new(f'add i32 {i0}, -1')}, i32 {i0}")
+            i2 = em.new(f"select i1 {em.new(f'icmp ult i32 {i1}, {n - 1}')}, i32 {em.new(f'add i32 {i1}, 1')}, i32 {i1}")
+            corners.append((im, i0, i1, i2))
+        else:
+            corners.append((i0, i1))
+        fr.append(em.sub(gc, fl))
+    cells = []
+    weights = []
+    any_fresh = None
+    for cy in corners[1]:
+        for cx in corners[0]:
+            idx = em.new(f"add i32 {em.new(f'mul i32 {cy}, {FOG_PROFILE_N[0]}')}, {cx}")
+            a = em.new(f"add i32 {em.new(f'mul i32 {idx}, {FOG_PROFILE_CELL}')}, {FOG_PROFILE_REGION}")
+            r0 = em.new(f"call %dx.types.ResRet.f32 @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle {u}, "
+                        f"i32 {a}, i32 undef, i8 15, i32 4)")
+            r1 = em.new(f"call %dx.types.ResRet.f32 @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle {u}, "
+                        f"i32 {em.new(f'add i32 {a}, 16')}, i32 undef, i8 15, i32 4)")
+            cst = em.new(f"bitcast float {em.new(f'extractvalue %dx.types.ResRet.f32 {r1}, 0')} to i32")
+            cwritten = em.new(f"and i32 {cst}, 65535")
+            cage = em.new(f"and i32 {em.new(f'sub i32 {frame}, {cwritten}')}, 65535")
+            cset = em.new(f"icmp ne i32 {em.new(f'and i32 {cst}, 65536')}, 0")
+            cok = em.new(f"and i1 {cset}, {em.new(f'icmp ule i32 {cage}, {LAMP_FRESH_FRAMES}')}")
+            any_fresh = cok if any_fresh is None else em.new(f"or i1 {any_fresh}, {cok}")
+            tsurf = em.new(f"extractvalue %dx.types.ResRet.f32 {r1}, 1")
+            sig_s = em.max(em.new(f"extractvalue %dx.types.ResRet.f32 {r1}, 2"), 0.0)
+            tau_s = em.max(em.new(f"extractvalue %dx.types.ResRet.f32 {r1}, 3"), 0.0)
+            run, vals = None, []
+            if near_sigma is not None:
+                # (no lit step before a near surface: the fog at the camera, FOG_NEAR_FILL_M)
+                blind = em.new(f"and i1 {em.cmp('ole', sig_s, 0.0)}, {em.cmp('olt', tsurf, FOG_NEAR_FILL_M)}")
+            for kk in range(4):
+                x = em.max(em.new(f"extractvalue %dx.types.ResRet.f32 {r0}, {kk}"), 0.0)
+                run = x if run is None else em.max(x, run)
+                known = em.cmp("ole", FOG_PROFILE_D[kk], tsurf)
+                carried = em.max(em.mad(sig_s, em.sub(FOG_PROFILE_D[kk], tsurf), tau_s), run)
+                val = em.select(known, run, carried)
+                if near_sigma is not None:
+                    val = em.select(blind, em.mul(near_sigma, FOG_PROFILE_D[kk]), val)
+                # (a cell not recorded lately: its ray found no cloud to march, it's clear, as much as any other;
+                # left out instead, the light ended along the cells' edges at a cloud's edge, 24 Nov, 1050)
+                vals.append(em.select(cok, val, 0.0))
+            sees = em.sat(em.mad(tsurf, i_reach, sees0))
+            wt = em.select(cok, em.mad(sees, 1.0 - FOG_PROFILE_SHORT, FOG_PROFILE_SHORT), 1.0)
+            cells.append(vals)
+            weights.append([wt] * 4)
+    if smooth:
+        # (the cubic B-spline's weights per axis: (1-f)^3, 3f^3 - 6f^2 + 4, -3f^3 + 3f^2 + 3f + 1, f^3, over 6)
+        ax_w = []
+        for f in fr:
+            f2 = em.mul(f, f)
+            f3 = em.mul(f2, f)
+            g = em.sub(1.0, f)
+            ax_w.append([em.mul(em.mul(em.mul(g, g), g), 1.0 / 6.0),
+                         em.mad(f3, 0.5, em.mad(f2, -1.0, 2.0 / 3.0)),
+                         em.mad(f3, -0.5, em.mad(f2, 0.5, em.mad(f, 0.5, 1.0 / 6.0))),
+                         em.mul(f3, 1.0 / 6.0)])
+        bil = [em.mul(ax_w[0][cx], ax_w[1][cy]) for cy in range(4) for cx in range(4)]
+    else:
+        bil = [em.mul(em.sub(1.0, fr[0]), em.sub(1.0, fr[1])), em.mul(fr[0], em.sub(1.0, fr[1])),
+               em.mul(em.sub(1.0, fr[0]), fr[1]), em.mul(fr[0], fr[1])]
+    for kk in range(4):
+        num, den = None, None
+        for c in range(len(cells)):
+            w = em.mul(bil[c], weights[c][kk])
+            num = em.mul(w, cells[c][kk]) if num is None else em.mad(w, cells[c][kk], num)
+            den = w if den is None else em.add(den, w)
+        blended = em.div(num, em.max(den, 1e-6))
+        # (the depth only grows along the ray: keep the blend monotone)
+        taus.append(blended if not taus else em.max(blended, taus[-1]))
+    return taus, any_fresh
+
+
+def emit_profile_tau_at(em: Emitter, taus: list, s: str) -> str:
+    """The profile's optical depth at distance s: piecewise linear between FOG_PROFILE_D (from 0 at 0), the last
+    slope beyond."""
+    knots = (0.0,) + FOG_PROFILE_D
+    tk = [0.0] + list(taus)
+    sig, tb, kb = em.mul(tk[1], 1.0 / knots[1]), 0.0, 0.0
+    for kk in range(1, 4):
+        past = em.cmp("oge", s, knots[kk])
+        slope = em.mul(em.sub(tk[kk + 1], tk[kk]), 1.0 / (knots[kk + 1] - knots[kk]))
+        sig, tb, kb = em.select(past, slope, sig), em.select(past, tk[kk], tb), em.select(past, knots[kk], kb)
+    return em.max(em.mad(sig, em.sub(s, kb), tb), 0.0)
+
+
+def hg_lines(em: Emitter, g: float, mu: str) -> str:
+    """HG(g, mu) for a literal g."""
+    d = em.mad(mu, -2.0 * g, 1.0 + g * g)
+    return em.div((1.0 - g * g) / (4.0 * math.pi), em.mul(d, em.sqrt(d)))
+
+
+def emit_lamp_texture(em: Emitter, u: str, coords: list) -> str:
+    """The cloud's wisps (LAMP_TEX_*) at lattice coordinates coords (3 floats, texels; within +-2^30): 0-1, trilinear
+    between the volume's texels, periodic. One load: the texel's record holds its cell's 8 corners."""
+    n = LAMP_TEX_N
+    shift = n.bit_length() - 1
+    idx, fr = [], []
+    for x in coords:
+        fl = em.unary(27, x)  # Round_ni
+        fr.append(em.sub(x, fl))
+        whole = em.new(f"fptosi float {fl} to i32")
+        idx.append(em.new(f"and i32 {whole}, {n - 1}"))
+    zy = em.new(f"add i32 {em.new(f'shl i32 {idx[2]}, {shift}')}, {idx[1]}")
+    zyx = em.new(f"add i32 {em.new(f'shl i32 {zy}, {shift}')}, {idx[0]}")
+    a = em.new(f"add i32 {em.new(f'shl i32 {zyx}, 3')}, {LAMP_TEX_REGION}")
+    ld = em.new(f"call %dx.types.ResRet.f32 @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle {u}, i32 {a}, "
+                "i32 undef, i8 3, i32 4)")
+    c = []
+    for comp in (0, 1):
+        wd = em.new(f"bitcast float {em.new(f'extractvalue %dx.types.ResRet.f32 {ld}, {comp}')} to i32")
+        for sh in (0, 8, 16, 24):
+            part = wd if sh == 0 else em.new(f"lshr i32 {wd}, {sh}")
+            if sh != 24:
+                part = em.new(f"and i32 {part}, 255")
+            c.append(em.new(f"uitofp i32 {part} to float"))
+
+    def lerp(lo, hi, f):
+        return em.mad(em.sub(hi, lo), f, lo)
+    x00, x10 = lerp(c[0], c[1], fr[0]), lerp(c[2], c[3], fr[0])
+    x01, x11 = lerp(c[4], c[5], fr[0]), lerp(c[6], c[7], fr[0])
+    return em.mul(lerp(lerp(x00, x10, fr[1]), lerp(x01, x11, fr[1]), fr[2]), 1.0 / 255.0)
+
+
+def emit_lamp_reach(em: Emitter, u: str, mbase: str, w: list, r: str, kr: str) -> str:
+    """How far a lamp's light reaches the point at w from it (3 floats in its map's frame, of length r)
+    (LAMP_SHADOW_*): its map (mbase, the map's byte address, i32), octahedral, kr = LAMP_SHADOW_N / (2 s) its scale (s
+    its zoom); the 4 texels about w (the pair nearest the edge at the map's edge), their b, lo and hi bilinear, then
+    1 - b sat((code(r) - lo) / (hi - lo + soft)) (a texel without blocked texels about it has b 0 and codes of 4095:
+    beside one with, b is at most the outermost weight, 1 %)."""
+    n = LAMP_SHADOW_N
+    aw = [em.unary(6, x) for x in w]  # FAbs
+    il1 = em.div(1.0, em.max(em.add(em.add(aw[0], aw[1]), aw[2]), 1e-20))
+    px, py = em.mul(w[0], il1), em.mul(w[1], il1)
+    low = em.cmp("olt", w[2], 0.0)
+    sx = em.select(em.cmp("oge", px, 0.0), 1.0, -1.0)
+    sy = em.select(em.cmp("oge", py, 0.0), 1.0, -1.0)
+    oct_ = [em.select(low, em.mul(em.sub(1.0, em.unary(6, py)), sx), px),
+            em.select(low, em.mul(em.sub(1.0, em.unary(6, px)), sy), py)]
+    idx, frac = [], []
+    for c in (0, 1):
+        tc = em.min(em.max(em.mad(oct_[c], kr, n / 2.0 - 0.5), 0.0), n - 1.0)  # (texel space: centres at whole numbers)
+        fl = em.min(em.unary(27, tc), n - 2.0)  # Round_ni; the pair fl, fl + 1
+        frac.append(em.sub(tc, fl))
+        idx.append(em.new(f"fptoui float {fl} to i32"))
+    k0 = em.new(f"add i32 {em.new(f'mul i32 {idx[1]}, {n}')}, {idx[0]}")
+    a0 = em.new(f"add i32 {mbase}, {em.new(f'shl i32 {k0}, 2')}")
+    a1 = em.new(f"add i32 {a0}, {4 * n}")
+    words = []
+    for a_ in (a0, a1):
+        ld = em.new(f"call %dx.types.ResRet.f32 @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle {u}, i32 {a_}, "
+                    "i32 undef, i8 3, i32 4)")
+        words += [em.new(f"bitcast float {em.new(f'extractvalue %dx.types.ResRet.f32 {ld}, {c}')} to i32") for c in (0, 1)]
+    # (the point's distance as a code: Log2)
+    lr = em.mul(em.unary(23, em.mul(em.max(r, LAMP_SHADOW_START_M), 1.0 / LAMP_SHADOW_START_M)), LAMP_SHADOW_PER_OCT)
+    fields = []
+    for wd in words:
+        sh = em.new(f"lshr i32 {wd}, 8")
+        fields.append([em.new(f"uitofp i32 {em.new(f'and i32 {wd}, 255')} to float"),
+                       em.new(f"uitofp i32 {em.new(f'and i32 {sh}, 4095')} to float"),
+                       em.new(f"uitofp i32 {em.new(f'lshr i32 {wd}, 20')} to float")])
+    b_, lo, hi = [], [], []
+    for out, k in ((b_, 0), (lo, 1), (hi, 2)):
+        top = em.mad(em.sub(fields[1][k], fields[0][k]), frac[0], fields[0][k])
+        bot = em.mad(em.sub(fields[3][k], fields[2][k]), frac[0], fields[2][k])
+        out.append(em.mad(em.sub(bot, top), frac[1], top))
+    ramp = em.sat(em.div(em.sub(lr, lo[0]), em.add(em.sub(hi[0], lo[0]), LAMP_SHADOW_SOFT_CODES)))
+    return em.sub(1.0, em.mul(em.mul(b_[0], 1.0 / 255.0), ramp))
+
+
+def emit_lamp_frame(em: Emitter, u: str, index: str, vectors: list) -> tuple:
+    """A lamp's map's frame (LAMP_FRAME_*; index: the lamp, an i32 value): each of vectors (3 floats, the world's
+    axes) in it, (v . c0, v . c1, v . c2) with c2 = c0 x c1; and the map's zoom s (LAMP_SHADOW_*)."""
+    a = em.new(f"add i32 {em.new(f'shl i32 {index}, 5')}, {LAMP_FRAME_REGION}")
+    rows = []
+    for at, mask in ((a, 15), (em.new(f"add i32 {a}, 16"), 7)):
+        ld = em.new(f"call %dx.types.ResRet.f32 @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle {u}, i32 {at}, "
+                    f"i32 undef, i8 {mask}, i32 4)")
+        rows.append([em.new(f"extractvalue %dx.types.ResRet.f32 {ld}, {c}") for c in range(4 if mask == 15 else 3)])
+    c0, c1 = rows[0][:3], rows[1]
+    c2 = [em.sub(em.mul(c0[(c + 1) % 3], c1[(c + 2) % 3]), em.mul(c0[(c + 2) % 3], c1[(c + 1) % 3])) for c in range(3)]
+    return ([[em.mad(ck[2], v[2], em.mad(ck[1], v[1], em.mul(ck[0], v[0]))) for ck in (c0, c1, c2)] for v in vectors],
+            rows[0][3])
+
+
+def lamp_record_lines(em: Emitter, u: str, index: str, rec: int) -> list:
+    """The 4 floats of lamp record row rec (0-4) of lamp index (an i32 value)."""
+    a0 = em.new(f"mul i32 {index}, {LAMP_RECORD}")
+    a = em.new(f"add i32 {a0}, {LAMP_REGION + LAMP_HEADER + 16 * rec}")
+    r = em.new(f"call %dx.types.ResRet.f32 @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle {u}, i32 {a}, "
+               "i32 undef, i8 15, i32 4)")
+    return [em.new(f"extractvalue %dx.types.ResRet.f32 {r}, {k}") for k in range(4)]
+
+
+def find_merge_colour(ir: Ir) -> dict:
+    """ph_volumetric_clouds_merge, in the stock IR: per channel the colour it writes to RT0 before its dither (bases:
+    a product with Global[86].x, the scene's pre-exposure), the pixel's position (SV_Position x, y), the scene's
+    depth's binding (t0) and the Global cbuffer."""
+    stores = {}
+    for line in ir.lines:
+        if m := STORE.match(line):
+            stores[(int(m[1]), int(m[2]))] = m[3]
+    glob = sorted((h for h, (_, size) in ir.cbs.items() if size == 4800), key=lambda h: ir.defs[h])
+    need(glob, "no Global cbuffer")
+    bases = []
+    for c in range(3):
+        x = stores.get((0, c))
+        need(x in ir.binops and ir.binops[x][0] == "fadd", f"RT0.{c}: not a sum (the dither)")
+        found = [o for o in ir.binops[x][1:] if ir.binops.get(o, ("",))[0] == "fmul" and any(
+            q in ir.extracts and ir.loads.get(ir.extracts[q][0], ("", -1))[1] == 86 and ir.extracts[q][1] == 0
+            and ir.loads[ir.extracts[q][0]][0] in glob for q in ir.binops[o][1:])]
+        need(len(found) == 1, f"RT0.{c}: {len(found)} products with Global[86].x")
+        bases.append(found[0])
+    text = "\n".join(ir.lines)
+    pos = {int(c): n for n, c in re.findall(r"^\s+(%\d+) = call float @dx\.op\.loadInput\.f32\(i32 4, i32 0, i32 0, "
+                                            r"i8 ([01]), i32 undef\)", text, re.M)}
+    need(sorted(pos) == [0, 1], "no SV_Position x, y")
+    t0 = re.findall(r"^\s+(%\d+) = call %dx\.types\.Handle @dx\.op\.createHandleFromBinding\(i32 217, "
+                    r"%dx\.types\.ResBind zeroinitializer, i32 0, i1 false\)", text, re.M)
+    need(len(t0) == 1, f"{len(t0)} bindings of t0 (the scene's depth)")
+    return {"bases": bases, "pos": (pos[0], pos[1]), "t0": t0[0], "glob": glob[0]}
+
+
+def patch_lamp_merge(text: str) -> tuple[str, str]:
+    """ph_volumetric_clouds_merge with the aircraft's lights alone (apply_lamp_merge; the build applies them
+    through patch_fog_scale's lamps, the one patch of the merge)."""
+    ir = Ir(text)
+    what = apply_lamp_merge(ir)
+    return finish(ir, debug_uav=True), what
+
+
+def apply_lamp_merge(ir: Ir) -> str:
+    """ph_volumetric_clouds_merge (full resolution, after the cloud renderer and the scene's lighting), the
+    aircraft's lights in the fog: with graphics DebugCapture OWN_LIGHTS_BIT and the debug buffer bound (64), and a
+    fresh lamps' table with lamps in it (LAMP_REGION, the tracer's of this frame: else nothing more is read), per
+    pixel the light the lamps scatter toward the camera in the fog between the camera and the scene's depth (t0) is
+    added to the merge's colour before its dither (in the scene's units: times Global[86].x, as the sim's own
+    beams); the merge's alpha (how much of the scene the clouds hide) is unchanged, so the light isn't dimmed by fog
+    behind it. The fog: the profile (FOG_PROFILE_REGION) at the pixel (emit_profile_taus: smooth over 4 x 4 cells,
+    cells weighted by how far they see, near surfaces filled with the fog at the camera from the lamps' header),
+    monotone and at most the clouds' own optical depth at the pixel (-ln(1 - their alpha)); a monotone cubic along
+    the view. No fog (the profile's last depth under LAMP_TAU_MIN): no lamp is read.
+    Per lamp (q its place from the camera, R its range, the ray d, s0 = d.q; its record's rows): in reach when the
+    view's stretch [0, s1] comes within R of it. Then
+      - its glow (LAMP_GLOW_*): its power the part of its beam that scatters before the airframe (the tracer's
+        probes), its source along a spot's beam, windowed by its range;
+      - if the view crosses its widened cone within its range: the light that scattered more than once there,
+        LAMP_SAMPLES points at equal angles from the lamp (h^2 = |q|^2 - s0^2 + c, c its falloff's constant);
+      - if it crosses the cone itself: the light that scattered once, the same way.
+    Each sample: sigma(s) e^-tau(s) win (the sim's window sat(1 - (d^2 / R^2)^2)^2), the cone sat(dot(axis, toward
+    its apex) z + w)^3 (a disk's apex behind it, and only the half space in front of it), the falloff
+    (d^2 + c) / (max(d - r, 0)^2 + c) over the sampling's own 1 / (d^2 + c), e^-tau_l p0 (once: LAMP_PHASE; tau_l
+    = tau(s) / s times the distance to the lamp) or the bounced light's terms (LAMP_MS_*), times how far the lamp
+    reaches toward it (its shadow map, LAMP_SHADOW_*), times the cloud's wisps there (LAMP_TEX_*: each half of the
+    stretch its own point). Exactly stock otherwise (branches around it all).
+    Every use of the merge's colour takes the light, patch_fog_scale's grid too: see-through surfaces drawn later
+    (the engines' spinning fans, 24 Nov: black over the lit fog) are fogged with the lit fog's colour. (Its colour over
+    the clouds' alpha can't overstate it: a surface in front of the scene takes it times its own fog, at most that
+    alpha.)"""
+    assert LAMP_SAMPLES == 4
+    site = find_merge_colour(ir)
+    g, bases = site["glob"], site["bases"]
+    at = max(ir.defs[b] for b in bases) + 1
+    _, cloud_alpha = merge_colour(ir)
+    need(ir.defs[cloud_alpha] < at, f"{cloud_alpha}: the clouds' alpha after their colour")
+    for b in bases:
+        need(all(i >= at for i in ir.users(b)), f"{b}: used before the last channel's colour")
+    head = block_of(ir, at)
+    k = at
+    while not re.match(r"\s+(br|ret|switch) ", ir.lines[k]):
+        k += 1
+    zero = "0.000000e+00"
+    U = "%mod.lm.u"
+    # ---- the switch
+    em = Emitter("lm.")
+    flags = em.new(f"bitcast float {em.ext(em.load('%mod.ah', 0), 0)} to i32")
+    on = em.new(f"icmp ne i32 {em.new(f'and i32 {flags}, {OWN_LIGHTS_BIT}')}, 0")
+    bound = em.new(f"icmp ne i32 {em.new(f'and i32 {flags}, 64')}, 0")
+    go = em.new(f"and i1 {on}, {bound}")
+    # ---- the lamps' header: fresh, with lamps?
+    hd = Emitter("lm.h.")
+    hd.lines += capture_uav_lines("lm")
+    frame = hd.new(f"and i32 {hd.new(f'lshr i32 {flags}, 16')}, 65535")
+
+    def header(e, row, mask=15):
+        return e.new(f"call %dx.types.ResRet.f32 @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle {U}, "
+                     f"i32 {LAMP_REGION + 16 * row}, i32 undef, i8 {mask}, i32 4)")
+    h0 = header(hd, 0)
+    stamp = hd.new(f"bitcast float {hd.new(f'extractvalue %dx.types.ResRet.f32 {h0}, 0')} to i32")
+    count = hd.new(f"bitcast float {hd.new(f'extractvalue %dx.types.ResRet.f32 {h0}, 1')} to i32")
+    glow_k = hd.max(hd.new(f"extractvalue %dx.types.ResRet.f32 {h0}, 2"), 0.0)  # (the glow's strength, C42)
+    # (the texture's, C44)
+    tex_k = hd.min(hd.max(hd.new(f"extractvalue %dx.types.ResRet.f32 {h0}, 3"), 0.0), LAMP_TEX_MAX)
+    sset = hd.new(f"icmp ne i32 {hd.new(f'and i32 {stamp}, {LAMP_STAMP_BIT}')}, 0")
+    written = hd.new(f"and i32 {stamp}, 65535")
+    age = hd.new(f"and i32 {hd.new(f'sub i32 {frame}, {written}')}, 65535")
+    fresh = hd.new(f"and i1 {sset}, {hd.new(f'icmp ule i32 {age}, {LAMP_FRESH_FRAMES}')}")
+    big = hd.new(f"icmp ugt i32 {count}, {LAMP_MAX}")
+    n = hd.new(f"select i1 {big}, i32 {LAMP_MAX}, i32 {count}")
+    some = hd.new(f"icmp ne i32 {n}, 0")
+    hd.lines.append(f"  %mod.lmn.has = and i1 {fresh}, {some}")
+    # ---- per pixel: the ray, the scene's depth, the fog
+    pg = Emitter("lm.p.")
+    h1 = header(pg, 1)
+    tex_o = [pg.new(f"extractvalue %dx.types.ResRet.f32 {h1}, {c}") for c in range(3)]
+    near_sigma = pg.max(pg.new(f"extractvalue %dx.types.ResRet.f32 {h1}, 3"), 0.0)  # (FOG_NEAR_FILL_M)
+    h2 = header(pg, 2, 1)
+    mark_f = pg.new(f"extractvalue %dx.types.ResRet.f32 {h2}, 0")
+    mark_i = pg.new(f"bitcast float {mark_f} to i32")
+    marked = pg.new(f"icmp eq i32 {mark_i}, {LAMP_TEX_MAGIC}")
+    tex_a = pg.select(marked, tex_k, 0.0)  # (no volume yet: no texture)
+    px, py = site["pos"]
+    r105 = pg.load(g, 105)
+    u = pg.mul(px, pg.ext(r105, 2))
+    v = pg.mul(py, pg.ext(r105, 3))
+    nx = pg.mad(u, 2.0, -1.0)
+    ny = pg.mad(v, -2.0, 1.0)
+    ax_ = pg.div(nx, pg.ext(pg.load(g, 170), 0))
+    ay_ = pg.div(ny, pg.ext(pg.load(g, 171), 1))
+    rows = [pg.load(g, 134 + r) for r in range(3)]
+    du = [pg.mad(pg.ext(rows[1], c), ay_, pg.mad(pg.ext(rows[0], c), ax_, pg.ext(rows[2], c))) for c in range(3)]
+    ln = pg.sqrt(pg.mad(du[2], du[2], pg.mad(du[1], du[1], pg.mul(du[0], du[0]))))
+    il = pg.div(1.0, ln)
+    d = [pg.mul(du[c], il) for c in range(3)]
+    dh = pg.new(f"call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle {site['t0']}, "
+                "%dx.types.ResourceProperties { i32 2, i32 1033 })")
+    dims = pg.new(f"call %dx.types.Dimensions @dx.op.getDimensions(i32 72, %dx.types.Handle {dh}, i32 0)")
+    txy, dimf = [], []
+    for c, uv in enumerate((u, v)):
+        dim = pg.new(f"uitofp i32 {pg.new(f'extractvalue %dx.types.Dimensions {dims}, {c}')} to float")
+        dimf.append(dim)
+        txy.append(pg.new(f"fptoui float {pg.min(pg.mul(uv, dim), pg.sub(dim, 0.5))} to i32"))
+    zt = pg.new(f"call %dx.types.ResRet.f32 @dx.op.textureLoad.f32(i32 66, %dx.types.Handle {dh}, i32 0, "
+                f"i32 {txy[0]}, i32 {txy[1]}, i32 undef, i32 undef, i32 undef, i32 undef)")
+    z = pg.new(f"extractvalue %dx.types.ResRet.f32 {zt}, 0")
+    r168 = pg.load(g, 168)
+    zv = pg.div(pg.ext(r168, 3), pg.max(pg.sub(z, pg.ext(r168, 2)), 1e-12))
+    s1 = pg.min(pg.mul(zv, ln), LAMP_S_END)
+    # (no cloud at the pixel and no fog at the camera: nothing to light; out before the profile's 32 reads)
+    tau_px = pg.mul(pg.unary(23, pg.max(pg.sub(1.0, cloud_alpha), 1e-6)), -math.log(2.0))  # Log (base 2)
+    tau_px = pg.max(tau_px, pg.mul(near_sigma, pg.min(s1, FOG_NEAR_FILL_M)))
+    pg.lines.append(f"  %mod.lmn.mist = fcmp fast ogt float {tau_px}, {f32(LAMP_TAU_MIN)}")
+    px_end = len(pg.lines)
+    taus, _ = emit_profile_taus(pg, U, (u, v), s1, frame, near_sigma, FOG_PROFILE_SMOOTH)
+    # ... at most the clouds' own optical depth at this pixel, -ln(1 - alpha) (the merge's: the cloud renderer's at
+    # its full resolution, in front of the scene's surface): where a cloud bank or a wisp ends between the profile's
+    # cells, the light ends with the cloud the camera sees (24 Nov, captures 1052-1059: cell-sized steps there); at
+    # least the fog at the camera to min(s1, FOG_NEAR_FILL_M) (the clouds' opacity has the profile's gap there)
+    taus = [pg.min(x, tau_px) for x in taus]
+    for k_, x in enumerate(taus):  # (named: the test reads them)
+        pg.lines.append(f"  %mod.lmn.tau{k_} = fadd fast float {x}, 0.000000e+00")
+    taus = [f"%mod.lmn.tau{k_}" for k_ in range(4)]
+    knots = (0.0,) + FOG_PROFILE_D
+    tk = [0.0] + taus
+    slopes = [pg.mul(pg.sub(tk[i + 1], tk[i]), 1.0 / (knots[i + 1] - knots[i])) for i in range(4)]
+    pg.lines.append(f"  %mod.lmn.fog = fcmp fast ogt float {taus[3]}, {f32(LAMP_TAU_MIN)}")
+    # (the profile's largest extinction, for the stretches' bounds, LAMP_CULL)
+    sig_max = pg.mul(pg.max(pg.max(slopes[0], slopes[1]), pg.max(slopes[2], slopes[3])), LAMP_SIGMA_BOUND)
+    floor_ = pg.div(LAMP_FLOOR, pg.max(pg.ext(pg.load(g, 86), 0), 1e-9))  # (in the scene's units)
+    glowing = pg.cmp("ogt", glow_k, 0.0)
+    tex_max = pg.add(tex_a, 1.0)
+    # the samples' place in their shares of the angle: the middles (LAMP_SAMPLE_AT; no jitter)
+    pg.lines.append(f"  %mod.lmn.xi = fadd fast float {f32(LAMP_SAMPLE_AT)}, 0.000000e+00")
+    # the texture's coordinates along the view: s times this, plus its offset (LAMP_TEX_ROT, texels)
+    tex_r = [pg.mul(pg.mad(d[2], row[2], pg.mad(d[1], row[1], pg.mul(d[0], row[0]))), 1.0 / LAMP_TEX_TEXEL_M)
+             for row in LAMP_TEX_ROT]
+    # (the streaks: the lattice's direction along the view less its part along g)
+    h3 = header(pg, 3, 7)
+    tex_g = [pg.new(f"extractvalue %dx.types.ResRet.f32 {h3}, {c}") for c in range(3)]
+    along = pg.mad(tex_r[2], tex_g[2], pg.mad(tex_r[1], tex_g[1], pg.mul(tex_r[0], tex_g[0])))
+    tex_d = [pg.sub(tex_r[c], pg.mul(along, tex_g[c])) for c in range(3)]
+
+    # (the monotone cubic's slopes at the knots, FOG_PROFILE_SMOOTH: the weighted harmonic mean of the segments'
+    # slopes, 0 where one is flat; at 0 the first segment's, at the last knot the last segment's)
+    hk = [knots[i + 1] - knots[i] for i in range(4)]
+    tang = [slopes[0]]
+    for k_ in range(1, 4):
+        w1, w2 = 2 * hk[k_] + hk[k_ - 1], hk[k_] + 2 * hk[k_ - 1]
+        both = pg.new(f"and i1 {pg.cmp('ogt', slopes[k_ - 1], 0.0)}, {pg.cmp('ogt', slopes[k_], 0.0)}")
+        hm = pg.div(w1 + w2, pg.add(pg.div(w1, pg.max(slopes[k_ - 1], 1e-12)), pg.div(w2, pg.max(slopes[k_], 1e-12))))
+        tang.append(pg.select(both, hm, 0.0))
+    tang.append(slopes[3])
+
+    def fog_at(em, s):
+        """The profile's extinction and optical depth at s (FOG_PROFILE_SMOOTH: the monotone cubic, beyond the last
+        knot its last slope; else piecewise linear)."""
+        if not FOG_PROFILE_SMOOTH:
+            sig, tb, kb = slopes[0], 0.0, 0.0
+            for kk in range(1, 4):
+                past = em.cmp("oge", s, knots[kk])
+                sig, tb, kb = em.select(past, slopes[kk], sig), em.select(past, tk[kk], tb), em.select(past, knots[kk], kb)
+            return sig, em.max(em.mad(sig, em.sub(s, kb), tb), 0.0)
+        y0, y1, m0, m1, x0, ih, hh = tk[0], tk[1], tang[0], tang[1], 0.0, 1.0 / hk[0], hk[0]
+        for kk in range(1, 4):
+            past = em.cmp("oge", s, knots[kk])
+            y0, y1 = em.select(past, tk[kk], y0), em.select(past, tk[kk + 1], y1)
+            m0, m1 = em.select(past, tang[kk], m0), em.select(past, tang[kk + 1], m1)
+            x0, ih, hh = em.select(past, knots[kk], x0), em.select(past, 1.0 / hk[kk], ih), em.select(past, hk[kk], hh)
+        t = em.sat(em.mul(em.sub(s, x0), ih))
+        t2 = em.mul(t, t)
+        t3 = em.mul(t2, t)
+        dy = em.sub(y1, y0)
+        # tau = y0 + dy (3t^2 - 2t^3) + h (m0 (t^3 - 2t^2 + t) + m1 (t^3 - t^2)); sigma its derivative
+        tau = em.add(em.mad(dy, em.mad(t3, -2.0, em.mul(t2, 3.0)), y0),
+                     em.mul(hh, em.mad(m0, em.add(em.mad(t2, -2.0, t3), t), em.mul(m1, em.sub(t3, t2)))))
+        sig = em.add(em.mul(em.mul(dy, em.mad(t2, -6.0, em.mul(t, 6.0))), ih),
+                     em.mad(m0, em.mad(t2, 3.0, em.mad(t, -4.0, 1.0)), em.mul(m1, em.mad(t2, 3.0, em.mul(t, -2.0)))))
+        beyond = em.cmp("ogt", s, knots[4])
+        tau = em.select(beyond, em.mad(slopes[3], em.sub(s, knots[4]), tk[4]), tau)
+        sig = em.select(beyond, slopes[3], sig)
+        return em.max(sig, 0.0), em.max(tau, 0.0)
+
+    def fog_inverse(em, target):
+        """Where the profile's optical depth reaches target (its inverse)."""
+        sig, tb, kb = slopes[0], 0.0, 0.0
+        for kk in range(1, 4):
+            past = em.cmp("oge", target, tk[kk])
+            sig, tb, kb = em.select(past, slopes[kk], sig), em.select(past, tk[kk], tb), em.select(past, knots[kk], kb)
+        return em.mad(em.sub(target, tb), em.div(1.0, em.max(sig, 1e-6)), kb)
+    # the glow's per-pixel part: the cloud's extinction near the camera, the diffusion length, the points
+    # (the cloud's start along the view, where its optical depth reaches LAMP_GLOW_ENTRY, and its extinction over
+    # the LAMP_GLOW_SIGMA_M past it: in cloud, at the camera; a cloud bank ahead, there; at least the fog record's
+    # around the aircraft, near_sigma)
+    s_e = pg.min(pg.max(fog_inverse(pg, LAMP_GLOW_ENTRY), 0.0), s1)
+    sig_g = pg.max(pg.mul(pg.sub(fog_at(pg, pg.add(s_e, LAMP_GLOW_SIGMA_M))[1], fog_at(pg, s_e)[1]),
+                          1.0 / LAMP_GLOW_SIGMA_M), 1e-3)
+    sig_g = pg.max(sig_g, near_sigma)
+    isig = pg.div(1.0, sig_g)
+    dd = pg.mul(isig, 1.0 / (3.0 * (1.0 - LAMP_GLOW_G)))  # the diffusion length
+    dd2 = pg.mul(pg.mul(dd, dd), LAMP_GLOW_NEAR * LAMP_GLOW_NEAR)
+    reach_s = pg.min(pg.mul(isig, LAMP_GLOW_SOURCE_MFP), LAMP_GLOW_SHIFT_MAX)  # (the source's place along a free beam)
+    e_tot = pg.exp2(pg.mul(fog_at(pg, s1)[1], NEG_LOG2E))
+    lost = pg.sub(1.0, e_tot)
+    # (the lamp's power factor carries LAMP_GLOW / (LAMP_GLOW_SAMPLES 16 pi^2): the tracer's)
+    wg = pg.mul(pg.div(lost, dd), glow_k)
+    nsig_l2 = pg.mul(sig_g, NEG_LOG2E)
+    gpts = []
+    for i in range(LAMP_GLOW_SAMPLES):
+        ui = (i + 0.5) / LAMP_GLOW_SAMPLES  # (fixed: the glow is smooth; jittered, it was grain)
+        ti = pg.mul(pg.unary(23, pg.max(pg.sub(1.0, pg.mul(lost, ui)), 1e-30)), -math.log(2.0))
+        si = pg.min(pg.max(fog_inverse(pg, ti), 0.0), s1)
+        gpts.append([pg.mul(si, d[c]) for c in range(3)])
+    # ---- per lamp: in reach when the view's stretch comes within its range
+    lp = Emitter("lm.l.")
+    j, acc = "%mod.lmn.j", [f"%mod.lmn.a{c}" for c in range(3)]
+    q = lamp_record_lines(lp, U, j, 0)
+    s0 = lp.mad(q[2], d[2], lp.mad(q[1], d[1], lp.mul(q[0], d[0])))
+    qq = lp.mad(q[2], q[2], lp.mad(q[1], q[1], lp.mul(q[0], q[0])))
+    rr = lp.mul(q[3], q[3])
+    sc = lp.min(lp.max(s0, 0.0), s1)
+    near2 = lp.mad(sc, lp.mad(s0, -2.0, sc), qq)  # (|q - sc d|^2)
+    lp.lines.append(f"  %mod.lmn.reach = fcmp fast olt float {near2}, {rr}")
+    # ---- a lamp in reach
+    lm = Emitter("lm.m.")
+    ax = lamp_record_lines(lm, U, j, 1)
+    col = lamp_record_lines(lm, U, j, 2)
+    fo = lamp_record_lines(lm, U, j, 3)   # (a disk's apex offset, the falloff's constant, the source's radius, disk)
+    pr = lamp_record_lines(lm, U, j, 4)   # (the probes' length, the glow's power factor, its map, the probes' open part)
+    # (the ray's distance from the lamp, squared: from the foot of the perpendicular, not |q|^2 - s0^2, whose
+    # float32 difference is percents of a small falloff constant for a view just past the lamp)
+    foot = [lm.sub(q[c], lm.mul(s0, d[c])) for c in range(3)]
+    hq = lm.mad(foot[2], foot[2], lm.mad(foot[1], foot[1], lm.mul(foot[0], foot[0])))
+    irr = lm.div(1.0, lm.max(rr, 1e-6))
+    mbase = lm.new(f"bitcast float {pr[2]} to i32")
+    zc, wc = ax[3], col[3]
+    spot = lm.cmp("ogt", zc, 1e-3)
+    iz = lm.div(1.0, lm.max(zc, 1e-3))
+    off, cfall, rsrc = lm.max(fo[0], 0.0), lm.max(fo[1], 1e-4), lm.max(fo[2], 0.0)
+    disk = lm.cmp("ogt", fo[3], 0.5)
+    # (a glow that counts, LAMP_GLOW_CUT, while the glow is on at all)
+    lm.lines.append(f"  %mod.lmn.gon = and i1 {lm.cmp('ogt', pr[1], 0.0)}, {glowing}")
+    # the glow: the part of the beam that scatters before the airframe (the probes: the open part all of it, the
+    # rest over its length), its source along a spot's beam (no farther than half a blocked beam's length), within
+    # the lamp's range as its direct light; a point light: the part of it the camera sees
+    gl = Emitter("lm.g.")
+    open_ = gl.sat(pr[3])
+    plen = gl.max(pr[0], 0.0)
+    part = gl.mad(gl.sub(1.0, open_), gl.sub(1.0, gl.exp2(gl.mul(plen, nsig_l2))), open_)
+    cap = gl.select(gl.cmp("ogt", open_, 0.0), 1e9, gl.mul(plen, 0.5))
+    sh = gl.select(spot, gl.add(s_e, gl.min(reach_s, cap)), 0.0)
+    src = [gl.sub(q[c], gl.mul(ax[c], sh)) for c in range(3)]
+    ksum = None
+    for pt in gpts:
+        v_ = [gl.sub(pt[c], src[c]) for c in range(3)]
+        r2 = gl.mad(v_[2], v_[2], gl.mad(v_[1], v_[1], gl.mul(v_[0], v_[0])))
+        r = gl.sqrt(r2)
+        kk_ = gl.mul(gl.exp2(gl.mul(r, -1.0 / LAMP_GLOW_LENGTH * math.log2(math.e))),
+                     gl.unary(25, gl.add(r2, dd2)))  # Rsqrt
+        vq = [gl.sub(pt[c], q[c]) for c in range(3)]
+        wq = gl.mul(gl.mad(vq[2], vq[2], gl.mad(vq[1], vq[1], gl.mul(vq[0], vq[0]))), irr)
+        wqs = gl.sat(gl.sub(1.0, gl.mul(wq, wq)))
+        kk_ = gl.mul(kk_, gl.mul(wqs, wqs))
+        ksum = kk_ if ksum is None else gl.add(ksum, kk_)
+    gl.lines.append(f"  %mod.lmn.gv = fmul fast float {gl.mul(gl.mul(ksum, pr[1]), wg)}, {part}")
+    # ---- (after the glow) the stretches
+    lm_glow_end = len(lm.lines)  # (the lamp's block ends here; what follows is the middle block's)
+    # the light already at the pixel: the lamps before this one (brighter), its own glow; the lamp's brightest channel
+    acc_max = lm.max(lm.max(acc[0], acc[1]), acc[2])
+    col_max = lm.max(lm.max(col[0], col[1]), col[2])
+    there = lm.max(lm.mul(lm.mad(col_max, "%mod.lmn.ga", acc_max), LAMP_CULL), floor_)
+    # the sampling: equal angles about the lamp, h^2 = (the ray's distance from it)^2 + the falloff's constant
+    h = lm.sqrt(lm.add(hq, cfall))
+    ih = lm.div(1.0, h)
+    # the cone's apex: the lamp, a disk's behind it along its axis (aa = |axis|^2)
+    aa = lm.mad(ax[2], ax[2], lm.mad(ax[1], ax[1], lm.mul(ax[0], ax[0])))
+    off_aa = lm.mul(off, aa)
+    off2_aa = lm.mul(off, off_aa)
+    da0 = lm.mad(q[2], ax[2], lm.mad(q[1], ax[1], lm.mul(q[0], ax[0])))  # (q.axis)
+    dax = lm.mad(d[2], ax[2], lm.mad(d[1], ax[1], lm.mul(d[0], ax[0])))  # (d.axis)
+    # the ray's stretch in the cone (beam direction a = -axis, cos half-angle c, from the apex p = q + off axis):
+    # (s a.d - p.a)^2 >= c^2 |s d - p|^2 ahead of the apex; the light that scattered once there (c0 = -w / z, the
+    # cone's edge), the light that scattered more in the widened cone (LAMP_MS_WIDEN_MAX); wide cones
+    # (LAMP_CONE_WIDE) and point lights: all of it
+    al = lm.sub(0.0, dax)
+    be = lm.sub(0.0, lm.add(da0, off_aa))
+    s0p = lm.mad(off, dax, s0)                               # (d.p)
+    qqp = lm.add(lm.mad(lm.mul(off, 2.0), da0, qq), off2_aa)  # (|p|^2)
+    c0 = lm.select(spot, lm.mul(lm.sub(0.0, wc), iz), -1.0)
+    c_ms = lm.sub(1.0, lm.mul(lm.sub(1.0, c0), LAMP_MS_WIDEN_MAX))
+    half_r = lm.sqrt(lm.max(lm.sub(rr, hq), 0.0))  # (half the ray's chord through the lamp's range)
+
+    def interval(cosc):
+        """[lo, hi] within [0, s1] where the ray is in the cone of cos half-angle cosc (lo = hi: nowhere)."""
+        c2 = lm.mul(cosc, cosc)
+        A = lm.sub(lm.mul(al, al), c2)
+        B = lm.mul(lm.sub(lm.mul(c2, s0p), lm.mul(al, be)), 2.0)
+        C = lm.sub(lm.mul(be, be), lm.mul(c2, qqp))
+        disc = lm.sub(lm.mul(B, B), lm.mul(lm.mul(A, C), 4.0))
+        sq = lm.sqrt(lm.max(disc, 0.0))
+        neg = lm.cmp("olt", A, 0.0)
+        i2a = lm.div(0.5, lm.select(neg, lm.min(A, -1e-6), lm.max(A, 1e-6)))
+        ra = lm.mul(lm.sub(lm.sub(0.0, B), sq), i2a)
+        rb = lm.mul(lm.sub(sq, B), i2a)
+        r1, r2 = lm.min(ra, rb), lm.max(ra, rb)
+        real = lm.cmp("oge", disc, 0.0)
+        fwd = lm.cmp("ogt", al, 0.0)
+        # A > 0 (the ray's direction within the double cone's angle): from r2 on (along the beam), or up to r1
+        # (against it); no roots: the whole line in the double cone, the forward half (s al >= be)
+        hs = lm.div(be, lm.select(lm.cmp("olt", lm.unary(6, al), 1e-6), 1e-6, al))
+        lo_open = lm.select(fwd, lm.select(real, r2, hs), -1e9)
+        hi_open = lm.select(fwd, 1e9, lm.select(real, r1, hs))
+        # A < 0: the chord [r1, r2] if it's ahead of the apex (its middle: s al - be >= 0), else nowhere
+        ahead = lm.cmp("oge", lm.sub(lm.mul(lm.mul(lm.add(r1, r2), 0.5), al), be), 0.0)
+        chord = lm.new(f"and i1 {real}, {ahead}")
+        lo = lm.select(neg, lm.select(chord, r1, 1e9), lo_open)
+        hi = lm.select(neg, lm.select(chord, r2, -1e9), hi_open)
+        wide = lm.cmp("olt", cosc, LAMP_CONE_WIDE)
+        lo = lm.select(wide, 0.0, lm.min(lm.max(lo, 0.0), s1))
+        hi = lm.select(wide, s1, lm.max(lm.min(hi, s1), lo))
+        # ... and within the lamp's range (the sphere of radius R about it: s0 -+ sqrt(R^2 - h^2)); beyond, its window
+        # is 0 (the Fenix's spots of 4-6 m range at its landing lights: samples over their whole cone, nearly all
+        # outside, gave the diagonal hatch back, 25 Nov)
+        lo = lm.min(lm.max(lo, lm.sub(s0, half_r)), s1)
+        hi = lm.max(lm.min(hi, lm.add(s0, half_r)), lo)
+        return lo, hi
+    lo_m, hi_m = interval(c_ms)
+    # (a stretch under LAMP_STRETCH_MIN: nothing to see, its samples saved; most lamps in reach miss the view)
+    lm.lines.append(f"  %mod.lmn.hm = fcmp fast ogt float {lm.sub(hi_m, lo_m)}, {f32(LAMP_STRETCH_MIN)}")
+
+    def places(e: Emitter, lo, hi) -> tuple:
+        """LAMP_SAMPLES points at equal angles (the middles of their shares) in [lo, hi]: per point its distance
+        along the view, the vector to the lamp and its length, the cosine to the cone's axis from its apex, the
+        window (a disk's half space in it), the falloff over the sampling's own, the cosine of the scattering angle;
+        and the angle the stretch spans."""
+        tha = e.unary(17, e.mul(e.sub(lo, s0), ih))  # Atan
+        thb = e.unary(17, e.mul(e.sub(hi, s0), ih))
+        dth = e.sub(thb, tha)
+        pts = []
+        for i in range(LAMP_SAMPLES):
+            frac = e.mul(e.add("%mod.lmn.xi", float(i)), 1.0 / LAMP_SAMPLES)
+            th = e.mad(dth, frac, tha)
+            s = e.min(e.max(e.mad(h, e.unary(14, th), s0), lo), hi)  # Tan
+            vv_ = [e.sub(q[c], e.mul(s, d[c])) for c in range(3)]
+            vv = e.max(e.mad(vv_[2], vv_[2], e.mad(vv_[1], vv_[1], e.mul(vv_[0], vv_[0]))), 1e-6)
+            ivd = e.unary(25, vv)  # Rsqrt
+            dist = e.mul(vv, ivd)
+            # the cone: toward its apex, p - x = (q - x) + off axis
+            da = e.mad(ax[2], vv_[2], e.mad(ax[1], vv_[1], e.mul(ax[0], vv_[0])))
+            cc = e.mul(e.add(da, off_aa), e.unary(25, e.max(e.add(e.mad(e.mul(off, 2.0), da, vv), off2_aa), 1e-6)))
+            front = e.select(e.new(f"and i1 {disk}, {e.cmp('ole', da, 0.0)}"), 0.0, 1.0)  # (a disk: in front of it)
+            wr = e.mul(vv, irr)
+            win = e.sat(e.sub(1.0, e.mul(wr, wr)))
+            win = e.mul(e.mul(win, win), front)
+            # the falloff over the sampling's own: (d^2 + c) / (max(d - r, 0)^2 + c)
+            tr = e.max(e.sub(dist, rsrc), 0.0)
+            fall = e.div(e.add(vv, cfall), e.mad(tr, tr, cfall))
+            # (the scattering angle's cosine: d . (q - x) / |q - x|)
+            mu = e.mul(e.mad(d[2], vv_[2], e.mad(d[1], vv_[1], e.mul(d[0], vv_[0]))), ivd)
+            pts.append({"s": s, "vv_": vv_, "dist": dist, "cc": cc, "win": win, "fall": fall, "mu": mu})
+        return dth, pts
+
+    def knot_before(e: Emitter, s) -> str:
+        """The profile's optical depth at the last knot before s: e^-tau(s) is at most e^ minus this."""
+        tb = 0.0
+        for kk in range(1, 5):
+            tb = e.select(e.cmp("oge", s, knots[kk]), tk[kk], tb)
+        return tb
+
+    def light(e: Emitter, lo, hi, dth, pts, phases, once: bool) -> str:
+        """The stretch's light from its points and their phases: once (in the cone) or more (the bounced light, in
+        the widened cone), each point as far as the lamp reaches toward it (its shadow map) and times the cloud's
+        wisps (each half of the stretch at its own point), times the step's weight."""
+        def cube(x):
+            return e.mul(e.mul(x, x), x)
+        # (the airframe, below: in the lamp's map's frame, LAMP_FRAME_*, the view's direction and the lamp's place;
+        # the map's scale from its zoom)
+        (fd, fq), zoom = emit_lamp_frame(e, U, j, [d, q[:3]])
+        kr = e.div(LAMP_SHADOW_N / 2.0, e.max(zoom, 1e-3))
+        fs = []
+        for i, pt in enumerate(pts):
+            sig, tau = fog_at(e, pt["s"])
+            tl = e.mul(e.mul(tau, e.div(1.0, e.max(pt["s"], 0.5))), pt["dist"])
+            ev = e.exp2(e.mul(tau, NEG_LOG2E))
+            e1 = e.exp2(e.mul(tl, NEG_LOG2E))
+            if once:
+                lit = e.mul(e.mul(cube(e.sat(e.mad(pt["cc"], zc, wc))), phases[i]), e1)
+            else:
+                ems = e.mul(e.mul(e.sub(1.0, e1), LAMP_MS_WEIGHT),
+                            e.exp2(e.mul(tl, -LAMP_MS_DECAY * math.log2(math.e))))
+                widen = e.min(e.mad(tl, LAMP_MS_SPREAD * LAMP_MS_TRANSPORT, 1.0), LAMP_MS_WIDEN_MAX)
+                ccw = e.sub(1.0, e.div(e.sub(1.0, pt["cc"]), widen))
+                lit = e.mul(e.mul(cube(e.sat(e.mad(ccw, zc, wc))), phases[i]), ems)
+            f = e.mul(e.mul(e.mul(e.mul(sig, ev), lit), pt["win"]), pt["fall"])
+            # (the airframe: as far as the lamp reaches toward the point, from the lamp: s d - q, in the map's frame)
+            fs.append(e.mul(f, emit_lamp_reach(e, U, mbase, [e.sub(e.mul(pt["s"], fd[c]), fq[c]) for c in range(3)],
+                                               pt["dist"], kr)))
+        # the cloud's wisps (LAMP_TEX_*): the stretch's two halves, each at the middle of its two samples; less the
+        # longer the stretch (it averages them)
+        amp = e.mul(tex_a, e.sqrt(e.div(LAMP_TEX_FEATURE_M, e.max(e.sub(hi, lo), LAMP_TEX_FEATURE_M))))
+        total = None
+        for half in (0, 1):
+            sm = e.mul(e.add(pts[2 * half]["s"], pts[2 * half + 1]["s"]), 0.5)
+            n_ = emit_lamp_texture(e, U, [e.mad(sm, tex_d[c], tex_o[c]) for c in range(3)])
+            part_ = e.mul(e.add(fs[2 * half], fs[2 * half + 1]),
+                          e.max(e.mad(e.mad(n_, 2.0, -1.0), amp, 1.0), 0.0))
+            total = part_ if total is None else e.add(total, part_)
+        return e.mul(total, e.mul(e.mul(dth, ih), 1.0 / LAMP_SAMPLES))
+    # the widened cone's stretch: its points and the most they can give (LAMP_CULL)
+    mm = Emitter("lm.b.")
+    dth_m, pts_m = places(mm, lo_m, hi_m)
+    phases_m, most = [], None
+    for pt in pts_m:
+        tb = knot_before(mm, pt["s"])
+        tl_max = mm.mul(sig_max, pt["dist"])  # (the light's path: at most the largest extinction along its length)
+        widen_max = mm.min(mm.mad(tl_max, LAMP_MS_SPREAD * LAMP_MS_TRANSPORT, 1.0), LAMP_MS_WIDEN_MAX)
+        cone_max = mm.sat(mm.mad(mm.sub(1.0, mm.div(mm.sub(1.0, pt["cc"]), widen_max)), zc, wc))
+        cone_max = mm.mul(mm.mul(cone_max, cone_max), cone_max)
+        phases_m.append(hg_lines(mm, LAMP_MS_G, pt["mu"]))
+        x = mm.mul(mm.mul(mm.exp2(mm.mul(tb, NEG_LOG2E)), cone_max),
+                   mm.mul(mm.mul(phases_m[-1], mm.min(tl_max, LAMP_MS_EMS_MAX)), mm.mul(pt["win"], pt["fall"])))
+        most = x if most is None else mm.add(most, x)
+    most = mm.mul(mm.mul(most, mm.mul(sig_max, LAMP_MS_WEIGHT / LAMP_SAMPLES)), mm.mul(mm.mul(dth_m, ih), mm.mul(tex_max, col_max)))
+    mm.lines.append(f"  %mod.lmn.bm = fmul fast float {most}, 1.000000e+00")
+    mm.lines.append(f"  %mod.lmn.hf = fcmp fast oge float %mod.lmn.bm, {there}")
+    mf = Emitter("lm.w.")
+    mf.lines.append(f"  %mod.lmn.msv = fadd fast float {light(mf, lo_m, hi_m, dth_m, pts_m, phases_m, False)}, 0.000000e+00")
+    # ... the cone's own stretch (within the widened one's)
+    mj = Emitter("lm.j.")
+    lm_mid_end = len(lm.lines)
+    lo_o, hi_o = interval(c0)
+    mj.lines += lm.lines[lm_mid_end:]
+    del lm.lines[lm_mid_end:]
+    mj.lines.append(f"  %mod.lmn.ho = fcmp fast ogt float {mj.sub(hi_o, lo_o)}, {f32(LAMP_STRETCH_MIN)}")
+    mo = Emitter("lm.o.")
+    dth_o, pts_o = places(mo, lo_o, hi_o)
+    phases_o, most = [], None
+    for pt in pts_o:
+        p0 = None
+        for gg, wt in LAMP_PHASE:
+            term = mo.mul(hg_lines(mo, gg, pt["mu"]), wt)
+            p0 = term if p0 is None else mo.add(p0, term)
+        phases_o.append(p0)
+        cone = mo.sat(mo.mad(pt["cc"], zc, wc))
+        x = mo.mul(mo.mul(mo.exp2(mo.mul(knot_before(mo, pt["s"]), NEG_LOG2E)), mo.mul(mo.mul(cone, cone), cone)),
+                   mo.mul(p0, mo.mul(pt["win"], pt["fall"])))
+        most = x if most is None else mo.add(most, x)
+    most = mo.mul(mo.mul(most, mo.mul(sig_max, 1.0 / LAMP_SAMPLES)), mo.mul(mo.mul(dth_o, ih), mo.mul(tex_max, col_max)))
+    mo.lines.append(f"  %mod.lmn.bo = fmul fast float {most}, 1.000000e+00")
+    mo.lines.append(f"  %mod.lmn.hg = fcmp fast oge float %mod.lmn.bo, {there}")
+    mq = Emitter("lm.q.")
+    mq.lines.append(f"  %mod.lmn.ov = fadd fast float {light(mq, lo_o, hi_o, dth_o, pts_o, phases_o, True)}, 0.000000e+00")
+    fin = Emitter("lm.f.")
+    amount = fin.add(fin.add("%mod.lmn.msb", "%mod.lmn.oa"), "%mod.lmn.ga")
+    contrib = [fin.mul(col[c], amount) for c in range(3)]
+    lamp_lines, mid_lines = lm.lines[:lm_glow_end], lm.lines[lm_glow_end:]
+    px_lines, pf_lines = pg.lines[:px_end], pg.lines[px_end:]
+    # ---- the blocks: head -> go (the header) -> px (the pixel: cloud or fog there?) -> pf (the profile) -> loop ->
+    # lamp -> lmg.go (the glow) -> mid -> lmm.go (the widened stretch's points and bound) -> lmf.go (its light) ->
+    # mjoin -> lmo.go (the cone's stretch's points and bound) -> lmp.go (its light) -> lend -> next -> done -> join
+    # (the rest of head)
+    G, PX, PF, LOOP, LAMP, GLOW, MID, MS, MSF, MJOIN, ONCE, ONCEF, LEND, NEXT, DONE, JOIN = (
+        "%mod.lm.go", "%mod.lm.px", "%mod.lm.pf", "%mod.lm.loop", "%mod.lm.lamp", "%mod.lmg.go", "%mod.lm.mid",
+        "%mod.lmm.go", "%mod.lmf.go", "%mod.lm.mjoin", "%mod.lmo.go", "%mod.lmp.go", "%mod.lm.lend", "%mod.lm.next",
+        "%mod.lm.done", "%mod.lm.join")
+    out = em.lines + [f"  br i1 {go}, label {G}, label {JOIN}", "", f"{G[1:]}:"] + hd.lines + [
+        f"  br i1 %mod.lmn.has, label {PX}, label {DONE}", "", f"{PX[1:]}:"] + px_lines + [
+        f"  br i1 %mod.lmn.mist, label {PF}, label {DONE}", "", f"{PF[1:]}:"] + pf_lines + [
+        f"  br i1 %mod.lmn.fog, label {LOOP}, label {DONE}", "", f"{LOOP[1:]}:",
+        f"  {j} = phi i32 [ 0, {PF} ], [ %mod.lmn.j1, {NEXT} ]",
+        *[f"  {acc[c]} = phi float [ {zero}, {PF} ], [ %mod.lmn.b{c}, {NEXT} ]" for c in range(3)],
+    ] + lp.lines + [f"  br i1 %mod.lmn.reach, label {LAMP}, label {NEXT}", "", f"{LAMP[1:]}:"] + lamp_lines + [
+        f"  br i1 %mod.lmn.gon, label {GLOW}, label {MID}", "", f"{GLOW[1:]}:"] + gl.lines + [
+        f"  br label {MID}", "", f"{MID[1:]}:",
+        f"  %mod.lmn.ga = phi float [ %mod.lmn.gv, {GLOW} ], [ {zero}, {LAMP} ]"] + mid_lines + [
+        f"  br i1 %mod.lmn.hm, label {MS}, label {LEND}", "", f"{MS[1:]}:"] + mm.lines + [
+        f"  br i1 %mod.lmn.hf, label {MSF}, label {MJOIN}", "", f"{MSF[1:]}:"] + mf.lines + [
+        f"  br label {MJOIN}", "", f"{MJOIN[1:]}:",
+        f"  %mod.lmn.msa = phi float [ %mod.lmn.msv, {MSF} ], [ {zero}, {MS} ]"] + mj.lines + [
+        f"  br i1 %mod.lmn.ho, label {ONCE}, label {LEND}", "", f"{ONCE[1:]}:"] + mo.lines + [
+        f"  br i1 %mod.lmn.hg, label {ONCEF}, label {LEND}", "", f"{ONCEF[1:]}:"] + mq.lines + [
+        f"  br label {LEND}", "", f"{LEND[1:]}:",
+        f"  %mod.lmn.msb = phi float [ %mod.lmn.msa, {ONCEF} ], [ %mod.lmn.msa, {ONCE} ], [ %mod.lmn.msa, {MJOIN} ], "
+        f"[ {zero}, {MID} ]",
+        f"  %mod.lmn.oa = phi float [ %mod.lmn.ov, {ONCEF} ], [ {zero}, {ONCE} ], [ {zero}, {MJOIN} ], [ {zero}, {MID} ]",
+    ] + fin.lines + [
+        f"  br label {NEXT}", "", f"{NEXT[1:]}:",
+        *[f"  %mod.lmn.c{c} = phi float [ {contrib[c]}, {LEND} ], [ {zero}, {LOOP} ]" for c in range(3)],
+        *[f"  %mod.lmn.b{c} = fadd fast float {acc[c]}, %mod.lmn.c{c}" for c in range(3)],
+        f"  %mod.lmn.j1 = add i32 {j}, 1",
+        f"  %mod.lmn.more = icmp ult i32 %mod.lmn.j1, {n}",
+        f"  br i1 %mod.lmn.more, label {LOOP}, label {DONE}", "", f"{DONE[1:]}:",
+        *[f"  %mod.lmn.l{c} = phi float [ %mod.lmn.b{c}, {NEXT} ], [ {zero}, {PF} ], [ {zero}, {PX} ], [ {zero}, {G} ]"
+          for c in range(3)],
+        f"  br label {JOIN}", "", f"{JOIN[1:]}:",
+        *[f"  %mod.lmn.f{c} = phi float [ %mod.lmn.l{c}, {DONE} ], [ {zero}, {head} ]" for c in range(3)],
+    ]
+    pre_exp = "%mod.lmn.pe"
+    out += [f"  %mod.lmn.r86 = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, "
+            f"%dx.types.Handle {g}, i32 86)",
+            f"  {pre_exp} = extractvalue %dx.types.CBufRet.f32 %mod.lmn.r86, 0"]
+    out += [f"  %mod.lmn.o{c} = call float @dx.op.tertiary.f32(i32 46, float %mod.lmn.f{c}, float {pre_exp}, "
+            f"float {bases[c]})" for c in range(3)]
+    # the head's successors now come from the join
+    edits = []
+    for label in sorted(set(re.findall(r"label (%[\w.]+)", ir.lines[k]))):
+        i = block_label_at(ir, label) + 1
+        while re.match(rf"\s+{V} = phi ", ir.lines[i]):
+            new = re.sub(rf"\[ ([^\[\]]+?), {re.escape(head)} \]", rf"[ \1, {JOIN} ]", ir.lines[i])
+            if new != ir.lines[i]:
+                edits.append((i, new))
+            i += 1
+    for i, new in edits:
+        ir.lines[i] = new
+    for c, b in enumerate(bases):
+        for i in ir.users(b):
+            ir.lines[i] = operand_sub(ir.lines[i], b, f"%mod.lmn.o{c}")
+    ir.lines[at:at] = out
+    ir.reindex()
+    return (f"the aircraft's lights in the fog: {LAMP_SAMPLES} samples per lamp and stretch, the profile's "
+            f"{FOG_PROFILE_N[0]} x {FOG_PROFILE_N[1]} cells")
+
+
+BEAM_ENTRIES = ("ph_deferred_omni_volumetric_spot", "ph_deferred_omni_volumetric_disk",
+                "ph_deferred_omni_volumetric_point")
+
+
+def patch_beam_own(text: str) -> tuple[str, str]:
+    """The sim's own light beams (BEAM_ENTRIES: one light a draw, register 0 of its OmniConstant cbuffer; the ortho
+    beams aren't touched), a beam per light: while the mod's own lights run (graphics DebugCapture OWN_LIGHTS_BIT) a
+    light the mod stands in for (emit_lamp_taken: the candidates' rule, on the light's own flags and place) draws
+    only the sim's share of it, 0 within LAMP_FADE_M[0] of the camera (out at once: (0, 0, 0, the shader's own
+    alpha), as where its view misses the cone), smoothly all of it at LAMP_FADE_M[1]; every other light, and all
+    of them without the mod's lights: exactly stock (times 1). (Until 28 Nov the add-on skipped every draw of the
+    spot shader: beams beyond the candidates' distance vanished, and a disk's or point light's beam stayed on top
+    of the mod's light.)"""
+    ir = Ir(text)
+    omni = [h for h, (_, size) in ir.cbs.items() if size == 2560]
+    glob = [h for h, (_, size) in ir.cbs.items() if size == 4800]
+    need(len(omni) == 1 and len(glob) == 1, f"{len(omni)} OmniConstant and {len(glob)} Global cbuffers")
+    at = max(ir.defs[omni[0]], ir.defs[glob[0]]) + 1
+    need(block_of(ir, at) == "%0", "the cbuffers' handles aren't in the entry block")
+    stores = [(i, m) for i, line in enumerate(ir.lines) if (m := STORE.match(line))]
+    need(stores and all(int(m[1]) == 0 and i > at for i, m in stores), "outputs other than SV_Target0, or before the handles")
+    alpha = {m[3] for _, m in stores if int(m[2]) == 3}
+    need(len(alpha) == 1 and not next(iter(alpha)).startswith("%"), f"the alpha written: {sorted(alpha)}")
+    need({int(m[2]) for _, m in stores} == {0, 1, 2, 3}, "not four channels")
+    em = Emitter("bk.")
+    r0 = em.load(omni[0], 0)
+    flags = em.new(f"bitcast float {em.ext(r0, 3)} to i32")
+    cam = em.load(glob[0], 132)
+    x = [em.sub(em.ext(r0, c), em.ext(cam, c)) for c in range(3)]
+    d2 = em.mad(x[2], x[2], em.mad(x[1], x[1], em.mul(x[0], x[0])))
+    r2 = em.load(omni[0], 2)
+    k = emit_lamp_taken(em, flags, em.ext(r2, 3), d2, [em.ext(r2, c) for c in range(3)], em.ext(em.load(omni[0], 3), 1))
+    mflags = em.new(f"bitcast float {em.ext(em.load('%mod.ah', 0), 0)} to i32")
+    on = em.new(f"icmp ne i32 {em.new(f'and i32 {mflags}, {OWN_LIGHTS_BIT}')}, 0")
+    mine = em.new(f"and i1 {on}, {k['ours']}")
+    lines = em.lines + [
+        f"  %mod.bkn.keep = select i1 {mine}, float {k['sim']}, float 1.000000e+00",
+        "  %mod.bkn.dead = fcmp fast ole float %mod.bkn.keep, 0.000000e+00",
+        "  br i1 %mod.bkn.dead, label %mod.bk.zero, label %mod.bk.cont", "", "mod.bk.zero:",
+        *[f"  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 {c}, float 0.000000e+00)" for c in range(3)],
+        f"  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 3, float {next(iter(alpha))})",
+        "  ret void", "", "mod.bk.cont:"]
+    edits = []
+    for n, (i, m) in enumerate(stores):
+        if int(m[2]) < 3:
+            edits.append((i, [f"  %mod.bkn.o{n} = fmul fast float {m[3]}, %mod.bkn.keep",
+                              f"  call void @dx.op.storeOutput.f32(i32 5, i32 0, i32 0, i8 {m[2]}, float %mod.bkn.o{n})"]))
+    # (the entry block's successors now come from its second half)
+    for i, line in enumerate(ir.lines):
+        if re.match(rf"\s+{V} = phi ", line) and ", %0 ]" in line:
+            edits.append((i, [line.replace(", %0 ]", ", %mod.bk.cont ]")]))
+    apply_edits(ir, edits)
+    ir.lines[at:at] = lines
+    ir.reindex()
+    return finish(ir), (f"the sim's beam only for lights the mod doesn't stand in for (beyond {LAMP_FADE_M[1]:g} m, "
+                        f"fading from {LAMP_FADE_M[0]:g} m), {sum(1 for e in edits if len(e[1]) == 2)} output site(s)")
+
+
 PATCHES = {"medium": patch_medium, "cloud_ap": patch_cloud_ap, "clouds": patch_clouds,
            "shadow_capture": patch_shadow_capture, "output_capture": patch_output_capture,
            "cloud_gen_capture": patch_cloud_gen_capture, "forward_fog": patch_forward_fog,
-           "fog_scale": patch_fog_scale}
+           "fog_scale": patch_fog_scale, "cloud_frustum": patch_cloud_frustum,
+           "cloud_light_map": patch_cloud_light_map, "light_list": patch_light_list,
+           "beam_own": patch_beam_own}
 PARALLEL_MIN_JOBS = 64  # fewer variants are patched in this process
 BELOW_NORMAL_PRIORITY_CLASS = 0x4000
 
@@ -8041,7 +11070,8 @@ def run_jobs(function, jobs: list, workers: int):
 
 
 def patch_all(keep_ir: bool = False, root: Path | None = None, dxc: Path | None = None,
-              strict: bool = True, workers: int | None = None, mod_space: int | None = None) -> int:
+              strict: bool = True, workers: int | None = None, mod_space: int | None = None,
+              developer: bool = True) -> int:
     """Patch every manifest target; returns the number of failures. root holds
     shaders/manifest.json and extracted/ and receives build/ (the project by
     default; the installer passes its work folder and its dxc).
@@ -8049,19 +11079,32 @@ def patch_all(keep_ir: bool = False, root: Path | None = None, dxc: Path | None 
     reported and skipped, whatever the error.
     workers: processes to use (default: up to 8, one core spare).
     mod_space: the register space of the mod's bindings (default MOD_SPACE); the
-    add-on must use the same one (ReShade.ini [ATMOSPHEREMOD] RegisterSpace)."""
+    add-on must use the same one (ReShade.ini [ATMOSPHEREMOD] RegisterSpace).
+    developer = False: the targets marked "developer" (captures for measuring, nothing users see) are left out, and
+    a target's "developer_args" (the light list's capture in cs_ApplyLights): the installer's."""
     root = root or ROOT
     dxc = dxc or find_dxc()
     manifest = json.loads((root / "shaders" / "manifest.json").read_text())
     index = list(csv.DictReader(open(root / "extracted" / "index.csv")))
     jobs = []  # (target, job)
     for target in manifest.get("patches", []):
+        if target.get("developer") and not developer:
+            continue
         entry = target["entry"]
         blobs = sorted({root / "extracted" / row["path"] for row in index if row["entry"] == entry})
         crcs = target.get("crcs", "all")
-        jobs += [(target, (blob, target.get("kind", "medium"), target.get("args", {}), keep_ir, dxc,
+        args = {**target.get("args", {}), **(target.get("developer_args", {}) if developer else {})}
+        jobs += [(target, (blob, target.get("kind", "medium"), args, keep_ir, dxc,
                            MOD_SPACE if mod_space is None else mod_space))
                  for blob in blobs if crcs == "all" or blob.name.split(".")[0] in crcs]
+    # one patch per output file: two would each write it, and the later one's would win unseen (24 Nov: the
+    # aircraft lights' merge, written over by the fog scale's); the cloud renderer's full set goes to its own folder
+    seen = {}
+    for target, job in jobs:
+        out = (("patched" if target.get("lab_only") else "shaders"), target.get("out", ""), Path(job[0]).name)
+        need(out not in seen, f"{'/'.join(x for x in out if x)}: patched by two manifest entries "
+                              f"({seen.get(out)}, {target.get('kind', 'medium')})")
+        seen[out] = target.get("kind", "medium")
     # (thousands of forward-pass variants: patched and assembled in worker processes)
     if workers is None:
         workers = min(8, max(1, (os.cpu_count() or 2) - 1))
@@ -8126,7 +11169,14 @@ def _patch_job(job: tuple) -> tuple:
 # The cloud cbuffer's layout (cloud_prologue_lines): C0..C35, then the cloud constants the add-on computes from them
 # (addon/src/cloud_constants.h, generated by tools/gen_cloud_constants.py from cloud_constant_lines).
 CLOUD_CONSTANTS = cloud_constant_names()
-CLOUD_PARAMS_SIZE = CLOUD_TUNABLES_SIZE + 16 * -(-len(CLOUD_CONSTANTS) // 4)
+# (a row more than the constants need, from 26 Nov: the cloud ambient's scale, AMBIENT_FLOAT, after the lamps' floats)
+CLOUD_PARAMS_SIZE = max(CLOUD_TUNABLES_SIZE + 16 * -(-len(CLOUD_CONSTANTS) // 4), 16 * (AMBIENT_FLOAT // 4 + 1))
+assert CLOUD_TUNABLES_SIZE // 4 + len(CLOUD_CONSTANTS) <= min(LAMP_BEAM_FLOAT, LAMP_GLOW_FLOAT)  # (spare floats)
+assert max(LAMP_BEAM_FLOAT, LAMP_GLOW_FLOAT) < CLOUD_PARAMS_SIZE // 4 and LAMP_BEAM_FLOAT != LAMP_GLOW_FLOAT
+assert CLOUD_TUNABLES_SIZE // 4 + len(CLOUD_CONSTANTS) <= AMBIENT_FLOAT < CLOUD_PARAMS_SIZE // 4
+assert AMBIENT_FLOAT not in (LAMP_BEAM_FLOAT, LAMP_GLOW_FLOAT)
+assert LAMP_TEX_FLOAT not in (LAMP_BEAM_FLOAT, LAMP_GLOW_FLOAT, AMBIENT_FLOAT) and LAMP_TEX_FLOAT < CLOUD_PARAMS_SIZE // 4
+assert CLOUD_TUNABLES_SIZE // 4 + len(CLOUD_CONSTANTS) <= LAMP_TEX_FLOAT
 assert CLOUD_PARAMS_SIZE % 16 == 0 and CLOUD_PARAMS_SIZE <= CLOUD_SETTINGS_SLOT_BYTES
 
 

@@ -114,6 +114,9 @@ int main(int argc, char **argv)
         check(!ab::parse_request("b=alu\nframes=lots\n").error.empty(), "frames not a number: refused");
         check(!ab::parse_request("b=alu\ncolour=red\n").error.empty(), "an unknown key: refused");
         check(!ab::parse_request("b alu\n").error.empty(), "a line without '=': refused");
+        check(ab::parse_request("b=fnew\na=fstock\nserial=1\n").serial && !d.serial &&
+                  !ab::parse_request("b=alu\nserial=0\n").serial, "serial: 1 on, 0 or left out off");
+        check(!ab::parse_request("b=alu\nserial=yes\n").error.empty(), "serial not 0 or 1: refused");
         check(ab::parse_request("b=alu\nframes=5\n").frames == ab::kMinFrames &&
                   ab::parse_request("b=alu\nframes=99999\n").frames == ab::kMaxFrames,
               "frames clamped to 100..4000");

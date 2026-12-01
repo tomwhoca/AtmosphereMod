@@ -23,10 +23,12 @@ interpreter and compares, for several settings:
     march's no steeper than max(160, step) / step;
   - the view march's cloud extinction (apply_cloud_optical), ramp * sigma' with
     sigma' = lerp(C16 0.01 (sigma / 0.01)^C17, C19 sigma, sat((h - C18 + 3 km) / 3 km));
-    and the in-cloud fog around the camera (C33) on top of it, ramp sigma' + e c w max(sigma_n - sigma', 0)
-    with sigma_n = 3 / C33 (sigma / 0.01)^(1/3), w = sat((t - 1.5) / 1.5) (1 - smoothstep(100, 300, t))
-    times the liquid share, t the sample's distance, e smoothstep over the depth into the cloud
-    (NEAR_FOG_DEPTH_M) and c the share of a cloud's own extinction;
+    and the in-cloud fog around the camera (C33) on top of it, ramp sigma' + w max(f sigma_n - ramp sigma', 0),
+    f smoothstep over the depth into the cloud (NEAR_FOG_FADE_M), sigma_n = 3 / C33 (sigma / 0.01)^(1/3)
+    min(sigma / NEAR_FOG_KNEE, 1),
+    w = sat((t - 1.5) / 1.5) (1 - smoothstep(100, 300, t)) times the liquid share, t the sample's distance;
+    with NEAR_FOG_OLD_BIT the earlier fog, ramp sigma' + e c w max(sigma_n - sigma', 0) without the knee, e
+    smoothstep over the depth into the cloud (NEAR_FOG_DEPTH_M), c the share of a cloud's own extinction;
   - the surface detail (apply_cloud_detail): every march's 1 km octave
     scaled by a = 1 - C28 (1 - smoothstep(D / C29)), D the height above the
     cloud base; and in the view march a finer octave + C30 a (n3 - 0.75), n3
@@ -45,7 +47,23 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import patch_dxil as P  # noqa: E402
-from test_medium_patch import Evaluator, F  # noqa: E402
+from test_medium_patch import Evaluator as _Evaluator, F  # noqa: E402
+
+# The Light cbuffer (176 bytes) by day, the sun overhead: what the night switch of moonlit clouds (apply_cloud_moon)
+# reads, so that every check here runs by day, where the sun's path is stock; the checks seed the Light values they
+# use. Moonlit clouds themselves: test_cloud_moon.py.
+DAY_LIGHT = np.zeros((11, 4))
+DAY_LIGHT[0, 1] = 1.0
+
+
+# The march's turn (the fog field's probes, apply_fog_field: the loop's first turns, counted below 0 in the near
+# steps' carried extinction): every check here runs a real turn unless it seeds that value itself.
+REAL_TURN = F(0.0)
+
+
+class Evaluator(_Evaluator):
+    def __init__(self, text, cbuffers, seeds, **kw):
+        super().__init__(text, {176: DAY_LIGHT, **cbuffers}, {"%mod.ns.sp": REAL_TURN, **seeds}, **kw)
 
 # C0..C15: all off, each part alone, the user's settings plus steps 2-5, clamps, negatives
 SETS = [
@@ -139,6 +157,22 @@ def hg(g, c):
 
 def clamp(x, lo, hi):
     return min(max(x, lo), hi)
+
+
+def near_edge_weight(c0, dist):
+    """The view ramp's softening weight near the camera (P.NEAR_EDGE_M): C0 times 1 - smoothstep of the distance."""
+    a, b = P.NEAR_EDGE_M
+    x = np.clip((np.asarray(dist, np.float64) - a) / (b - a), 0, 1)
+    return c0 * (1 - x * x * (3 - 2 * x))
+
+
+def near_edge_ramp(x, q, sharp, w):
+    """float64, the view march's ramp with the near weight w: MSFS's ramp of x / (1 + (NEAR_EDGE_SOFT - 1) w),
+    sharpened by min(1 + sharp, q) faded to 1 by w."""
+    slope = np.minimum(1 + np.asarray(sharp, np.float64), q)
+    r2 = np.clip(1.5 - np.exp2(x / (1 + (P.NEAR_EDGE_SOFT - 1) * w) * P.literal_value(P.EDGE_SLOPE)), 0, 1)
+    k2 = slope + (1 - slope) * w
+    return np.clip((r2 - 0.5) * k2 + 0.5, 0, 1)
 
 
 def compare(got, ref, tol99, tolmax, what, failures):
@@ -897,6 +931,11 @@ def check(crc: str, stock: str) -> list[str]:
     tw = np.concatenate([[0.0, 0.5, 31.5 / 32, 1.0, 1.2], rng.uniform(0, 1, N - 5)]).astype(F)
     dseeds.update({vu: tu, vv: tv, vw: tw})
     dseeds["%mod.tyg.on"] = np.ones(N, bool)  # (the types' gate: its own check is with the types)
+    # the view's transmittance in front of the sample (the march's), which the in-cloud fog's reach reads
+    front = P.find_cloud_step(P.Ir(stock))["T"]
+    front_v = np.exp(-np.random.default_rng(13).uniform(0, 7, N))
+    front_v[:40] = 1.0
+    dseeds[front] = front_v.astype(F)
     failures, worst = [], 0.0
     # the finer octave behind C30 on (guard_cloud_detail): off, its lookup is skipped; on or off, the
     # settings below check its value
@@ -987,14 +1026,23 @@ def check(crc: str, stock: str) -> list[str]:
         # boundary ramps
         x64 = ramp_x.astype(np.float64)
         stock_ramp = np.clip(1.5 - np.exp2(x64 * P.literal_value(P.EDGE_SLOPE)), 0, 1)
+        near_w = near_edge_weight(c0, dist)
         for r, (x, ramp) in enumerate(edges["ramps"]):
             value = got(ramp).astype(np.float64)
+            # (the view march's ramp softer near the camera, P.NEAR_EDGE_*: exactly as before where its weight is 0)
+            plain = near_w <= 0 if r == 0 else np.ones(N, bool)
             if sharp <= 0:
-                if not np.array_equal(value.astype(F), want(ramp)):
+                if not np.array_equal(value.astype(F)[plain], want(ramp)[plain]):
                     failures.append(f"{tag} {ramp}: edges off but not stock")
+                if r == 0 and (~plain).any():
+                    err = float(np.abs(value - near_edge_ramp(x64, q, 0.0, near_w))[~plain].max())
+                    if err > 2e-5:
+                        failures.append(f"{tag} {ramp}: near the camera (edges off) abs. error max {err:.1e}")
                 continue
             slope = np.minimum(1 + sharp, q) if r == 0 else 1 + sharp
             ref = np.clip((stock_ramp - 0.5) * slope + 0.5, 0, 1)
+            if r == 0:
+                ref = np.where(plain, ref, near_edge_ramp(x64, q, sharp, near_w))
             err = float(np.nan_to_num(np.abs(value - ref), nan=np.inf).max())
             if err > 1e-5:
                 failures.append(f"{tag} {ramp}: abs. error max {err:.1e}")
@@ -1006,7 +1054,9 @@ def check(crc: str, stock: str) -> list[str]:
             # off: exactly the (possibly C8-sharpened) ramp times MSFS's extinction
             if not np.array_equal(prod.astype(F), (ramp_v * sigma).astype(F)):
                 failures.append(f"{tag} {opt['prod']}: optical thickness off but not stock")
-            if c[8] <= 0 and not np.array_equal(prod.astype(F), want(opt["prod"])):
+            # (... where the view ramp isn't softened near the camera: P.NEAR_EDGE_*, with C0 on)
+            far_lanes = near_w <= 0
+            if c[8] <= 0 and not np.array_equal(prod.astype(F)[far_lanes], want(opt["prod"])[far_lanes]):
                 failures.append(f"{tag} {opt['prod']}: optical thickness and edges off but not stock")
         else:
             s64, h64 = sigma.astype(np.float64), height.astype(np.float64)
@@ -1061,8 +1111,8 @@ def check(crc: str, stock: str) -> list[str]:
                 if err > 2e-5:
                     failures.append(f"{tag} {site['s2']}: finer octave abs. error max {err:.1e}")
     # the in-cloud fog around the camera (C33): sample distances from the camera to past its fade
-    near_t = np.concatenate([[0.0, 1.5, 2.25, 3.0, 50.0, 100.0, 200.0, 300.0, 400.0],
-                             rng.uniform(0, 400, N - 9)]).astype(F)
+    near_t = np.concatenate([[0.0, 1.5, 2.25, 3.0, 50.0, 100.0, 200.0, 300.0, 400.0, 600.0, 1000.0, 1500.0, 2000.0],
+                             rng.uniform(0, 400, (N - 13) // 2), rng.uniform(400, 2000, N - 13 - (N - 13) // 2)]).astype(F)
     for ci, c in enumerate(NEAR_SETS):
         cloud = P.cloud_cbuffer(c)
         seeds = {ms["s"]: s, **rain, opt["sigma"]: sigma, opt["height"]: height, **dseeds, LV: np.ones(N, F),
@@ -1116,28 +1166,54 @@ def check(crc: str, stock: str) -> list[str]:
             n1, n2, ns = (fine_sampler(*u.T)[:, 0].astype(np.float64) for u in (u1, u2, us))
             strength = clamp(c[34], 0.0, 2.0)
             inrange = t64 < P.NEAR_FOG_OUT_M
-            m = np.where(inrange, np.clip(1 + strength * P.INSIDE_DENSITY_GAIN * (n1 - n2),
-                                          P.INSIDE_DENSITY_MIN, P.INSIDE_DENSITY_MAX), 1.0)
-            f = np.where(inrange, np.clip(1 + strength * P.INSIDE_LIGHT_GAIN * (n1 - ns), *P.INSIDE_LIGHT_RANGE), 1.0)
+            xf = np.clip((t64 - P.INSIDE_FADE_M) / (P.NEAR_FOG_OUT_M - P.INSIDE_FADE_M), 0, 1)
+            keep = 1 - xf * xf * (3 - 2 * xf)  # (faded out before its lookups stop)
+            m = np.where(inrange, 1 + keep * (np.clip(1 + strength * P.INSIDE_DENSITY_GAIN * (n1 - n2),
+                                                      P.INSIDE_DENSITY_MIN, P.INSIDE_DENSITY_MAX) - 1), 1.0)
+            f = np.where(inrange, 1 + keep * (np.clip(1 + strength * P.INSIDE_LIGHT_GAIN * (n1 - ns),
+                                                      *P.INSIDE_LIGHT_RANGE) - 1), 1.0)
         near = 3.0 / clamp(c[33], *P.NEAR_FOG_VIS_M) * (s64 / P.OPTICAL_REF) ** P.NEAR_FOG_PROFILE * m
         inner = np.clip((t64 - P.NEAR_FOG_INNER_M) / P.NEAR_FOG_INNER_M, 0, 1)
         x = np.clip((t64 - P.NEAR_FOG_FULL_M) / (P.NEAR_FOG_OUT_M - P.NEAR_FOG_FULL_M), 0, 1)
-        w = inner * (1 - x * x * (3 - 2 * x)) * (1 - wi)
+        w_old = inner * (1 - x * x * (3 - 2 * x)) * (1 - wi)
+        # the new fog's reach: the view's optical depth in front (NEAR_FOG_TAU) and the distance cap (NEAR_FOG_CAP_M)
+        ya = np.clip((-np.log(np.maximum(front_v.astype(F).astype(np.float64), 1e-30)) - P.NEAR_FOG_TAU[0])
+                     / (P.NEAR_FOG_TAU[1] - P.NEAR_FOG_TAU[0]), 0, 1)
+        yc = np.clip((t64 - P.NEAR_FOG_CAP_M[0]) / (P.NEAR_FOG_CAP_M[1] - P.NEAR_FOG_CAP_M[0]), 0, 1)
+        w = inner * (1 - ya * ya * (3 - 2 * ya)) * (1 - yc * yc * (3 - 2 * yc)) * (1 - wi)
         err = float(np.abs(fe_got - (1 + w * (f - 1))).max())
         if err > 1e-4:
             failures.append(f"{tag} %mod.in.fe: structure light factor abs. error max {err:.1e}")
-        # the extra density only inside the cloud (smoothstep over the depth into it) and in a cloud's own extinction
+        # the fog fades in from the cloud's surface (smoothstep over the depth into it), linear in the sim's
+        # extinction below the knee
+        g = np.clip((depth.astype(np.float64) - P.NEAR_FOG_FADE_M[0]) / (P.NEAR_FOG_FADE_M[1] - P.NEAR_FOG_FADE_M[0]),
+                    0, 1)
+        gs = g * g * (3 - 2 * g)
+        near_k = near * np.minimum(s64 / P.NEAR_FOG_KNEE, 1.0)
+
+        def fog_ref(fl):
+            return ramp_v * base + w * fl * np.maximum(gs * near_k - ramp_v * base, 0)
+        # (the earlier fog: only inside the cloud, smoothstep over the depth into it, and in a cloud's own extinction)
         y = np.clip((depth.astype(np.float64) - P.NEAR_FOG_DEPTH_M[0]) / (P.NEAR_FOG_DEPTH_M[1] - P.NEAR_FOG_DEPTH_M[0]),
                     0, 1)
         edge = y * y * (3 - 2 * y)
         cloudy = np.clip((s64 - P.NEAR_FOG_SIGMA[0]) / (P.NEAR_FOG_SIGMA[1] - P.NEAR_FOG_SIGMA[0]), 0, 1)
-        ref = ramp_v * base + edge * cloudy * w * np.maximum(near - base, 0)
+        ref = fog_ref(1.0)
         floor = np.maximum(1e-5, 1e-3 * np.abs(np.maximum(ramp_v, edge) * np.maximum(near, base)))
         err = np.abs(prod - ref) / np.maximum(np.abs(ref), floor)
         e = float(np.nan_to_num(err, nan=np.inf).max())
         worst = max(worst, float(np.percentile(err, 99.9)))
         if e > 1e-4:
             failures.append(f"{tag} {opt['prod']}: in-cloud fog rel. error max {e:.1e}")
+        # the earlier fog with NEAR_FOG_OLD_BIT (developers' comparison)
+        old_cb = np.zeros((4, 4))
+        old_cb[0, 0] = np.uint32(P.NEAR_FOG_OLD_BIT).view(np.float32)
+        got_o = Evaluator(patched, {"b1 space50": cloud, "b0 space50": old_cb}, seeds, sampler=fine_sampler)
+        ref_o = ramp_v * base + edge * cloudy * w_old * np.maximum(near - base, 0)
+        e = float(np.nan_to_num(np.abs(got_o(opt["prod"]).astype(np.float64) - ref_o)
+                                / np.maximum(np.abs(ref_o), floor), nan=np.inf).max())
+        if e > 1e-4:
+            failures.append(f"{tag} {opt['prod']}: the earlier in-cloud fog (bit {P.NEAR_FOG_OLD_BIT}), rel. error {e:.1e}")
         # the fog only adds: at least the extinction without it, and none from the cockpit (t <= 1.5 m)
         if np.any(prod < (ramp_v * base).astype(F) * (1 - 1e-5) - 1e-9):
             failures.append(f"{tag} {opt['prod']}: the in-cloud fog lowered the extinction")
@@ -1156,7 +1232,7 @@ def check(crc: str, stock: str) -> list[str]:
         fl = np.clip((h64 - FLOOR_M) / P.NEAR_FOG_FLOOR_FADE_M, 0, 1)
         got_f = Evaluator(patched, {"b1 space50": cloud, "b0 space50": bound}, seeds, sampler=fine_sampler, buffer=words)
         prod_f = got_f(opt["prod"]).astype(np.float64)
-        ref_f = ramp_v * base + edge * cloudy * w * fl * np.maximum(near - base, 0)
+        ref_f = fog_ref(fl)
         e = float(np.nan_to_num(np.abs(prod_f - ref_f) / np.maximum(np.abs(ref_f), floor), nan=np.inf).max())
         if e > 1e-4:
             failures.append(f"{tag} {opt['prod']}: in-cloud fog with a floor, rel. error max {e:.1e}")
@@ -1186,11 +1262,46 @@ def check(crc: str, stock: str) -> list[str]:
             got_l = Evaluator(patched, {"b1 space50": cloud, "b0 space50": cb}, seeds, sampler=fine_sampler,
                               buffer=layered)
             fl2 = np.clip((h64 - use) / P.NEAR_FOG_FLOOR_FADE_M, 0, 1)
-            ref_l = ramp_v * base + edge * cloudy * w * fl2 * np.maximum(near - base, 0)
+            ref_l = fog_ref(fl2)
             got_p = got_l(opt["prod"]).astype(np.float64)
             e = float(np.nan_to_num(np.abs(got_p - ref_l) / np.maximum(np.abs(ref_l), floor), nan=np.inf).max())
             if e > 1e-4:
                 failures.append(f"{tag} {opt['prod']}: layer floor ({what}): not the {use:g} m floor, rel. error {e:.1e}")
+    # the near steps (apply_near_steps): with the in-cloud fog on, the step min(...) is at most
+    # (NEAR_STEP_TAU[0] + NEAR_STEP_TAU[1] t) / the step before's extinction, the first's C33's; else MSFS's
+    site0 = P.find_cloud_step(P.Ir(stock))
+    msel = re.match(rf"\s+{re.escape(site0['dt'])} = select i1 \S+, float (\S+), float (\S+)$",
+                    P.Ir(stock).lines[P.Ir(stock).defs[site0["dt"]]])
+    mname = [o for o in msel.groups() if re.search(rf"^\s+{re.escape(o)} = call float @dx\.op\.binary\.f32\(i32 36, ",
+                                                    stock, re.M)][0]
+    m0 = rng.uniform(5, 200, N).astype(F)
+    sp = np.concatenate([[0.0, 1e-7, 0.075], 10 ** rng.uniform(-4, -1, N - 3)]).astype(F)
+    tt = rng.uniform(0, 600, N).astype(F)
+    for c, flags, on in ((NEAR_SETS[0], 0, True), (near_set(c33=0.0), 0, False), (NEAR_SETS[0], P.NEAR_FOG_OLD_BIT, False)):
+        cb = np.zeros((4, 4))
+        cb[0, 0] = np.uint32(flags).view(np.float32)
+        ev = Evaluator(patched, {"b1 space50": P.cloud_cbuffer(c), "b0 space50": cb},
+                       {"%mod.ns.m0": m0, "%mod.ns.sp": sp, site0["t"]: tt})
+        got_m = np.asarray(ev(mname), np.float64)
+        lim = np.maximum((P.NEAR_STEP_TAU[0] + P.NEAR_STEP_TAU[1] * tt.astype(np.float64))
+                         / np.maximum(sp.astype(np.float64), 1e-6), P.NEAR_STEP_MIN_M)
+        want_m = np.minimum(m0, lim) if on else m0.astype(np.float64)
+        if not np.allclose(got_m, want_m, rtol=1e-5):
+            failures.append(f"near steps (C33 {c[33]}, flags {flags:#x}): not the {'limited' if on else 'stock'} step")
+        got_i = float(np.asarray(ev("%mod.ns.i"), np.float64).ravel()[0])
+        want_i = 3.0 / clamp(c[33], *P.NEAR_FOG_VIS_M) if on else 0.0
+        if abs(got_i - want_i) > 1e-6 * max(1.0, want_i):
+            failures.append(f"near steps (C33 {c[33]}, flags {flags:#x}): first step's extinction {got_i} vs {want_i}")
+    # (through the march's real turns: a probe turn of the fog field keeps it, apply_fog_field's select at the latch)
+    carried = re.search(r"^\s+%mod\.ns\.sp = phi float \[ %mod\.fg\.si, \S+ \], \[ (%mod\.fg\.sn), ", patched, re.M)
+    ext_name = re.escape(P.find_view_extinction(P.Ir(stock))['prod'])
+    held = carried and re.search(r"^\s+%mod\.fg\.sn = select i1 %mod\.fg\.pl, float %mod\.fg\.sp0, float %mod\.fg\.sx$",
+                                 patched, re.M) \
+        and re.search(rf"^\s+%mod\.fg\.sp0 = phi float \[ %mod\.fg\.su, \S+ \], \[ {ext_name}, \S+ \]$", patched, re.M) \
+        and re.search(rf"^\s+%mod\.fg\.su = select i1 %mod\.fg\.probe, float %mod\.fg\.spn, float {ext_name}$", patched, re.M) \
+        and re.search(r"^\s+%mod\.fg\.si = select i1 %mod\.fg\.on, float \S+, float %mod\.ns\.i$", patched, re.M)
+    if not held:
+        failures.append("near steps: the step before's extinction isn't carried through the march")
     # cloud types: the view ramp and the optical thickness by the grid's weights
     puff_products = [(e, P.Ir(patched).def_name(i)) for i, l in enumerate(patched.splitlines())
                      for e, pf in (("%mod.ty.e8", "%mod.ty.pf"), ("%mod.ty.e1", "%mod.ty.pf1"))
@@ -1392,6 +1503,8 @@ def check(crc: str, stock: str) -> list[str]:
                 failures.append(f"{tag} {out_name}: the erosion octave isn't scaled by the puff factor")
         ref_ramp = np.where(sharp <= 0, stock_ramp,
                             np.clip((stock_ramp - 0.5) * np.minimum(1 + sharp, q) + 0.5, 0, 1))
+        near_w = near_edge_weight(clamp(c[0], 0.0, 1.0), dist)
+        ref_ramp = np.where(near_w > 0, near_edge_ramp(x64, q, sharp, near_w), ref_ramp)
         err = float(np.nan_to_num(np.abs(got(ramp0).astype(np.float64) - ref_ramp), nan=np.inf).max())
         if err > 2e-5:
             failures.append(f"{tag} {ramp0}: typed view ramp abs. error max {err:.1e}")
@@ -1432,7 +1545,8 @@ def check(crc: str, stock: str) -> list[str]:
         if not np.all(shut("%mod.ty.ce") == shut("%mod.ce")):  # (%mod.ce: one value, the cbuffer's)
             failures.append(f"{tag} %mod.ty.ce: off the gate not MSFS's sharpening")
         # ... and where the view ramp is 0 (all of off the gate) the density is the same either way
-        xz = rng.uniform(-3.0, -0.51, N).astype(F)
+        # (near the camera the softened ramp is 0 only (1 + (NEAR_EDGE_SOFT - 1) w) times farther out)
+        xz = (rng.uniform(-3.0, -0.51, N) * (1 + (P.NEAR_EDGE_SOFT - 1) * near_w)).astype(F)
         zero = {edges["ramps"][0][0]: xz, edges["depth"]: (xz * q * step).astype(F)}
         on_z = Evaluator(patched, cbs_t, {**seeds, **zero}, sampler=fine_sampler, buffer=words)
         off_z = Evaluator(patched, cbs_t, {**shut_seeds, **zero}, sampler=fine_sampler, buffer=words)
@@ -1469,12 +1583,29 @@ def check(crc: str, stock: str) -> list[str]:
     return failures
 
 
+def check_near_edge_constants() -> list:
+    """The softer near-camera edges (P.NEAR_EDGE_*) against what they are for: full over all the lamps light
+    (P.LAMP_S_END), gone within the in-cloud fog's reach (P.FOG_FIELD_REACH_M), 3 to 6 times MSFS's width (softer
+    than C8 = 2 sharpens it; wider, small cloud near the aircraft would thin out)."""
+    a, b = P.NEAR_EDGE_M
+    problems = []
+    if not P.LAMP_S_END <= a < b <= P.FOG_FIELD_REACH_M[0][1]:
+        problems.append(f"NEAR_EDGE_M {P.NEAR_EDGE_M}: not full over the lamps' {P.LAMP_S_END:g} m and gone within "
+                        f"the fog's {P.FOG_FIELD_REACH_M[0][1]:g} m")
+    if not 3.0 <= P.NEAR_EDGE_SOFT <= 6.0:
+        problems.append(f"NEAR_EDGE_SOFT {P.NEAR_EDGE_SOFT:g}: not 3-6 times MSFS's width")
+    return problems
+
+
 def main():
     dxc = P.find_dxc()
     rows = [r for r in csv.DictReader(open(ROOT / "extracted" / "index.csv"))
             if r["entry"] == "ch_volumetric_clouds_render"]
     wanted = set(sys.argv[1:])
     failed = 0
+    for p in check_near_edge_constants():
+        print("FAIL", p)
+        failed += 1
     for row in rows:
         crc = Path(row["path"]).name.split(".")[0]
         if wanted and crc not in wanted:

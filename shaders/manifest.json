@@ -15,6 +15,24 @@
           "defines": []
         }
       ]
+    },
+    {
+      "source": "lamp_shadows.hlsl",
+      "entry": "main",
+      "profile": "cs_6_5",
+      "note": "the aircraft lights' tracer (patch_dxil.py LAMP_*): our own compute shader, not a replacement; the add-on dispatches it after ch_deferred_shadows: the lamps the merge lights the fog with (the most important of the copy's), their shadow maps and probes against MSFS's TLAS, the fog at the camera, the wisps' texture and its offset; the file for its register space",
+      "targets": [
+        {
+          "crc32": "lamp_shadows",
+          "defines": []
+        },
+        {
+          "crc32": "lamp_shadows_space51",
+          "defines": [
+            "SPACE=space51"
+          ]
+        }
+      ]
     }
   ],
   "patches": [
@@ -83,7 +101,7 @@
       "kind": "clouds",
       "crcs": "all",
       "args": {"lean": true},
-      "note": "the lean set (patch_dxil.LEAN_LEAVE_OUT: without the rare features, for while they are off): per-channel aerial-perspective transmittance on volumetric clouds (T11), a forward lobe in their sun/moon phase, multiple scattering, build-up of bounced light, crisper edges, a glory and the aircraft's shadow from ch_deferred_shadows' window, else a drawn silhouette (C0-C15)"
+      "note": "the lean set (patch_dxil.LEAN_LEAVE_OUT: without the rare features, for while they are off): per-channel aerial-perspective transmittance on volumetric clouds (T11), a forward lobe in their sun/moon phase, multiple scattering, build-up of bounced light, crisper edges, a glory and the aircraft's shadow from ch_deferred_shadows' window, else a drawn silhouette (C0-C15); at night the sunlight's path lit by the moon (apply_cloud_moon)"
     },
     {
       "entry": "ch_volumetric_clouds_render",
@@ -91,6 +109,43 @@
       "crcs": "all",
       "out": "full",
       "note": "the full set, with the rare features (C36, the tilt view): shaders/full/, which the add-on runs while any is on"
+    },
+    {
+      "entry": "ch_volumetric_clouds_frustrum_pass1",
+      "kind": "cloud_frustum",
+      "crcs": "all",
+      "note": "the cloud frustum volume (what fades city lights, glows, glass and particles behind clouds) with the clouds' optical thickness (C16-C19), so they no longer shine through the mod's denser clouds (#28); stock while it's off"
+    },
+    {
+      "entry": "ch_cloudLightMap",
+      "kind": "cloud_light_map",
+      "crcs": "all",
+      "note": "MSFS's cloud light volume: at night (the sun 6 deg below the horizon, Mod Clouds on) its march toward the moon instead of the sun, so that the clouds get their visibility toward the moon (moonlit clouds, apply_cloud_moon); stock otherwise"
+    },
+    {
+      "entry": "cs_ApplyLights",
+      "kind": "light_list",
+      "crcs": "all",
+      "developer_args": {"capture": true},
+      "note": "the aircraft lights in cloud (C39, compute DebugCapture bit 10): every frame the sim's lights the mod stands in for (exterior, within 300 m of the camera, every kind but ortho and no-falloff lights) to the debug buffer (LAMP_RAW_REGION) for the tracer; the developers' build also copies the whole light list on capture (tools/light_list_view.py); the pass's own output unchanged"
+    },
+    {
+      "entry": "ph_deferred_omni_volumetric_spot",
+      "kind": "beam_own",
+      "crcs": "all",
+      "note": "the sim's own light beams: while the mod's lights run (graphics DebugCapture bit 14), a light the mod stands in for draws only the sim's share of its beam (none within 250 m of the camera, all of it from 300 m), by the light's own flags and place (patch_beam_own); every other light, and all of them without the mod's lights, as stock"
+    },
+    {
+      "entry": "ph_deferred_omni_volumetric_disk",
+      "kind": "beam_own",
+      "crcs": "all",
+      "note": "the sim's own light beams: while the mod's lights run (graphics DebugCapture bit 14), a light the mod stands in for draws only the sim's share of its beam (none within 250 m of the camera, all of it from 300 m), by the light's own flags and place (patch_beam_own); every other light, and all of them without the mod's lights, as stock"
+    },
+    {
+      "entry": "ph_deferred_omni_volumetric_point",
+      "kind": "beam_own",
+      "crcs": "all",
+      "note": "the sim's own light beams: while the mod's lights run (graphics DebugCapture bit 14), a light the mod stands in for draws only the sim's share of its beam (none within 250 m of the camera, all of it from 300 m), by the light's own flags and place (patch_beam_own); every other light, and all of them without the mod's lights, as stock"
     },
     {
       "entry": "ch_deferred_shadows",
@@ -135,7 +190,8 @@
       "entry": "ph_volumetric_clouds_merge",
       "kind": "fog_scale",
       "crcs": "all",
-      "note": "the clouds' composite: records its factor from the clouds' colour to the scene's (FOG_SCALE) and the fog's colour on a coarse grid over the screen (FOG_GRID), for the forward pass's fog; output unchanged"
+      "note": "the clouds' composite: records its factor from the clouds' colour to the scene's (FOG_SCALE) and the fog's colour on a coarse grid over the screen (FOG_GRID), for the forward pass's fog; output unchanged; and the aircraft lights in cloud (C39, graphics DebugCapture bit 14): per pixel the light of the aircraft's lamps scattered by the fog between the camera and the scene's depth (the cloud renderer's fog profile), added to the clouds' colour (apply_lamp_merge)",
+      "args": {"lamps": true}
     },
     {
       "entry": "ph_base",

@@ -35,6 +35,10 @@ struct Request
     std::string a;  // empty: the shaders loaded
     std::string b;
     uint32_t frames = kDefaultFrames;
+    // Each timed dispatch on its own: a UAV barrier before and after it. A pass the game runs right after another
+    // without a barrier between them (the cloud frustum volume's, after the cloud render) overlaps it, and its
+    // timestamps alone don't bracket its own work (22 Nov 2026: 0.1 us for a pass of 1.6 million threads).
+    bool serial = false;
     std::string error;  // why the request can't run; empty if it can
 };
 

@@ -10,6 +10,8 @@ are analysed again with the working tree's statistics (build/lab/ab_test_test.ex
     python tools/ab.py apc --a old         # build/ab/old against build/ab/apc
     python tools/ab.py alu --frames 1200   # more frames (100..4000; default 600)
     python tools/ab.py alu --repeat 3      # three tests in a row
+    python tools/ab.py fnew --a fstock --serial   # each timed dispatch between UAV barriers: a pass that runs
+                                                  # right after another without one (the cloud frustum volume's)
 
 Sets come from tools/build_ab.py. The result goes to events.log too; every timed dispatch to
 build/logs/captures/<id>_ab.tsv.
@@ -73,12 +75,13 @@ def analysed(test_id: str) -> str | None:
     return out.replace("A/B A vs B", "analysed", 1) or None
 
 
-def run_once(b: str, a: str | None, frames: int, timeout: float) -> str:
+def run_once(b: str, a: str | None, frames: int, timeout: float, serial: bool = False) -> str:
     result = AB / "result.txt"
     result.unlink(missing_ok=True)
     request = AB / "request.txt"
     tmp = request.with_suffix(".tmp")
-    tmp.write_text("".join([f"b={b}\n", f"a={a}\n" if a else "", f"frames={frames}\n"]), encoding="utf-8")
+    tmp.write_text("".join([f"b={b}\n", f"a={a}\n" if a else "", f"frames={frames}\n",
+                            "serial=1\n" if serial else ""]), encoding="utf-8")
     tmp.replace(request)  # (whole, so the add-on never reads half of it)
     end = time.monotonic() + timeout
     while time.monotonic() < end:
@@ -100,6 +103,8 @@ def main():
     ap.add_argument("--frames", type=int, default=600)
     ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--no-wait", action="store_true", help="start without waiting for the sim to be in front")
+    ap.add_argument("--serial", action="store_true", help="each timed dispatch between UAV barriers, for a pass "
+                    "the game runs right after another without one (the cloud frustum volume's)")
     args = ap.parse_args()
     for name in filter(None, (args.a, args.b)):
         if not any((AB / name).glob("*.cso")):
@@ -109,7 +114,7 @@ def main():
     for _ in range(args.repeat):
         if not args.no_wait:
             wait_for_front(timeout=900)
-        print(run_once(args.b, args.a, args.frames, timeout=60 + args.frames / 10), flush=True)
+        print(run_once(args.b, args.a, args.frames, timeout=60 + args.frames / 10, serial=args.serial), flush=True)
 
 
 if __name__ == "__main__":
