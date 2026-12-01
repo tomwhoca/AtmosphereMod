@@ -159,6 +159,22 @@ def clamp(x, lo, hi):
     return min(max(x, lo), hi)
 
 
+def near_edge_weight(c0, dist):
+    """The view ramp's softening weight near the camera (P.NEAR_EDGE_M): C0 times 1 - smoothstep of the distance."""
+    a, b = P.NEAR_EDGE_M
+    x = np.clip((np.asarray(dist, np.float64) - a) / (b - a), 0, 1)
+    return c0 * (1 - x * x * (3 - 2 * x))
+
+
+def near_edge_ramp(x, q, sharp, w):
+    """float64, the view march's ramp with the near weight w: MSFS's ramp of x / (1 + (NEAR_EDGE_SOFT - 1) w),
+    sharpened by min(1 + sharp, q) faded to 1 by w."""
+    slope = np.minimum(1 + np.asarray(sharp, np.float64), q)
+    r2 = np.clip(1.5 - np.exp2(x / (1 + (P.NEAR_EDGE_SOFT - 1) * w) * P.literal_value(P.EDGE_SLOPE)), 0, 1)
+    k2 = slope + (1 - slope) * w
+    return np.clip((r2 - 0.5) * k2 + 0.5, 0, 1)
+
+
 def compare(got, ref, tol99, tolmax, what, failures):
     err = np.nan_to_num(np.abs(got - ref) / np.maximum(np.abs(ref), 1e-12), nan=np.inf)
     e99, emax = float(np.percentile(err, 99.9)), float(err.max())
@@ -1010,14 +1026,23 @@ def check(crc: str, stock: str) -> list[str]:
         # boundary ramps
         x64 = ramp_x.astype(np.float64)
         stock_ramp = np.clip(1.5 - np.exp2(x64 * P.literal_value(P.EDGE_SLOPE)), 0, 1)
+        near_w = near_edge_weight(c0, dist)
         for r, (x, ramp) in enumerate(edges["ramps"]):
             value = got(ramp).astype(np.float64)
+            # (the view march's ramp softer near the camera, P.NEAR_EDGE_*: exactly as before where its weight is 0)
+            plain = near_w <= 0 if r == 0 else np.ones(N, bool)
             if sharp <= 0:
-                if not np.array_equal(value.astype(F), want(ramp)):
+                if not np.array_equal(value.astype(F)[plain], want(ramp)[plain]):
                     failures.append(f"{tag} {ramp}: edges off but not stock")
+                if r == 0 and (~plain).any():
+                    err = float(np.abs(value - near_edge_ramp(x64, q, 0.0, near_w))[~plain].max())
+                    if err > 2e-5:
+                        failures.append(f"{tag} {ramp}: near the camera (edges off) abs. error max {err:.1e}")
                 continue
             slope = np.minimum(1 + sharp, q) if r == 0 else 1 + sharp
             ref = np.clip((stock_ramp - 0.5) * slope + 0.5, 0, 1)
+            if r == 0:
+                ref = np.where(plain, ref, near_edge_ramp(x64, q, sharp, near_w))
             err = float(np.nan_to_num(np.abs(value - ref), nan=np.inf).max())
             if err > 1e-5:
                 failures.append(f"{tag} {ramp}: abs. error max {err:.1e}")
@@ -1029,7 +1054,9 @@ def check(crc: str, stock: str) -> list[str]:
             # off: exactly the (possibly C8-sharpened) ramp times MSFS's extinction
             if not np.array_equal(prod.astype(F), (ramp_v * sigma).astype(F)):
                 failures.append(f"{tag} {opt['prod']}: optical thickness off but not stock")
-            if c[8] <= 0 and not np.array_equal(prod.astype(F), want(opt["prod"])):
+            # (... where the view ramp isn't softened near the camera: P.NEAR_EDGE_*, with C0 on)
+            far_lanes = near_w <= 0
+            if c[8] <= 0 and not np.array_equal(prod.astype(F)[far_lanes], want(opt["prod"])[far_lanes]):
                 failures.append(f"{tag} {opt['prod']}: optical thickness and edges off but not stock")
         else:
             s64, h64 = sigma.astype(np.float64), height.astype(np.float64)
@@ -1476,6 +1503,8 @@ def check(crc: str, stock: str) -> list[str]:
                 failures.append(f"{tag} {out_name}: the erosion octave isn't scaled by the puff factor")
         ref_ramp = np.where(sharp <= 0, stock_ramp,
                             np.clip((stock_ramp - 0.5) * np.minimum(1 + sharp, q) + 0.5, 0, 1))
+        near_w = near_edge_weight(clamp(c[0], 0.0, 1.0), dist)
+        ref_ramp = np.where(near_w > 0, near_edge_ramp(x64, q, sharp, near_w), ref_ramp)
         err = float(np.nan_to_num(np.abs(got(ramp0).astype(np.float64) - ref_ramp), nan=np.inf).max())
         if err > 2e-5:
             failures.append(f"{tag} {ramp0}: typed view ramp abs. error max {err:.1e}")
@@ -1516,7 +1545,8 @@ def check(crc: str, stock: str) -> list[str]:
         if not np.all(shut("%mod.ty.ce") == shut("%mod.ce")):  # (%mod.ce: one value, the cbuffer's)
             failures.append(f"{tag} %mod.ty.ce: off the gate not MSFS's sharpening")
         # ... and where the view ramp is 0 (all of off the gate) the density is the same either way
-        xz = rng.uniform(-3.0, -0.51, N).astype(F)
+        # (near the camera the softened ramp is 0 only (1 + (NEAR_EDGE_SOFT - 1) w) times farther out)
+        xz = (rng.uniform(-3.0, -0.51, N) * (1 + (P.NEAR_EDGE_SOFT - 1) * near_w)).astype(F)
         zero = {edges["ramps"][0][0]: xz, edges["depth"]: (xz * q * step).astype(F)}
         on_z = Evaluator(patched, cbs_t, {**seeds, **zero}, sampler=fine_sampler, buffer=words)
         off_z = Evaluator(patched, cbs_t, {**shut_seeds, **zero}, sampler=fine_sampler, buffer=words)
@@ -1553,12 +1583,29 @@ def check(crc: str, stock: str) -> list[str]:
     return failures
 
 
+def check_near_edge_constants() -> list:
+    """The softer near-camera edges (P.NEAR_EDGE_*) against what they are for: full over all the lamps light
+    (P.LAMP_S_END), gone within the in-cloud fog's reach (P.FOG_FIELD_REACH_M), 3 to 6 times MSFS's width (softer
+    than C8 = 2 sharpens it; wider, small cloud near the aircraft would thin out)."""
+    a, b = P.NEAR_EDGE_M
+    problems = []
+    if not P.LAMP_S_END <= a < b <= P.FOG_FIELD_REACH_M[0][1]:
+        problems.append(f"NEAR_EDGE_M {P.NEAR_EDGE_M}: not full over the lamps' {P.LAMP_S_END:g} m and gone within "
+                        f"the fog's {P.FOG_FIELD_REACH_M[0][1]:g} m")
+    if not 3.0 <= P.NEAR_EDGE_SOFT <= 6.0:
+        problems.append(f"NEAR_EDGE_SOFT {P.NEAR_EDGE_SOFT:g}: not 3-6 times MSFS's width")
+    return problems
+
+
 def main():
     dxc = P.find_dxc()
     rows = [r for r in csv.DictReader(open(ROOT / "extracted" / "index.csv"))
             if r["entry"] == "ch_volumetric_clouds_render"]
     wanted = set(sys.argv[1:])
     failed = 0
+    for p in check_near_edge_constants():
+        print("FAIL", p)
+        failed += 1
     for row in rows:
         crc = Path(row["path"]).name.split(".")[0]
         if wanted and crc not in wanted:

@@ -2267,6 +2267,16 @@ def apply_cloud_ms(ir: Ir) -> str:
 
 
 EDGE_SLOPE = "0xBFF2B28400000000"  # the boundary ramp's slope (used to find it)
+# Softer cloud surfaces near the camera (2 Dec; the user, at night in cloud with the landing lights after the profile's
+# fix, captures 1228-1242: "MUCH better", some rough steps left: a thin jagged crease across the lit fog where the
+# view meets a cloud top, sharper at C8 = 2). MSFS ramps a cloud's density in over max(floor, step) of its depth units
+# (3-36 m near the camera, where the steps are short; C8 = 2: a third of that), crisp for clouds seen from afar, a cut
+# seen from inside the fringe. The view march's ramp: its input over 1 + (NEAR_EDGE_SOFT - 1) w and C8's sharpening
+# faded out by w, w = C0 (1 - smoothstep from NEAR_EDGE_M[0] to [1] of the sample's distance): a surface stays where
+# it is, it fades in over up to NEAR_EDGE_SOFT times the depth near the aircraft; farther clouds, the sun's march and
+# the shadows as before.
+NEAR_EDGE_SOFT = 4.0
+NEAR_EDGE_M = (300.0, 800.0)
 
 
 def find_cloud_edges(ir: Ir) -> dict:
@@ -4476,6 +4486,29 @@ def apply_cloud_shape(ir: Ir) -> str:
         else:  # (the cloud constant itself: a copy here held a register through the march on AMD)
             slope = []
         kq = f"{p}kq" if k == 0 else "%mod.cek"
+        if k == 0:
+            # ... and softer near the camera (NEAR_EDGE_*): the ramp's input over 1 + (NEAR_EDGE_SOFT - 1) w and the
+            # sharpening faded out by w, w = C0 (1 - smoothstep over the sample's distance, NEAR_EDGE_M); exactly
+            # as before where w is 0 (the lines the cloud types rewrite stay as they were: kq and the ceoff select)
+            need(ir.defs[t] < j, f"{t}: the sample's distance comes after the view ramp")
+            ne = Emitter("ne.")
+            nx = ne.sat(ne.mul(ne.sub(t, NEAR_EDGE_M[0]), 1.0 / (NEAR_EDGE_M[1] - NEAR_EDGE_M[0])))
+            far = ne.mul(ne.mul(nx, nx), ne.mad(nx, -2.0, 3.0))
+            w = ne.mul("%mod.cmix", ne.sub(1.0, far))
+            inv = ne.div(1.0, ne.mad(w, NEAR_EDGE_SOFT - 1.0, 1.0))
+            r2 = ne.sat(ne.sub(1.5, ne.exp2(ne.mul(ne.mul(x, inv), EDGE_SLOPE))))
+            k2 = ne.mad(ne.sub(1.0, kq), w, kq)
+            s2 = ne.sat(ne.mad(ne.sub(r2, 0.5), k2, 0.5))
+            soft_off = ne.cmp("ole", w, 0.0)
+            edits.append((j, [
+                ir.lines[j].replace(f"{ramp} = ", f"{p}r = ", 1),
+                f"  {p}c = fsub fast float {p}r, 5.000000e-01",
+                *slope,
+                *ne.lines,
+                f"  {p}o = select i1 %mod.ceoff, float {p}r, float {s2}",
+                f"  {ramp} = select i1 {soft_off}, float {p}o, float {s2}",
+            ]))
+            continue
         edits.append((j, [
             ir.lines[j].replace(f"{ramp} = ", f"{p}r = ", 1),
             f"  {p}c = fsub fast float {p}r, 5.000000e-01",
