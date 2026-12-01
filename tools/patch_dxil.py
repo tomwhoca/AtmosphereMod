@@ -6146,6 +6146,12 @@ LAYER_FLOOR_FRESH_FRAMES = 300
 LAYER_FLOOR_NONE_M = 1e30
 assert LAYER_FLOOR + 16 <= CLOUD_GEN_REGION + CG_END
 ANCHOR_RADIUS_DEFAULT_M = 20000.0
+ANCHOR_DYNAMIC_RADIUS_M = 50000.0
+DEBUG_DYNAMIC_CLOUDS = 1 << 10  # DebugCapture bit 10: dynamic cloud placement (live weather only, C38 > 0)
+OM_GRID_REGION = 0xED0000
+OM_GRID_MAGIC = 0x52474D4F  # 'OMGR'
+OM_GRID_N = 21
+OM_GRID_SLICES = 31
 # decks: the share of MSFS's dome taper removed (1 = a geometrically flat top) and
 # how far toward the smooth noise channel smooth decks go (1 = the smooth channel only)
 DECK_FLATTEN = 0.7
@@ -7141,7 +7147,10 @@ def apply_metar_anchor(ir: Ir, text: str) -> str:
         "  %mod.ma.hm = bitcast float %mod.ma.h0 to i32",
         f"  %mod.ma.ok0 = icmp eq i32 %mod.ma.hm, {ANCHOR_MAGIC}",
         "  %mod.ma.ok = and i1 %mod.ma.ok0, %mod.ma.fon",
-        "  %mod.ma.s = call float @dx.op.unary.f32(i32 7, float %mod.C20)",
+        f"  %mod.ma.dy0 = and i32 %mod.ma.flags, {DEBUG_DYNAMIC_CLOUDS}",
+        "  %mod.ma.dyn = icmp ne i32 %mod.ma.dy0, 0",
+        "  %mod.ma.str0 = call float @dx.op.unary.f32(i32 7, float %mod.C20)",
+        "  %mod.ma.s = select i1 %mod.ma.dyn, float 1.000000e+00, float %mod.ma.str0",
         "  %mod.ma.son = fcmp fast ogt float %mod.ma.s, 0.000000e+00",
         "  %mod.ma.on = and i1 %mod.ma.ok, %mod.ma.son",
         # the column's direction
@@ -7156,7 +7165,8 @@ def apply_metar_anchor(ir: Ir, text: str) -> str:
         "  %mod.ma.rk = fmul fast float %mod.C21, 1.000000e+03",
         f"  %mod.ma.rm = call float @dx.op.binary.f32(i32 35, float %mod.ma.rk, float {f32(ANCHOR_MIN_RADIUS_M)})",
         "  %mod.ma.rz = fcmp fast ole float %mod.C21, 0.000000e+00",
-        f"  %mod.ma.r = select i1 %mod.ma.rz, float {f32(ANCHOR_RADIUS_DEFAULT_M)}, float %mod.ma.rm",
+        f"  %mod.ma.rad0 = select i1 %mod.ma.rz, float {f32(ANCHOR_RADIUS_DEFAULT_M)}, float %mod.ma.rm",
+        f"  %mod.ma.r = select i1 %mod.ma.dyn, float {f32(ANCHOR_DYNAMIC_RADIUS_M)}, float %mod.ma.rad0",
     ]
     # per station: its weight g at this column, its inverse-distance weight b; for the capture's
     # column record the column's total weight 1 - prod(1 - g) and the nearest station in use
@@ -7198,6 +7208,138 @@ def apply_metar_anchor(ir: Ir, text: str) -> str:
         q_all, dmin = f"{p}q", f"{p}dm"
     col += [f"  %mod.ma.w = fsub fast float 1.000000e+00, {q_all}",
             f"  %mod.ma.dist = fadd fast float {dmin}, 0.000000e+00"]
+    # NOAA GFS 21x21 spherical bilinear grid (OM_GRID_REGION):
+    # uses exact spherical (lat, lon) from (ux, uy, uz) so existing clouds stay 100% locked to Earth coordinates.
+    def om_load(name, offset):
+        return [f"  {name}.ad = add i32 %mod.om.base, {offset}",
+                f"  {name} = call {rr} @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle %mod.ma.u, "
+                f"i32 {name}.ad, i32 undef, i8 15, i32 4)"]
+    col += [
+        f"  %mod.om.base = select i1 %mod.ma.fon, i32 {OM_GRID_REGION}, i32 0",
+        *om_load("%mod.om.hdr", 0),
+        f"  %mod.om.h0 = extractvalue {rr} %mod.om.hdr, 0",
+        "  %mod.om.hm = bitcast float %mod.om.h0 to i32",
+        f"  %mod.om.ok0 = icmp eq i32 %mod.om.hm, {OM_GRID_MAGIC}",
+        "  %mod.om.ok1 = and i1 %mod.om.ok0, %mod.ma.fon",
+        "  %mod.om.on = and i1 %mod.om.ok1, %mod.ma.dyn",
+        *om_load("%mod.om.p0", 16),
+        *[f"  %mod.om.p0{j} = extractvalue {rr} %mod.om.p0, {j}" for j in range(4)],
+        *om_load("%mod.om.p1", 32),
+        *[f"  %mod.om.p1{j} = extractvalue {rr} %mod.om.p1, {j}" for j in range(3)],
+        # Spherical latitude: lat_rad = asin(uz)
+        "  %mod.om.az = call float @dx.op.unary.f32(i32 6, float %mod.ma.uz)",
+        "  %mod.om.omz0 = fsub fast float 1.000000e+00, %mod.om.az",
+        "  %mod.om.omz = call float @dx.op.binary.f32(i32 35, float %mod.om.omz0, float 0.000000e+00)",
+        "  %mod.om.rtz = call float @dx.op.unary.f32(i32 24, float %mod.om.omz)",
+        f"  %mod.om.as0 = call float @dx.op.tertiary.f32(i32 46, float %mod.om.az, float {f32(-0.0187293)}, float {f32(0.0742610)})",
+        f"  %mod.om.as1 = call float @dx.op.tertiary.f32(i32 46, float %mod.om.az, float %mod.om.as0, float {f32(-0.2121144)})",
+        f"  %mod.om.as2 = call float @dx.op.tertiary.f32(i32 46, float %mod.om.az, float %mod.om.as1, float {f32(1.5707288)})",
+        "  %mod.om.asr = fmul fast float %mod.om.rtz, %mod.om.as2",
+        f"  %mod.om.alat = fsub fast float {f32(1.570796327)}, %mod.om.asr",
+        "  %mod.om.nal = fsub fast float 0.000000e+00, %mod.om.alat",
+        "  %mod.om.zneg = fcmp fast olt float %mod.ma.uz, 0.000000e+00",
+        "  %mod.om.latr = select i1 %mod.om.zneg, float %mod.om.nal, float %mod.om.alat",
+        f"  %mod.om.latd = fmul fast float %mod.om.latr, {f32(57.2957795)}",
+        # Spherical longitude: lon_rad = atan2(uy, ux)
+        "  %mod.om.ax = call float @dx.op.unary.f32(i32 6, float %mod.ma.ux)",
+        "  %mod.om.ay = call float @dx.op.unary.f32(i32 6, float %mod.ma.uy)",
+        "  %mod.om.mn = call float @dx.op.binary.f32(i32 36, float %mod.om.ax, float %mod.om.ay)",
+        "  %mod.om.mx0 = call float @dx.op.binary.f32(i32 35, float %mod.om.ax, float %mod.om.ay)",
+        f"  %mod.om.mx = call float @dx.op.binary.f32(i32 35, float %mod.om.mx0, float {f32(1e-20)})",
+        "  %mod.om.t = fdiv fast float %mod.om.mn, %mod.om.mx",
+        "  %mod.om.t2 = fmul fast float %mod.om.t, %mod.om.t",
+        f"  %mod.om.at0 = call float @dx.op.tertiary.f32(i32 46, float %mod.om.t2, float {f32(0.0208351)}, float {f32(-0.0851330)})",
+        f"  %mod.om.at1 = call float @dx.op.tertiary.f32(i32 46, float %mod.om.t2, float %mod.om.at0, float {f32(0.1801410)})",
+        f"  %mod.om.at2 = call float @dx.op.tertiary.f32(i32 46, float %mod.om.t2, float %mod.om.at1, float {f32(-0.3302995)})",
+        f"  %mod.om.at3 = call float @dx.op.tertiary.f32(i32 46, float %mod.om.t2, float %mod.om.at2, float {f32(0.9998660)})",
+        "  %mod.om.at = fmul fast float %mod.om.t, %mod.om.at3",
+        f"  %mod.om.ats = fsub fast float {f32(1.570796327)}, %mod.om.at",
+        "  %mod.om.swp = fcmp fast ogt float %mod.om.ay, %mod.om.ax",
+        "  %mod.om.a0 = select i1 %mod.om.swp, float %mod.om.ats, float %mod.om.at",
+        f"  %mod.om.ap = fsub fast float {f32(3.141592654)}, %mod.om.a0",
+        "  %mod.om.xneg = fcmp fast olt float %mod.ma.ux, 0.000000e+00",
+        "  %mod.om.a1 = select i1 %mod.om.xneg, float %mod.om.ap, float %mod.om.a0",
+        "  %mod.om.na1 = fsub fast float 0.000000e+00, %mod.om.a1",
+        "  %mod.om.yneg = fcmp fast olt float %mod.ma.uy, 0.000000e+00",
+        "  %mod.om.lonr = select i1 %mod.om.yneg, float %mod.om.na1, float %mod.om.a1",
+        f"  %mod.om.lond = fmul fast float %mod.om.lonr, {f32(57.2957795)}",
+        # World grid coordinates & grid-local coordinates (with antimeridian wrap around clon)
+        "  %mod.om.wgx0 = fmul fast float %mod.om.lond, %mod.om.p03",
+        "  %mod.om.wgy = fmul fast float %mod.om.latd, %mod.om.p03",
+        "  %mod.om.dx0 = fsub fast float %mod.om.wgx0, %mod.om.p00",
+        "  %mod.om.hn = fmul fast float %mod.om.p12, 5.000000e-01",
+        "  %mod.om.nhn = fsub fast float 0.000000e+00, %mod.om.hn",
+        "  %mod.om.dxhi = fcmp fast ogt float %mod.om.dx0, %mod.om.hn",
+        "  %mod.om.dxlo = fcmp fast olt float %mod.om.dx0, %mod.om.nhn",
+        "  %mod.om.dxs = fsub fast float %mod.om.dx0, %mod.om.p12",
+        "  %mod.om.dxa = fadd fast float %mod.om.dx0, %mod.om.p12",
+        "  %mod.om.dx1 = select i1 %mod.om.dxlo, float %mod.om.dxa, float %mod.om.dx0",
+        "  %mod.om.dx = select i1 %mod.om.dxhi, float %mod.om.dxs, float %mod.om.dx1",
+        "  %mod.om.dy = fsub fast float %mod.om.wgy, %mod.om.p01",
+        "  %mod.om.gx0 = fadd fast float %mod.om.p02, %mod.om.dx",
+        "  %mod.om.gy0 = fadd fast float %mod.om.p02, %mod.om.dy",
+        "  %mod.om.wgx = fadd fast float %mod.om.p00, %mod.om.dx",
+        # Organic domain warp scaled by cell_blend (%mod.om.p11) in world coordinates
+        f"  %mod.om.wa0 = call float @dx.op.tertiary.f32(i32 46, float %mod.om.wgy, float {f32(2.7)}, float %mod.om.wgx)",
+        "  %mod.om.ws0 = call float @dx.op.unary.f32(i32 13, float %mod.om.wa0)",
+        f"  %mod.om.wa1 = call float @dx.op.tertiary.f32(i32 46, float %mod.om.wgx, float {f32(2.9)}, float %mod.om.wgy)",
+        "  %mod.om.wc1 = call float @dx.op.unary.f32(i32 12, float %mod.om.wa1)",
+        f"  %mod.om.wm = fmul fast float %mod.om.p11, {f32(0.32)}",
+        "  %mod.om.gxw = call float @dx.op.tertiary.f32(i32 46, float %mod.om.ws0, float %mod.om.wm, float %mod.om.gx0)",
+        "  %mod.om.gyw = call float @dx.op.tertiary.f32(i32 46, float %mod.om.wc1, float %mod.om.wm, float %mod.om.gy0)",
+        "  %mod.om.gx1 = call float @dx.op.binary.f32(i32 35, float %mod.om.gxw, float 0.000000e+00)",
+        "  %mod.om.gy1 = call float @dx.op.binary.f32(i32 35, float %mod.om.gyw, float 0.000000e+00)",
+        f"  %mod.om.gx = call float @dx.op.binary.f32(i32 36, float %mod.om.gx1, float {f32(OM_GRID_N - 1)})",
+        f"  %mod.om.gy = call float @dx.op.binary.f32(i32 36, float %mod.om.gy1, float {f32(OM_GRID_N - 1)})",
+        "  %mod.om.ix0 = fptosi float %mod.om.gx to i32",
+        "  %mod.om.iy0 = fptosi float %mod.om.gy to i32",
+        "  %mod.om.ix0f = sitofp i32 %mod.om.ix0 to float",
+        "  %mod.om.iy0f = sitofp i32 %mod.om.iy0 to float",
+        "  %mod.om.fxl = fsub fast float %mod.om.gx, %mod.om.ix0f",
+        "  %mod.om.fyl = fsub fast float %mod.om.gy, %mod.om.iy0f",
+        # Hermite smoothstep blended by cell_blend (%mod.om.p11)
+        "  %mod.om.fx2 = fmul fast float %mod.om.fxl, %mod.om.fxl",
+        "  %mod.om.fx3 = call float @dx.op.tertiary.f32(i32 46, float %mod.om.fxl, float -2.000000e+00, float 3.000000e+00)",
+        "  %mod.om.fxs = fmul fast float %mod.om.fx2, %mod.om.fx3",
+        "  %mod.om.fxd = fsub fast float %mod.om.fxs, %mod.om.fxl",
+        "  %mod.om.fx = call float @dx.op.tertiary.f32(i32 46, float %mod.om.fxd, float %mod.om.p11, float %mod.om.fxl)",
+        "  %mod.om.fy2 = fmul fast float %mod.om.fyl, %mod.om.fyl",
+        "  %mod.om.fy3 = call float @dx.op.tertiary.f32(i32 46, float %mod.om.fyl, float -2.000000e+00, float 3.000000e+00)",
+        "  %mod.om.fys = fmul fast float %mod.om.fy2, %mod.om.fy3",
+        "  %mod.om.fyd = fsub fast float %mod.om.fys, %mod.om.fyl",
+        "  %mod.om.fy = call float @dx.op.tertiary.f32(i32 46, float %mod.om.fyd, float %mod.om.p11, float %mod.om.fyl)",
+        # Cluster wave for low scatter (%mod.om.p10 < 0.5): regional overcast patches (world-locked)
+        f"  %mod.om.ca = fmul fast float %mod.om.wgx, {f32(3.7)}",
+        f"  %mod.om.cb = fmul fast float %mod.om.wgy, {f32(3.3)}",
+        "  %mod.om.cs = call float @dx.op.unary.f32(i32 13, float %mod.om.ca)",
+        "  %mod.om.cc = call float @dx.op.unary.f32(i32 12, float %mod.om.cb)",
+        "  %mod.om.cm = fmul fast float %mod.om.cs, %mod.om.cc",
+        "  %mod.om.cl = call float @dx.op.tertiary.f32(i32 46, float %mod.om.cm, float 5.000000e-01, float 5.000000e-01)",
+        "  %mod.om.sc2 = call float @dx.op.tertiary.f32(i32 46, float %mod.om.p10, float -2.000000e+00, float 1.000000e+00)",
+        "  %mod.om.camt = call float @dx.op.unary.f32(i32 7, float %mod.om.sc2)",
+        "  %mod.om.smth = fsub fast float 1.000000e+00, %mod.om.p10",
+        "  %mod.om.ixp = add i32 %mod.om.ix0, 1",
+        "  %mod.om.iyp = add i32 %mod.om.iy0, 1",
+        f"  %mod.om.ixc = icmp slt i32 %mod.om.ixp, {OM_GRID_N - 1}",
+        f"  %mod.om.iyc = icmp slt i32 %mod.om.iyp, {OM_GRID_N - 1}",
+        f"  %mod.om.ix1 = select i1 %mod.om.ixc, i32 %mod.om.ixp, i32 {OM_GRID_N - 1}",
+        f"  %mod.om.iy1 = select i1 %mod.om.iyc, i32 %mod.om.iyp, i32 {OM_GRID_N - 1}",
+        f"  %mod.om.r0 = mul i32 %mod.om.iy0, {OM_GRID_N}",
+        f"  %mod.om.r1 = mul i32 %mod.om.iy1, {OM_GRID_N}",
+        "  %mod.om.i00 = add i32 %mod.om.r0, %mod.om.ix0",
+        "  %mod.om.i10 = add i32 %mod.om.r0, %mod.om.ix1",
+        "  %mod.om.i01 = add i32 %mod.om.r1, %mod.om.ix0",
+        "  %mod.om.i11 = add i32 %mod.om.r1, %mod.om.ix1",
+        f"  %mod.om.b00 = mul i32 %mod.om.i00, {OM_GRID_SLICES * 4}",
+        f"  %mod.om.b10 = mul i32 %mod.om.i10, {OM_GRID_SLICES * 4}",
+        f"  %mod.om.b01 = mul i32 %mod.om.i01, {OM_GRID_SLICES * 4}",
+        f"  %mod.om.b11 = mul i32 %mod.om.i11, {OM_GRID_SLICES * 4}",
+        "  %mod.om.d00 = add i32 %mod.om.base, 64",
+        "  %mod.om.o00 = add i32 %mod.om.d00, %mod.om.b00",
+        "  %mod.om.o10 = add i32 %mod.om.d00, %mod.om.b10",
+        "  %mod.om.o01 = add i32 %mod.om.d00, %mod.om.b01",
+        "  %mod.om.o11 = add i32 %mod.om.d00, %mod.om.b11",
+    ]
     edits = []
     rows = 16 + 16 * n
     terrain = column_terrain(ir, text)[1]
@@ -7205,7 +7347,10 @@ def apply_metar_anchor(ir: Ir, text: str) -> str:
     for k, value in values.items():
         i0 = ir.defs[value]
         q = f"%mod.ma.k{k}."
-        lines = (col if i0 == first else []) + [ir.lines[i0].replace(f"{value} = ", f"{q}c = ", 1)]
+        lines = (col if i0 == first else []) + [
+            ir.lines[i0].replace(f"{value} = ", f"{q}c0 = ", 1),
+            f"  {q}c = select i1 %mod.ma.dyn, float 0.000000e+00, float {q}c0",
+        ]
         p_acc, sw, sc, sst, ssm = "1.000000e+00", "0.000000e+00", "0.000000e+00", "0.000000e+00", "0.000000e+00"
         for i in range(n):
             r, st = f"{q}{i}", f"%mod.ma.s{i}"
@@ -7229,17 +7374,52 @@ def apply_metar_anchor(ir: Ir, text: str) -> str:
             f"  {q}T = fmul fast float {sc}, {q}inv",
             f"  {q}d = fsub fast float {q}T, {q}c",
             f"  {q}bl = call float @dx.op.tertiary.f32(i32 46, float {q}d, float {q}W, float {q}c)",
-            f"  {value} = select i1 %mod.ma.on, float {q}bl, float {q}c",
+            f"  {q}ma = select i1 %mod.ma.on, float {q}bl, float {q}c",
+            f"  {q}om.a00 = add i32 %mod.om.o00, {k * 4}",
+            f"  {q}om.a10 = add i32 %mod.om.o10, {k * 4}",
+            f"  {q}om.a01 = add i32 %mod.om.o01, {k * 4}",
+            f"  {q}om.a11 = add i32 %mod.om.o11, {k * 4}",
+            f"  {q}om.r00 = call {rr} @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle %mod.ma.u, i32 {q}om.a00, i32 undef, i8 1, i32 4)",
+            f"  {q}om.r10 = call {rr} @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle %mod.ma.u, i32 {q}om.a10, i32 undef, i8 1, i32 4)",
+            f"  {q}om.r01 = call {rr} @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle %mod.ma.u, i32 {q}om.a01, i32 undef, i8 1, i32 4)",
+            f"  {q}om.r11 = call {rr} @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle %mod.ma.u, i32 {q}om.a11, i32 undef, i8 1, i32 4)",
+            f"  {q}om.c00 = extractvalue {rr} {q}om.r00, 0",
+            f"  {q}om.c10 = extractvalue {rr} {q}om.r10, 0",
+            f"  {q}om.c01 = extractvalue {rr} {q}om.r01, 0",
+            f"  {q}om.c11 = extractvalue {rr} {q}om.r11, 0",
+            f"  {q}om.dx0 = fsub fast float {q}om.c10, {q}om.c00",
+            f"  {q}om.v0 = call float @dx.op.tertiary.f32(i32 46, float {q}om.dx0, float %mod.om.fx, float {q}om.c00)",
+            f"  {q}om.dx1 = fsub fast float {q}om.c11, {q}om.c01",
+            f"  {q}om.v1 = call float @dx.op.tertiary.f32(i32 46, float {q}om.dx1, float %mod.om.fx, float {q}om.c01)",
+            f"  {q}om.dy = fsub fast float {q}om.v1, {q}om.v0",
+            f"  {q}om.vb = call float @dx.op.tertiary.f32(i32 46, float {q}om.dy, float %mod.om.fy, float {q}om.v0)",
+            f"  {q}om.c0 = fsub fast float {q}om.vb, 5.000000e-01",
+            f"  {q}om.c1 = fmul fast float {q}om.c0, {f32(1.4)}",
+            f"  {q}om.c2 = call float @dx.op.tertiary.f32(i32 46, float %mod.om.cl, float {f32(1.6)}, float {f32(-0.3)})",
+            f"  {q}om.c3 = fadd fast float {q}om.c1, {q}om.c2",
+            f"  {q}om.c4 = call float @dx.op.unary.f32(i32 7, float {q}om.c3)",
+            f"  {q}om.nz = fcmp fast ogt float {q}om.vb, {f32(0.02)}",
+            f"  {q}om.c5 = select i1 {q}om.nz, float {q}om.c4, float 0.000000e+00",
+            f"  {q}om.cd = fsub fast float {q}om.c5, {q}om.vb",
+            f"  {q}om.v = call float @dx.op.tertiary.f32(i32 46, float {q}om.cd, float %mod.om.camt, float {q}om.vb)",
+            f"  {value} = select i1 %mod.om.on, float {q}om.v, float {q}ma",
             # the deck weights: flatter tops (stratiform kinds), the smooth channel (smooth decks); part of
             # MSFS's taper and cellular channels stays, so deck tops undulate instead of being a flat plane
             f"  {q}ST = fmul fast float {sst}, {q}inv",
             f"  {q}st0 = fmul fast float {q}ST, {q}W",
             f"  {q}st1 = fmul fast float {q}st0, {f32(DECK_FLATTEN)}",
-            f"  {q}strat = select i1 %mod.ma.on, float {q}st1, float 0.000000e+00",
+            f"  {q}st2 = select i1 %mod.ma.dyn, float {q}W, float {q}st1",
+            f"  {q}strat0 = select i1 %mod.ma.on, float {q}st2, float 0.000000e+00",
+            f"  {q}om.fl0 = fmul fast float {q}om.v, 1.000000e+01",
+            f"  {q}om.fl = call float @dx.op.unary.f32(i32 7, float {q}om.fl0)",
+            f"  {q}strat = select i1 %mod.om.on, float {q}om.fl, float {q}strat0",
             f"  {q}SM = fmul fast float {ssm}, {q}inv",
             f"  {q}sm0 = fmul fast float {q}SM, {q}W",
             f"  {q}sm1 = fmul fast float {q}sm0, {f32(DECK_SMOOTH)}",
-            f"  {q}smooth = select i1 %mod.ma.on, float {q}sm1, float 0.000000e+00",
+            f"  {q}sm2 = select i1 %mod.ma.dyn, float {q}W, float {q}sm1",
+            f"  {q}smooth0 = select i1 %mod.ma.on, float {q}sm2, float 0.000000e+00",
+            f"  {q}om.sm = fmul fast float {q}om.fl, %mod.om.smth",
+            f"  {q}smooth = select i1 %mod.om.on, float {q}om.sm, float {q}smooth0",
         ]
         edits.append((i0, lines))
     # MSFS's own stratiform layers (TYPE_DECKS), after the last value: per slice the flat top
@@ -7587,7 +7767,9 @@ def apply_deck_tops(ir: Ir, text: str, values: dict) -> str:
     climb = em.mad(lifted, d1 - d0, d0)
     slope = em.mad(own, em.sub(em.div(TOP_ERODE_REACH, climb), TOP_SLOPE_PER_KM), TOP_SLOPE_PER_KM)
     comp = em.mul(own, TOP_RISE_COMP / 2.0)
-    head = [f"  %mod.gt.b = and i32 %mod.ma.flags, {DEBUG_CLOUD_TOPS}", "  %mod.gt.on = icmp ne i32 %mod.gt.b, 0"] + em.lines
+    head = [f"  %mod.gt.b = and i32 %mod.ma.flags, {DEBUG_CLOUD_TOPS}",
+            "  %mod.gt.on0 = icmp ne i32 %mod.gt.b, 0",
+            "  %mod.gt.on = select i1 %mod.ma.dyn, i1 false, i1 %mod.gt.on0"] + em.lines
     x_prev, y_prev = stores[0][1][3], stores[0][1][4]
     deck_below = 0.0
     edits = []

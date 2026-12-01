@@ -368,7 +368,8 @@ export function fogNotice(scope: Scope, store: Store): HTMLElement {
  * Sunlight, Shape, Weather). */
 /** Each group's mark. */
 const SECTION_ICON: Record<string, string> = {
-  "Haze": "haze", "Manual Haze": "sliders", "Colours": "palette", "Sunlight": "sun", "Shape": "clouds", "Weather": "rain",
+  "Haze": "haze", "Manual Haze": "sliders", "Colours": "palette", "Sunlight": "sun", "Shape": "clouds",
+  "Weather": "rain", "Live Weather": "rain",
 };
 
 /** A page's main switch (Mod Atmosphere, Mod Clouds) as a tile in the page's colour: on or off in large, what that
@@ -402,4 +403,5 @@ function masterTile(scope: Scope, store: Store, spec: Spec): HTMLElement {
 }
 
 export const SKY_TABS = (): TabSpec[] => TABS.slice(0, 4);
-export const CLOUD_TABS = (): TabSpec[] => TABS.slice(4);
+export const CLOUD_TABS = (): TabSpec[] => TABS.slice(4, 8);
+export const LIVE_TABS = (): TabSpec[] => TABS.slice(8);
