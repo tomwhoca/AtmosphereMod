@@ -194,10 +194,55 @@ def test_register_space(temp: Path) -> None:
     patch_dxil.MOD_SPACE = 50
 
 
+def test_developer_targets(temp: Path) -> None:
+    """The installer's patching (patch_all developer=False) leaves the manifest's developer targets out, and a
+    target's developer_args (the light list's capture in cs_ApplyLights)."""
+    root = temp / "dev"
+    (root / "shaders").mkdir(parents=True)
+    (root / "extracted").mkdir()
+    (root / "shaders" / "manifest.json").write_text(json.dumps({"patches": [
+        {"entry": "for_users", "kind": "medium"},
+        {"entry": "for_us", "kind": "output_capture", "developer": True},
+        {"entry": "both", "kind": "light_list", "args": {"a": 1}, "developer_args": {"capture": True}}]}))
+    (root / "extracted" / "index.csv").write_text("entry,path\nfor_users,blobs/0x1.bin\nfor_us,blobs/0x2.bin\n"
+                                                  "both,blobs/0x3.bin\n")
+
+    class Results(list):
+        def close(self):
+            pass
+
+    asked, args = [], []
+
+    def fake_jobs(fn, jobs, workers):
+        asked.append([Path(job[0]).name for job in jobs])
+        args.append({Path(job[0]).name: job[2] for job in jobs})
+        return Results([("0x0", "skip", "", None, None)] * len(jobs))
+
+    real = patch_dxil.run_jobs
+    patch_dxil.run_jobs = fake_jobs
+    try:
+        patch_dxil.patch_all(root=root, dxc=Path("dxc.exe"), strict=False, developer=False)
+        patch_dxil.patch_all(root=root, dxc=Path("dxc.exe"), strict=False)
+    finally:
+        patch_dxil.run_jobs = real
+    check("the installer leaves the developers' targets out", asked[0] == ["0x1.bin", "0x3.bin"], str(asked[0]))
+    check("the developers' build keeps them", asked[1] == ["0x1.bin", "0x2.bin", "0x3.bin"], str(asked[1]))
+    check("the installer leaves the developers' args out", args[0]["0x3.bin"] == {"a": 1}, str(args[0]))
+    check("the developers' build adds them", args[1]["0x3.bin"] == {"a": 1, "capture": True}, str(args[1]))
+    manifest = json.loads((ROOT / "shaders" / "manifest.json").read_text(encoding="utf-8"))
+    lights = [t for t in manifest["patches"] if t["entry"] == "cs_ApplyLights"]
+    check("cs_ApplyLights' capture is the developers' only",
+          len(lights) == 1 and not lights[0].get("developer") and lights[0].get("developer_args") == {"capture": True}
+          and "capture" not in lights[0].get("args", {}), str(lights))
+    check("the installer patches with developer=False",
+          "developer=False" in (ROOT / "tools" / "install.py").read_text(encoding="utf-8"))
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory() as folder:
         temp = Path(folder)
-        for test, name in ((test_powershell, "ps"), (test_find_dxc_without_powershell, "dxc"), (test_run_jobs, "jobs"), (test_workers, "workers"), (test_register_space, "space")):
+        for test, name in ((test_powershell, "ps"), (test_find_dxc_without_powershell, "dxc"), (test_run_jobs, "jobs"), (test_workers, "workers"), (test_register_space, "space"),
+                           (test_developer_targets, "developer")):
             (temp / name).mkdir()
             test(temp / name)
     print("All good." if not failures else f"{failures} FAILED")

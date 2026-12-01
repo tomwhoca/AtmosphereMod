@@ -137,9 +137,22 @@ class Evaluator:
         self.buffer = buffer
         self.sampler = sampler  # sampler(u, v) -> float4 rows (sampleLevel of 2D textures)
 
+    def pick(self, cond_tok, a_tok, b_tok, value):
+        """select(cond, a, b). Where the condition is the same in every lane and the side not taken holds a value
+        the test doesn't seed (a probe turn's point in a real turn of the cloud march), the side taken alone."""
+        cond = np.asarray(self(cond_tok) if cond_tok.startswith("%") else cond_tok == "true")
+        if not cond.any() or cond.all():
+            try:
+                value(b_tok if cond.all() else a_tok)
+            except Leaf:
+                return value(a_tok if cond.all() else b_tok)
+        return np.where(cond, value(a_tok), value(b_tok))
+
     def ival(self, tok):
         if tok.startswith("%"):
             return self(tok)
+        if tok == "undef":  # (a 2D texture's unused coordinate)
+            return np.int64(0)
         return np.int64(int(tok))
 
     def integer(self, rhs):
@@ -157,10 +170,12 @@ class Evaluator:
             ua, ub = a & 0xFFFFFFFF, b & 0xFFFFFFFF
             return {"eq": a == b, "ne": a != b, "ult": ua < ub, "ule": ua <= ub, "ugt": ua > ub, "uge": ua >= ub,
                     "slt": a < b, "sle": a <= b, "sgt": a > b, "sge": a >= b}[m[1]]
+        if (m := re.match(r"phi i32 \[ (\S+), (%mod\.[\w.]+\.go) \], \[ (\S+), %[\w.]+ \]$", rhs))                 and m[2] in self.branches:  # (a guarded block's integer out of its join)
+            return np.asarray(self.pick(self.branches[m[2]], m[1], m[3], iv)).astype(np.int64)
         if m := re.match(r"zext i1 (\S+) to i32", rhs):
             return np.asarray(self(m[1])).astype(np.int64)
         if m := re.match(r"select i1 (\S+), i32 (\S+), i32 (\S+)", rhs):
-            return np.where(self(m[1]), iv(m[2]), iv(m[3])).astype(np.int64)
+            return np.asarray(self.pick(m[1], m[2], m[3], iv)).astype(np.int64)
         if m := re.match(r"xor i1 (\S+), true", rhs):
             return np.logical_not(self(m[1]))
         if m := re.match(r"bitcast float (\S+) to i32", rhs):
@@ -256,9 +271,9 @@ class Evaluator:
             out = {"olt": a < b, "ole": a <= b, "ogt": a > b, "oge": a >= b, "oeq": a == b,
                    "une": a != b, "ult": ~(a >= b), "ugt": ~(a <= b)}[m[1]]
         elif m := re.match(r"select i1 (\S+), float (\S+), float (\S+)", rhs):
-            out = np.where(v(m[1]), v(m[2]), v(m[3]))
+            out = self.pick(m[1], m[2], m[3], v)
         elif (m := re.match(r"phi float \[ (\S+), (%mod\.[\w.]+\.go) \], \[ (\S+), %[\w.]+ \]$", rhs))                 and m[2] in self.branches:
-            out = np.where(self(self.branches[m[2]]), v(m[1]), v(m[3]))
+            out = self.pick(self.branches[m[2]], m[1], m[3], v)
         elif m := re.match(r"(and|or) i1 (\S+), (\S+)", rhs):
             out = np.logical_and(v(m[2]), v(m[3])) if m[1] == "and" else np.logical_or(v(m[2]), v(m[3]))
         elif (out := self.integer(rhs)) is not None:

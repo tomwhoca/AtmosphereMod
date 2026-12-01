@@ -25,12 +25,20 @@ logs/
 notes/
 # all of our HLSL: the sky passes' replicas (the published mod patches them
 # instead), the radar replica and the model's HLSL
-shaders/src/
+shaders/src/*
+# ... except our own compute shader, which is part of the published mod
+!shaders/src/lamp_shadows.hlsl
 shaders/replicas.json
 tools/lab/cloud_density/
 tools/plot_cloud_phase.py
 tools/lab/radarlab.cpp
 tools/lab/radarlab_vs.hlsl
+# the clouds' Monte Carlo reference: the renderer's density model, read from the
+# decompiled shader (its runner, tools/lab/cloudref.cpp, is generic and stays public)
+tools/cloud_ref.py
+tools/lab/cloud_ref.hlsl
+# ... and its scoreboard: replicas of ch_cloudLightMap and the cloud renderer's sun term
+tools/cloud_score.py
 # the developer's own settings; the public file is shaders/tunables.defaults.ini
 shaders/tunables.ini
 # release builds (tools/make_release.py)

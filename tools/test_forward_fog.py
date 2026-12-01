@@ -63,10 +63,14 @@ GRID = (_g.uniform(0.5, 3.0, (NY, NX, 3)),  # the merge's fog colour per cell ..
         np.where(_g.uniform(0, 1, (NY, NX)) < 0.2, _g.uniform(0, 0.1, (NY, NX)), _g.uniform(0.1, 1, (NY, NX))))
 
 
-def record(points, scale=SCALE, grid=None):
+def record(points, scale=SCALE, grid=None, profile=None):
     """The debug buffer with the fog record: points [(sigma, (r, g, b), age or None[, distance])], the merge's
-    factor (None: not written) and fog colour grid ((colour [NY, NX, 3], alpha [NY, NX]) or None: empty)."""
-    words = np.zeros((P.FOG_GRID + NX * NY * 16) // 4, np.float32)
+    factor (None: not written) and fog colour grid ((colour [NY, NX, 3], alpha [NY, NX]) or None: empty); profile:
+    an even extinction for the whole fog profile, fresh, every cell seeing far (None: no profile)."""
+    size = P.FOG_GRID + NX * NY * 16
+    if profile is not None:
+        size = P.FOG_PROFILE_REGION + P.FOG_PROFILE_N[0] * P.FOG_PROFILE_N[1] * P.FOG_PROFILE_CELL
+    words = np.zeros(size // 4, np.float32)
     bits = words.view(np.uint32)
     for p, (sigma, light, age, *t) in enumerate(points):
         base = (P.FOG_REGION + p * P.FOG_POINT_BYTES) // 4
@@ -79,6 +83,12 @@ def record(points, scale=SCALE, grid=None):
     if grid is not None:
         cells = words[P.FOG_GRID // 4:P.FOG_GRID // 4 + NX * NY * 4].reshape(NY, NX, 4)
         cells[..., :3], cells[..., 3] = grid
+    if profile is not None:
+        n = P.FOG_PROFILE_N[0] * P.FOG_PROFILE_N[1]
+        cells = words[P.FOG_PROFILE_REGION // 4:P.FOG_PROFILE_REGION // 4 + n * 8].reshape(n, 8)
+        cells[:, :4] = profile * np.array(P.FOG_PROFILE_D)
+        cells.view(np.uint32)[:, 4] = FRAME | 0x10000
+        cells[:, 5], cells[:, 6], cells[:, 7] = 1e5, profile, profile * 1e5
     return words
 
 
@@ -98,6 +108,10 @@ CASES = [  # (name, points, mode, bound[, the merge's factor[, its grid]])
     ("before the merge has run", [(0.04, (1.0, 1.1, 1.2), 0)] * 4, P.FOG_ALPHA, True, None, GRID),
     ("two points see the cockpit", [(0.16, (1.0, 1.1, 1.2), 0, 18.0), (0.15, (0.9, 1.0, 1.1), 1, 20.0),
                                     (0.005, (0.8, 0.9, 1.0), 0, 0.8), (0.005, (0.7, 0.8, 0.9), 0, 1.2)], P.FOG_DUAL, True),
+    # the fog profile along the fragment's own view (where the place on the screen is known): its optical depth to
+    # the fragment's distance, not the record's extinction
+    ("fog profile", [(0.04, (1.0, 1.1, 1.2), 0)] * 4, P.FOG_ALPHA, True, SCALE, None, 0.013),
+    ("fog profile, dual", [(0.2, (1.0, 1.1, 1.2), 0)] * 4, P.FOG_DUAL, True, SCALE, None, 0.07),
     ("the merge's fog colour, alpha", [(0.06, (1.0, 1.1, 1.2), 0)] * 4, P.FOG_ALPHA, True, SCALE, GRID),
     ("the merge's fog colour, dual", [(0.06, (1.0, 1.1, 1.2), 0)] * 4, P.FOG_DUAL, True, SCALE, GRID),
     ("a NaN and an infinity in the grid", [(0.06, (1.0, 1.1, 1.2), 0)] * 4, P.FOG_DUAL, True, SCALE, "bad"),
@@ -179,6 +193,7 @@ def check(crc: str, stock: str, args: dict | None = None) -> list[str]:
         for name, points, mode, bound, *rest in CASES:
             scale = rest[0] if rest else SCALE
             grid = rest[1] if len(rest) > 1 else None
+            profile = rest[2] if len(rest) > 2 else None
             if isinstance(grid, str):  # every 3rd cell NaN, every 5th infinite: read as 0 and 1e6
                 bad = GRID[0].copy()
                 bad.reshape(-1, 3)[::3] = np.nan
@@ -187,7 +202,7 @@ def check(crc: str, stock: str, args: dict | None = None) -> list[str]:
             flags = (64 if bound else 0) | (mode << P.FOG_MODE_SHIFT) | (FRAME << 16)
             mod = np.zeros((4, 4))
             mod[0, 0] = np.uint32(flags & 0xFFFFFFFF).view(np.float32)
-            got = Evaluator(patched, {"b0 space50": mod, 4800: GLOBAL}, seeds, buffer=record(points, scale, grid))
+            got = Evaluator(patched, {"b0 space50": mod, 4800: GLOBAL}, seeds, buffer=record(points, scale, grid, profile))
             fresh = [age is not None and age <= P.FOG_FRESH_FRAMES and bound and mode != 0 for _, _, age, *_ in points]
             sig = [max(s, 0.0) if f else 0.0 for (s, *_), f in zip(points, fresh)]
             # the points that see the cockpit are left out of the extinction
@@ -224,6 +239,8 @@ def check(crc: str, stock: str, args: dict | None = None) -> list[str]:
                                 gs[c] += w * np.clip(cell, 0, P.FOG_COLOUR_MAX)
                     light = [np.where(gw > 1e-3, gs[c] / np.maximum(gw, 1e-3), light[c]) for c in range(3)]
             T = np.exp(-sigma * np.clip(d - P.NEAR_FOG_INNER_M, 0, P.NEAR_FOG_OUT_M))
+            if profile is not None and screen:
+                T = np.exp(-profile * np.clip(np.minimum(d, P.NEAR_FOG_OUT_M) - P.NEAR_FOG_INNER_M, 0, None))
             alpha = value(got, site["alpha"])
             for c in range(3):
                 new, old = site["rgb"][c]

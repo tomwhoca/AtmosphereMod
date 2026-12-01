@@ -29,6 +29,22 @@ add_custom_target(radarlab_vs ALL DEPENDS ${RADARLAB_VS})
 add_dependencies(radarlab radarlab_vs)
 endif()
 
+# The clouds' Monte Carlo reference (tools/cloud_ref.py; the shader is tools/lab/cloud_ref.hlsl).
+add_executable(cloudref cloudref.cpp)
+target_compile_features(cloudref PRIVATE cxx_std_20)
+target_compile_definitions(cloudref PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+target_compile_options(cloudref PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(cloudref PRIVATE d3d12 dxgi)
+set_target_properties(cloudref PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/../../build/lab)
+
+# The aircraft lights' tracer on the GPU (tools/test_own_lights.py; the shader is shaders/src/lamp_shadows.hlsl).
+add_executable(lamplab lamplab.cpp)
+target_compile_features(lamplab PRIVATE cxx_std_20)
+target_compile_definitions(lamplab PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+target_compile_options(lamplab PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(lamplab PRIVATE d3d12 dxgi)
+set_target_properties(lamplab PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/../../build/lab)
+
 add_executable(psotest psotest.cpp)
 target_compile_features(psotest PRIVATE cxx_std_20)
 target_compile_definitions(psotest PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)

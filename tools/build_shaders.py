@@ -8,7 +8,8 @@ build/shader_names.tsv (crc32 -> entry) so the add-on can name what it logs,
 and copies shaders/tunables.ini to build/ for the add-on to read (made from
 shaders/tunables.defaults.ini, the shipping defaults, if missing), and the
 defaults to build/presets/Default.ini (the EFB app's Default preset). Then runs
-tools/patch_dxil.py for the stock shaders we patch instead of replace.
+tools/patch_dxil.py for the stock shaders we patch instead of replace, and
+deletes the shaders in build/shaders this build didn't make (remove_stale).
 
     python tools/build_shaders.py            # build all
     python tools/build_shaders.py --compare  # also diff the hook-free variant
@@ -21,6 +22,7 @@ import json
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from disasm import find_dxc
@@ -52,12 +54,24 @@ def write_names() -> None:
     (ROOT / "build" / "shader_names.tsv").write_text("\n".join(lines) + "\n")
 
 
+def remove_stale(since: float) -> list[Path]:
+    """Delete the shaders in build/shaders (and its full/) that this build didn't write (older than since): variants
+    the patches now leave alone, removed targets, sources missing from this copy. The add-on loads whatever is there
+    as a replacement, so an old file would keep an old patch running (as 211 ph_base variants from 2 Nov did until
+    24 Nov). The installer starts from an empty folder anyway. Only after a build without failures."""
+    stale = [p for d in (OUT, OUT / "full") if d.exists() for p in d.glob("*.cso") if p.stat().st_mtime < since]
+    for p in stale:
+        p.unlink()
+    return stale
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--compare", action="store_true",
                     help="diff each hook-free variant against the stock shader's DXIL")
     args = ap.parse_args()
 
+    start = time.time() - 2  # (every output this build makes is written after this; slack for the clock's rounding)
     OUT.mkdir(parents=True, exist_ok=True)
     write_names()
     tunables = ROOT / "shaders" / "tunables.ini"  # (your own; private)
@@ -93,6 +107,8 @@ def main() -> None:
     from patch_dxil import patch_all
     if failures := patch_all():
         sys.exit(f"{failures} patch target(s) failed")
+    stale = remove_stale(start)
+    print(f"removed {len(stale)} stale shader(s) this build didn't make" if stale else "no stale shaders")
 
 
 if __name__ == "__main__":

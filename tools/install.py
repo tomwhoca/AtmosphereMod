@@ -621,7 +621,8 @@ def patch(pak: Path, dxc: Path, work: Path, shaders: Path, log, workers: int, sp
     say("Patching them, one at a time (several minutes) ..." if workers == 1 else "Patching them (a minute or two) ...")
     import patch_dxil
     with contextlib.redirect_stdout(log):
-        failed = patch_dxil.patch_all(root=work, dxc=dxc, strict=False, workers=workers, mod_space=space)
+        failed = patch_dxil.patch_all(root=work, dxc=dxc, strict=False, workers=workers, mod_space=space,
+                                      developer=False)
     made = sorted((work / "build" / "shaders").glob("*.cso"))
     for f in made:
         shutil.move(str(f), shaders / f.name)
@@ -727,11 +728,13 @@ def install(args) -> None:
         patched, failed, pack = patch(pak, dxc, work, shaders, log, workers, space)
     shutil.rmtree(work, ignore_errors=True)  # (the extracted game shaders aren't kept)
 
-    # (a release may also carry replacement shaders of its own, for the variants this sim has)
+    # (a release may also carry replacement shaders of its own, for the variants this sim has, named by the stock
+    # shader's crc, and shaders of its own that replace nothing, by name: the aircraft lights' shadow maps)
     ours = sorted((payload / "shaders").glob("*.cso"))
     pack_set = set(pack)
     for f in ours:
         shutil.copy2(f, shaders / f.name)
+    ours = [f for f in ours if f.stem.startswith("0x")]
     stale = [f.stem for f in ours if f.stem not in pack_set]
     say(f"Shaders: {patched} patched"
         + (f", {len(ours) - len(stale)} replaced" if ours else "")
