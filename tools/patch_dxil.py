@@ -6152,6 +6152,7 @@ OM_GRID_REGION = 0xED0000
 OM_GRID_MAGIC = 0x52474D4F  # 'OMGR'
 OM_GRID_N = 21
 OM_GRID_SLICES = 31
+OM_GRID_STRIDE = OM_GRID_SLICES + 1
 # decks: the share of MSFS's dome taper removed (1 = a geometrically flat top) and
 # how far toward the smooth noise channel smooth decks go (1 = the smooth channel only)
 DECK_FLATTEN = 0.7
@@ -7330,24 +7331,58 @@ def apply_metar_anchor(ir: Ir, text: str) -> str:
         "  %mod.om.i10 = add i32 %mod.om.r0, %mod.om.ix1",
         "  %mod.om.i01 = add i32 %mod.om.r1, %mod.om.ix0",
         "  %mod.om.i11 = add i32 %mod.om.r1, %mod.om.ix1",
-        f"  %mod.om.b00 = mul i32 %mod.om.i00, {OM_GRID_SLICES * 4}",
-        f"  %mod.om.b10 = mul i32 %mod.om.i10, {OM_GRID_SLICES * 4}",
-        f"  %mod.om.b01 = mul i32 %mod.om.i01, {OM_GRID_SLICES * 4}",
-        f"  %mod.om.b11 = mul i32 %mod.om.i11, {OM_GRID_SLICES * 4}",
+        f"  %mod.om.b00 = mul i32 %mod.om.i00, {OM_GRID_STRIDE * 4}",
+        f"  %mod.om.b10 = mul i32 %mod.om.i10, {OM_GRID_STRIDE * 4}",
+        f"  %mod.om.b01 = mul i32 %mod.om.i01, {OM_GRID_STRIDE * 4}",
+        f"  %mod.om.b11 = mul i32 %mod.om.i11, {OM_GRID_STRIDE * 4}",
         "  %mod.om.d00 = add i32 %mod.om.base, 64",
         "  %mod.om.o00 = add i32 %mod.om.d00, %mod.om.b00",
         "  %mod.om.o10 = add i32 %mod.om.d00, %mod.om.b10",
         "  %mod.om.o01 = add i32 %mod.om.d00, %mod.om.b01",
         "  %mod.om.o11 = add i32 %mod.om.d00, %mod.om.b11",
+        # Surface precipitation rate (mm/h) stored at slot OM_GRID_SLICES of each cell
+        f"  %mod.om.pr.a00 = add i32 %mod.om.o00, {OM_GRID_SLICES * 4}",
+        f"  %mod.om.pr.a10 = add i32 %mod.om.o10, {OM_GRID_SLICES * 4}",
+        f"  %mod.om.pr.a01 = add i32 %mod.om.o01, {OM_GRID_SLICES * 4}",
+        f"  %mod.om.pr.a11 = add i32 %mod.om.o11, {OM_GRID_SLICES * 4}",
+        f"  %mod.om.pr.r00 = call {rr} @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle %mod.ma.u, i32 %mod.om.pr.a00, i32 undef, i8 1, i32 4)",
+        f"  %mod.om.pr.r10 = call {rr} @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle %mod.ma.u, i32 %mod.om.pr.a10, i32 undef, i8 1, i32 4)",
+        f"  %mod.om.pr.r01 = call {rr} @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle %mod.ma.u, i32 %mod.om.pr.a01, i32 undef, i8 1, i32 4)",
+        f"  %mod.om.pr.r11 = call {rr} @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle %mod.ma.u, i32 %mod.om.pr.a11, i32 undef, i8 1, i32 4)",
+        f"  %mod.om.pr.c00 = extractvalue {rr} %mod.om.pr.r00, 0",
+        f"  %mod.om.pr.c10 = extractvalue {rr} %mod.om.pr.r10, 0",
+        f"  %mod.om.pr.c01 = extractvalue {rr} %mod.om.pr.r01, 0",
+        f"  %mod.om.pr.c11 = extractvalue {rr} %mod.om.pr.r11, 0",
+        "  %mod.om.pr.dx0 = fsub fast float %mod.om.pr.c10, %mod.om.pr.c00",
+        "  %mod.om.pr.v0 = call float @dx.op.tertiary.f32(i32 46, float %mod.om.pr.dx0, float %mod.om.fx, float %mod.om.pr.c00)",
+        "  %mod.om.pr.dx1 = fsub fast float %mod.om.pr.c11, %mod.om.pr.c01",
+        "  %mod.om.pr.v1 = call float @dx.op.tertiary.f32(i32 46, float %mod.om.pr.dx1, float %mod.om.fx, float %mod.om.pr.c01)",
+        "  %mod.om.pr.dy = fsub fast float %mod.om.pr.v1, %mod.om.pr.v0",
+        "  %mod.om.rain0 = call float @dx.op.tertiary.f32(i32 46, float %mod.om.pr.dy, float %mod.om.fy, float %mod.om.pr.v0)",
+        "  %mod.om.r2 = fmul fast float %mod.om.rain0, %mod.om.rain0",
+        f"  %mod.om.rb0 = call float @dx.op.tertiary.f32(i32 46, float %mod.om.r2, float {f32(0.025)}, float %mod.om.rain0)",
+        f"  %mod.om.rb = call float @dx.op.binary.f32(i32 36, float %mod.om.rb0, float {f32(150.0)})",
+        f"  %mod.om.rainm = call float @dx.op.tertiary.f32(i32 46, float %mod.om.cl, float {f32(0.9)}, float {f32(0.7)})",
+        "  %mod.om.rain = fmul fast float %mod.om.rb, %mod.om.rainm",
     ]
     edits = []
+    rain = find_rain_lookup(ir, text)
+    rain_prod = next(n for n, (kind, a, b) in ir.binops.items() if kind == "fmul" and rain["lerp"] in (a, b))
+    rain_rate = next((n for n, (kind, a, b) in ir.binops.items() if kind == "fadd" and rain_prod in (a, b)), None)
+    rate_line = ir.defs[rain_rate] if rain_rate is not None and ir.defs[rain_rate] < first else None
+    if rate_line is not None:
+        edits.append((rate_line, [
+            ir.lines[rate_line].replace(f"{rain_rate} = ", "%mod.om.rstock = ", 1),
+            *col,
+            f"  {rain_rate} = select i1 %mod.om.on, float %mod.om.rain, float %mod.om.rstock",
+        ]))
     rows = 16 + 16 * n
     terrain = column_terrain(ir, text)[1]
     need(ir.defs.get(terrain, 0) < first, "the terrain comes after the weather values")
     for k, value in values.items():
         i0 = ir.defs[value]
         q = f"%mod.ma.k{k}."
-        lines = (col if i0 == first else []) + [
+        lines = (col if (i0 == first and rate_line is None) else []) + [
             ir.lines[i0].replace(f"{value} = ", f"{q}c0 = ", 1),
             f"  {q}c = select i1 %mod.ma.dyn, float 0.000000e+00, float {q}c0",
         ]

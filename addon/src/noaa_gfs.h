@@ -9,8 +9,9 @@ namespace noaa_gfs
 constexpr int kGridN = 21;
 constexpr int kHalfGrid = kGridN / 2;
 constexpr int kGridSlices = 31;
+constexpr int kGridCellFloats = kGridSlices + 1;  // 31 cloud slices + 1 surface rain rate (mm/h)
 constexpr uint32_t kGridMagic = 0x52474D4Fu;  // 'OMGR'
-constexpr size_t kGridTableBytes = 64 + static_cast<size_t>(kGridN) * kGridN * kGridSlices * sizeof(float);
+constexpr size_t kGridTableBytes = 64 + static_cast<size_t>(kGridN) * kGridN * kGridCellFloats * sizeof(float);
 
 using LogFn = std::function<void(const std::string &)>;
 

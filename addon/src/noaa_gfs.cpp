@@ -45,6 +45,8 @@ struct GlobalData
     // [level * kGridPts + iy * kLonN + ix], iy=0 at 90S (-90), iy=720 at 90N (+90)
     std::vector<uint8_t> tcdc_pct;
     std::vector<float> hgt_m;
+    bool has_prate = false;
+    std::vector<float> prate_mmh;
 };
 
 std::mutex g_mutex;
@@ -579,6 +581,7 @@ bool download_gfs_snapshot(int64_t cycle_utc_s, int fcst_hr, GlobalData &out)
     next.run_tag = run_tag;
     next.tcdc_pct.assign(static_cast<size_t>(kLevels) * kGridPts, 0);
     next.hgt_m.assign(static_cast<size_t>(kLevels) * kGridPts, NAN);
+    next.prate_mmh.assign(kGridPts, 0.0f);
     std::array<bool, kLevels> got_tcdc = {}, got_hgt = {};
 
     std::vector<uint8_t> msg;
@@ -587,18 +590,24 @@ bool download_gfs_snapshot(int64_t cycle_utc_s, int fcst_hr, GlobalData &out)
     {
         const bool is_tcdc = (e.var == "TCDC");
         const bool is_hgt = (e.var == "HGT");
-        if (!is_tcdc && !is_hgt)
+        const bool is_prate = (e.var == "PRATE" && e.level == "surface");
+        if (!is_tcdc && !is_hgt && !is_prate)
             continue;
         int lvl_idx = -1;
-        for (int j = 0; j < kLevels; ++j)
+        if (!is_prate)
         {
-            if (e.level == std::to_string(kLevelMb[j]) + " mb")
+            for (int j = 0; j < kLevels; ++j)
             {
-                lvl_idx = j;
-                break;
+                if (e.level == std::to_string(kLevelMb[j]) + " mb")
+                {
+                    lvl_idx = j;
+                    break;
+                }
             }
+            if (lvl_idx < 0)
+                continue;
         }
-        if (lvl_idx < 0 || e.end <= e.start)
+        if (e.end <= e.start)
             continue;
 
         wchar_t hdr[64];
@@ -608,6 +617,13 @@ bool download_gfs_snapshot(int64_t cycle_utc_s, int fcst_hr, GlobalData &out)
         if (!decode_grib2_message(msg.data(), msg.size(), grid))
             continue;
 
+        if (is_prate)
+        {
+            for (size_t i = 0; i < kGridPts; ++i)
+                next.prate_mmh[i] = std::max(0.0f, grid[i] * 3600.0f);  // kg/m^2/s -> mm/h
+            next.has_prate = true;
+            continue;
+        }
         const size_t off = static_cast<size_t>(lvl_idx) * kGridPts;
         if (is_tcdc)
         {
@@ -659,9 +675,10 @@ bool download_gfs_snapshot(int64_t cycle_utc_s, int fcst_hr, GlobalData &out)
     }
 
     next.ready = true;
+    const bool got_prate = next.has_prate;
     out = std::move(next);
     emit_log("noaa-gfs: global 0.25 deg grid ready (" + std::to_string(count_tcdc) + "/" + std::to_string(kLevels) +
-             " levels, " + run_tag + ")");
+             " levels" + (got_prate ? ", +PRATE" : "") + ", " + run_tag + ")");
     return true;
 }
 
@@ -953,7 +970,7 @@ bool fill_grid_table(double lat_deg, double lon_deg, uint8_t *out)
             }
 
             const size_t cell_idx = static_cast<size_t>(gy) * kGridN + static_cast<size_t>(gx);
-            float *dst = reinterpret_cast<float *>(out + 64 + cell_idx * kGridSlices * sizeof(float));
+            float *dst = reinterpret_cast<float *>(out + 64 + cell_idx * kGridCellFloats * sizeof(float));
             for (int k = 0; k < kGridSlices; ++k)
             {
                 float best = 0.0f;
@@ -964,6 +981,22 @@ bool fill_grid_table(double lat_deg, double lon_deg, uint8_t *out)
                 }
                 dst[k] = best;
             }
+            float prate = 0.0f;
+            if (g_prev.has_prate && have_pair && g_next.has_prate)
+            {
+                const float a = g_prev.prate_mmh[pt];
+                const float b = g_next.prate_mmh[pt];
+                prate = static_cast<float>(a + alpha * (b - a));
+            }
+            else if (have_pair && g_next.has_prate)
+            {
+                prate = g_next.prate_mmh[pt];
+            }
+            else if (g_prev.has_prate)
+            {
+                prate = g_prev.prate_mmh[pt];
+            }
+            dst[kGridSlices] = prate;
         }
     }
     return true;
