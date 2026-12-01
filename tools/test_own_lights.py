@@ -316,6 +316,50 @@ def block_stores(text: str, tag: str) -> list:
                       r"float (\S+), float (\S+), float (\S+), i8 (\d+)", body)
 
 
+def profile_scheme_record(steps, ahead: bool) -> np.ndarray:
+    """float64, the fog profile's stores along one march (steps: (t, dt, extinction; 0 = an unlit step)) as the reader
+    takes them (the running maximum): with ahead, every lit step also writes the optical depth at its end into the
+    depths beyond it (P.FOG_PROFILE_AHEAD)."""
+    D = np.array(P.FOG_PROFILE_D)
+    rec = np.zeros(len(D))
+    tau = 0.0
+    for t, dt, sigma in steps:
+        if sigma <= 0:
+            continue
+        for k, d in enumerate(D):
+            if t <= d < t + dt:
+                rec[k] = tau + sigma * (d - t)
+            elif ahead and t + dt <= d:
+                rec[k] = tau + sigma * dt
+        tau += sigma * dt
+    return np.maximum.accumulate(rec)
+
+
+def check_profile_scheme(rng) -> None:
+    """The fog profile's scheme on made-up marches: lumps of cloud between, across and beyond the depths, clear
+    stretches between them. The record must be the view's optical depth at every depth; the scheme before 2 Dec
+    (without the stores ahead) loses a lump that lies between two depths."""
+    D = np.array(P.FOG_PROFILE_D)
+    worst, lost = 0.0, 0
+    for _ in range(400):
+        lumps = [(a, a + rng.uniform(2, 80), 10 ** rng.uniform(-3, -0.5)) for a in rng.uniform(0, 300, rng.integers(0, 5))]
+        steps, t = [], 0.0
+        while t < 400:
+            dt = rng.uniform(3, 12)
+            mid = t + dt  # (MSFS samples at the step's end near the camera)
+            sigma = sum(s for a, b, s in lumps if a <= mid < b)
+            steps.append((t, dt, sigma))
+            t += dt
+        true = np.array([sum(s * dt_ for t_, dt_, s in steps if t_ + dt_ <= d) +
+                         sum(s * (d - t_) for t_, dt_, s in steps if t_ <= d < t_ + dt_) for d in D])
+        got = profile_scheme_record(steps, True)
+        worst = max(worst, float(np.max(np.abs(got - true) / np.maximum(true, 1e-9))))
+        lost += int(np.any(profile_scheme_record(steps, False) < true - 1e-6))
+    check(f"the fog profile's record: the view's optical depth at every depth, also past clouds between depths "
+          f"(400 made-up marches, worst relative error {worst:.1e})", worst < 1e-9)
+    check(f"... where the scheme before 2 Dec lost a cloud between depths in {lost} of them", lost >= 40)
+
+
 def check_profile(name: str, text: str, lean: bool, rng) -> None:
     ir = P.Ir(text)
     site = P.find_cloud_step(ir)
@@ -372,6 +416,9 @@ def check_profile(name: str, text: str, lean: bool, rng) -> None:
     t = rng.uniform(0, 200, LANES)
     t[:16] = np.array(P.FOG_PROFILE_D)[rng.integers(0, 4, 16)] - rng.uniform(0, 9, 16)
     dt = rng.uniform(5, 11, LANES)
+    # (steps that end exactly at a depth, in float32 too: the store ahead is theirs, the next step holds the depth)
+    ends = np.array(P.FOG_PROFILE_D)[np.arange(16, 24) % 4]
+    dt[16:24], t[16:24] = 4.0, ends - 4.0
     sigma = 10 ** rng.uniform(-3, -0.5, LANES)
     T = np.exp(-rng.uniform(0, 5, LANES))
     s2 = {**seeds, site["t"]: t.astype(F), site["dt"]: dt.astype(F), site["sigma"]: sigma.astype(F),
@@ -403,6 +450,24 @@ def check_profile(name: str, text: str, lean: bool, rng) -> None:
         check(f"{tag}: its extinction", np.allclose(sg, sigma, rtol=1e-6))
         check(f"{tag}: the optical depth at the surface", np.allclose(ts[want_rec], want_ts[want_rec], rtol=3e-4,
                                                                      atol=1e-4))
+    # every lit step: the optical depth at its end into each depth beyond it (P.FOG_PROFILE_AHEAD): a depth passed in
+    # clear air keeps the cloud before it
+    for n, dd in enumerate(D):
+        cq = guard_cond(patched, f"fpq{n}")
+        sq = block_stores(patched, f"fpq{n}")
+        got_q = np.asarray(e(cq), bool)
+        want_q = want_rec & (t + dt <= dd)
+        check(f"{tag}: which steps store ahead into the depth {dd:g} m", np.array_equal(got_q, want_q),
+              f"{np.flatnonzero(got_q)} vs {np.flatnonzero(want_q)}")
+        if len(sq) == 1 and sq[0][5] == "1" and want_q.any():
+            aq = np.asarray(e(sq[0][0]), np.int64)
+            vq = np.asarray(e(sq[0][1]), np.float64)
+            want_v = -np.log(T) + sigma * dt
+            check(f"{tag}: the store ahead into {dd:g} m: its address and the optical depth at the step's end",
+                  np.array_equal(aq[want_q], (want_addr + 4 * n)[want_q])
+                  and np.allclose(vq[want_q], want_v[want_q], rtol=3e-4, atol=1e-5), f"{vq[want_q][:3]} vs {want_v[want_q][:3]}")
+        else:
+            check(f"{tag}: the store ahead into {dd:g} m (one float)", len(sq) == 1 and sq[0][5] == "1", str(sq))
     if len(st_) == 1 and want.any():
         k = holds.argmax(1)
         a = np.asarray(e(st_[0][0]), np.int64)
@@ -1478,6 +1543,7 @@ def check_shadow_maps(rng) -> None:
 def main() -> int:
     rng = np.random.default_rng(24)
     check_fill_limit()
+    check_profile_scheme(np.random.default_rng(1202))  # (its own generator: rng's stream stays as it was)
     copies = sorted((DISASM / "cs_ApplyLights").glob("0x*.asm"))
     for f in copies:
         check_copy(f.name.split(".")[0], f.read_text(encoding="utf-8", errors="replace"), rng)

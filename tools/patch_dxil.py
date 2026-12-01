@@ -9680,6 +9680,16 @@ FOG_NEAR_FILL_M = 0.0
 # 60 m ended at 60 m sharply, every sample crossing it a ring about the lamps (1105). Its inverse (where the glow's
 # points go) stays piecewise linear. The forward pass keeps the bilinear, linear profile (its fog matches the sim's).
 FOG_PROFILE_SMOOTH = True
+# Every lit step also writes the optical depth at its end into each depth beyond it (2 Dec, captures 1216-1224, the
+# user: at a cloud's edge the lit fog ripped into hard cuts that danced about the aircraft). Until then a depth was
+# written only by a lit step that held it: one passed in clear air stayed 0, and the reader carried the depth before
+# it on, so a cloud the view entered and left between two depths was lost. Every ray grazing a cloud body's rim
+# left it before the next depth, so the lamps lit a body only where the view turned opaque before a depth (the
+# march ends at 1 % transmittance: 4.6) or was still inside at it: from clear to fully lit between neighbouring
+# cells (1216: optical depth 0.04 next to 4.78, 0.65 deg apart), on lines that moved with the camera's 60 and 180 m
+# shells. The cells read as clear beside a body had marched through cloud of its extinction (0.03/m; truly clear
+# sky, as above a top in 1217, has no lit step at all).
+FOG_PROFILE_AHEAD = True
 assert CLOUD_GEN_REGION + CG_END <= FOG_PROFILE_REGION
 assert FOG_PROFILE_REGION + FOG_PROFILE_N[0] * FOG_PROFILE_N[1] * FOG_PROFILE_CELL <= TYPES_REGION
 # (a step never passes two of them: the march's near steps are 10 m + 0.6 %, under the smallest gap)
@@ -9707,7 +9717,8 @@ def apply_cloud_fog_profile(ir: Ir, site: dict) -> str:
     """ch_volumetric_clouds_render, the fog profile (FOG_PROFILE_REGION; with the 20 MB buffer bound, DebugCapture
     DEBUG_BUFFER_TYPES: the aircraft lights read it, and the forward pass's fog, 25 Nov): the thread at a cell's centre clears its cell before the march (and stamps
     it) and, in a lit step [t, t + dt) that holds one of FOG_PROFILE_D, stores the view's optical depth there:
-    -ln T + sigma (D - t), T the view's transmittance before the step (find_cloud_step's site)."""
+    -ln T + sigma (D - t), T the view's transmittance before the step (find_cloud_step's site); every lit step also
+    stores the optical depth at its end, -ln T + sigma dt, into each depth D >= t + dt (FOG_PROFILE_AHEAD)."""
     v1s = [c["v1"] for c in site["chains"]]
     for v in (*v1s, site["sigma"], site["dt"], site["t"], site["T"]):
         need(v in ir.defs, f"{v}: gone after the steps before")
@@ -9794,6 +9805,25 @@ def apply_cloud_fog_profile(ir: Ir, site: dict) -> str:
         ir.lines[j:j + 1] = new
     ir.lines[at:at] = st.lines + lines
     ir.reindex()
+    # ... and every lit step the optical depth at its end into every depth beyond it (FOG_PROFILE_AHEAD, 2 Dec): the last
+    # lit step before a depth leaves the view's optical depth there when the step that passes it is in clear air (the
+    # transmittance only changes in lit steps), and the steps after it don't touch it
+    for n, dd in enumerate(FOG_PROFILE_D if FOG_PROFILE_AHEAD else ()):
+        at = min(ir.defs[v] for v in v1s)
+        pv = Emitter(f"fp.p{n}.")
+        end = pv.add(t, site["dt"])
+        tau_b = pv.mad(site["sigma"], site["dt"], pv.mul(pv.unary(23, pv.max(site["T"], 1e-30)), -math.log(2.0)))
+        ahead = pv.new(f"and i1 {rec}, {pv.cmp('ole', end, dd)}")
+        sq = Emitter(f"fp.q{n}.")
+        sq.lines += capture_uav_lines(f"fpq{n}")
+        aq = sq.new(f"add i32 {addr}, {4 * n}")
+        sq.lines.append(f"  call void @dx.op.rawBufferStore.f32(i32 140, %dx.types.Handle %mod.fpq{n}.u, i32 {aq}, "
+                        f"i32 undef, float {tau_b}, float undef, float undef, float undef, i8 1, i32 4)")
+        lines, _, edits = guard_block(ir, at, ahead, sq.lines, {}, f"fpq{n}")
+        for j, new in edits:
+            ir.lines[j:j + 1] = new
+        ir.lines[at:at] = pv.lines + lines
+        ir.reindex()
     # ... and every lit step before the last depth its extinction and the optical depth it reaches at the surface (the
     # last one before the surface stays; a surface beyond the last depth: every depth known, it isn't used)
     at = min(ir.defs[v] for v in v1s)
