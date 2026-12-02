@@ -1,9 +1,10 @@
-// The METAR parser (addon/src/haze_mapping.h parse_metar_json) and the cloud
+// The METAR parsers (addon/src/haze_mapping.h parse_metar_json, parse_metar_raw) and the cloud
 // anchoring built from it (cloud_anchor.h): cloud layers an automatic station
 // reports without a base (FEW///CB). The sim sends those with alt 0, like a
 // real FEW000; their base comes from the dew-point spread instead.
 // Run by tools/test_metar_parse.py; exits 1 on a failure.
 
+#include "activesky.h"
 #include "cloud_anchor.h"
 #include "cloud_stations.h"
 #include "haze_mapping.h"
@@ -177,6 +178,110 @@ int main()
         check(near(anchor::fog_floor_agl_m(cb), 3280.0 * 0.3048), "only an estimated base (FEW///CB): that one");
         check(std::isnan(floor_of("METAR EDDK 251150Z AUTO 26019KT 9999 14/06 Q1000", "")),
               "no sky condition: no floor");
+    }
+    // Active Sky's reports as text (parse_metar_raw) read as the sim's JSON of the same report does
+    {
+        const std::string raw =
+            "METAR EDDK 251150Z AUTO 26019G30KT 9999 VCSH FEW041 FEW///CB 14/06 Q1000 RESHRA TEMPO SHRA";
+        const haze::Metar j = haze::parse_metar_json(message(raw, layer(41, 3, -1) + "," + layer(0, 3, 1), "14", "6"));
+        const haze::Metar r = haze::parse_metar_raw(raw);
+        bool same_layers = r.layers.size() == j.layers.size();
+        for (size_t i = 0; same_layers && i < r.layers.size(); ++i)
+            same_layers = r.layers[i].base_ft == j.layers[i].base_ft && r.layers[i].cover == j.layers[i].cover &&
+                          r.layers[i].type == j.layers[i].type &&
+                          r.layers[i].base_estimated == j.layers[i].base_estimated;
+        check(r.valid && r.icao == "EDDK" && r.report_min == j.report_min, "raw EDDK: station and report time");
+        check(same_layers && r.low_layer_ft == j.low_layer_ft, "raw EDDK: layers as from the JSON");
+        check(r.temp_c == 14.0 && r.dew_c == 6.0 && r.vis_m == 9999.0 && r.vis_open, "raw EDDK: 14/06, 9999");
+        check(!r.precip && !r.thunder && r.clouds_reported, "raw EDDK: VCSH, RESHRA and TEMPO SHRA not at the station");
+    }
+    {
+        const haze::Metar m = haze::parse_metar_raw("EGLL 291550Z COR AUTO 05006KT 010V080 9999 OVC022 06/01 Q1028 NOSIG");
+        check(m.valid && m.icao == "EGLL" && m.layers.size() == 1 && m.layers[0].cover == 6 &&
+                  m.layers[0].base_ft == 2200.0 && std::isnan(m.low_layer_ft),
+              "raw EGLL (Active Sky): OVC022, no FEW-BKN layer for the haze");
+    }
+    {
+        const haze::Metar m = haze::parse_metar_raw(
+            "KSNA 040808Z 00000KT 10SM 22/17 A2988 RMK AS DEPICTED\r\n(Cloned by: KSNA, closest weather station)");
+        check(m.valid && m.icao == "KSNA" && m.raw == "KSNA 040808Z 00000KT 10SM 22/17 A2988 RMK AS DEPICTED",
+              "raw KSNA: the clone note cut off");
+        check(std::abs(m.vis_m - 16093.44) < 0.01 && m.vis_open && m.temp_c == 22.0 && m.dew_c == 17.0 &&
+                  m.layers.empty() && !m.clouds_reported,
+              "raw KSNA: 10SM, 22/17, no sky condition");
+    }
+    {
+        const haze::Metar m = haze::parse_metar_raw("KJFK 291551Z 18012KT 1 1/2SM R04R/5000VP6000FT -TSRA BR "
+                                                    "BKN008 OVC015CB M02/M04 A2992 RMK AO2");
+        check(std::abs(m.vis_m - 1.5 * 1609.344) < 0.01 && !m.vis_open, "raw KJFK: 1 1/2SM");
+        check(m.thunder && m.precip && m.mist && !m.fog, "raw KJFK: -TSRA BR");
+        check(m.temp_c == -2.0 && m.dew_c == -4.0, "raw KJFK: M02/M04");
+        check(m.layers.size() == 2 && m.layers[1].type == 1 && m.low_layer_ft == 800.0, "raw KJFK: BKN008 OVC015CB");
+    }
+    {
+        const haze::Metar m = haze::parse_metar_raw("LIRF 291550Z 22008KT CAVOK 18/09 Q1021 NOSIG");
+        check(m.cavok && m.vis_m == 10000.0 && m.vis_open && m.no_significant_cloud && m.clouds_reported,
+              "raw LIRF: CAVOK");
+    }
+    {
+        const haze::Metar m = haze::parse_metar_raw("OMDB 291550Z 31010KT 2000 DU HZ VCTS VV/// 35/12 Q1008");
+        check(m.vis_m == 2000.0 && m.dust && m.haze && m.thunder_vicinity && !m.thunder && !m.clouds_reported,
+              "raw OMDB: DU HZ, VCTS near, VV obscured");
+    }
+    {
+        const haze::Metar m = haze::parse_metar_raw("KDEN 291553Z P6SM M1/4SM FG");
+        check(m.vis_open && std::abs(m.vis_m - 6 * 1609.344) < 0.01 && m.fog,
+              "raw: P6SM is at least 6 SM; a second visibility ignored");
+        check(!haze::parse_metar_raw("ICAO not recognized").valid && !haze::parse_metar_raw("EDDK not available").valid,
+              "raw: an answer without a report time (Active Sky's unknown station) isn't a METAR");
+        const haze::Metar bom = haze::parse_metar_raw("\xEF\xBB\xBF \r\nEGLL 291450Z 1/0SM OVC022 08/06\r\n(Cloned by: x)");
+        check(bom.valid && bom.icao == "EGLL" && bom.raw.rfind("EGLL", 0) == 0 && bom.layers.size() == 1 &&
+                  std::isnan(bom.vis_m),
+              "raw: a byte order mark and leading blank lines are skipped, a zero denominator unreported");
+    }
+    {
+        // VV as the JSON path reads it (main's obscured sky and vertical visibility; the in-cloud fog's floor)
+        const std::string raw = "METAR EDDF 111520Z AUTO VRB02KT 0200 FG VV002 08/08 Q1001";
+        const haze::Metar r = haze::parse_metar_raw(raw);
+        const haze::Metar j = haze::parse_metar_json(message(raw, "", "8", "8"));
+        check(r.obscured && r.vertical_vis_ft == 200.0 && !r.clouds_reported && r.obscured == j.obscured &&
+                  r.vertical_vis_ft == j.vertical_vis_ft && anchor::fog_floor_agl_m(r) == anchor::fog_floor_agl_m(j),
+              "raw VV002: obscured at 200 ft, its fog floor as from the JSON");
+        const haze::Metar z = haze::parse_metar_raw("EDDF 111520Z AUTO VRB02KT 0100 FG VV/// 08/08 Q1001");
+        check(z.obscured && z.vertical_vis_ft == 0.0, "raw VV///: obscured to the ground");
+    }
+    // Whether Active Sky feeds the sim (activesky.h): its mode's time, near the sim's clock or moving (2026-12-02: its
+    // API answered 200 with no sim at all, the mode then at its last session's time)
+    {
+        const int64_t dec2 = haze::clock_minutes(2026, 336, 11 * 3600 + 48 * 60);  // the sim's clock, 2 Dec 11:48Z
+        const int64_t now = activesky::mode_minutes("Live Real time mode (2026/12/2 1146z)");
+        const int64_t old = activesky::mode_minutes("Live Real time mode (2026/10/26 1200z)");
+        check(now == dec2 - 2 && old == haze::clock_minutes(2026, 299, 12 * 3600), "Active Sky: its mode's time read");
+        check(activesky::mode_minutes("Historical mode (2024/1/15 0930z)") == haze::clock_minutes(2024, 15, 9.5 * 3600) &&
+                  activesky::mode_minutes("Live Real time mode") == -1 &&
+                  activesky::mode_minutes("Live Real time mode (2026/2/30 1200z)") == -1,
+              "Active Sky: another mode's time; none, or not a date: -1");
+        check(activesky::feeds(now, dec2, false) && !activesky::feeds(old, dec2, false),
+              "Active Sky: connected (its time the sim's) feeds; its last session's time doesn't");
+        check(activesky::feeds(old, dec2, true) && !activesky::feeds(now, -1, false) && !activesky::feeds(-1, dec2, false),
+              "Active Sky: a time that moves feeds (historic weather on another clock); no clock, no time: not by time");
+        check(activesky::feeds(dec2 + activesky::kInSyncMin, dec2, false) &&
+                  !activesky::feeds(dec2 - activesky::kInSyncMin - 1, dec2, false),
+              "Active Sky: within kInSyncMin of the sim's clock either way");
+    }
+    // Its passive mode, from its options file (activesky.h passive_mode; the layout of 2 Dec 2026, CRLF lines)
+    {
+        const std::string head = "[General options]\r\nFSVersion=MSFS\r\nAutomaticDownloads=1\r\n[Audio options]\r\n"
+                                 "VoiceATIS=0\r\n[Simulator depiction options]\r\nSmoothingRatePercent=8\r\n"
+                                 "CloudDensityAdjustment=80\r\n";
+        const std::string tail = "[Wind options (and effects)]\r\nMaximumSurfaceWindSpeed=100\r\n";
+        check(activesky::passive_mode(head + "PassiveDepictionMode=1\r\n" + tail) &&
+                  activesky::passive_mode(head + "PassiveDepictionMode = 1 \r\n"),
+              "Active Sky: passive mode on");
+        check(!activesky::passive_mode(head + "PassiveDepictionMode=0\r\n" + tail) && !activesky::passive_mode(head + tail) &&
+                  !activesky::passive_mode("") &&
+                  !activesky::passive_mode("[Audio options]\r\nPassiveDepictionMode=1\r\n" + head + tail),
+              "Active Sky: passive mode off, unset, no file, or the key in another section");
     }
 
     std::printf("%s\n", g_failures ? "FAILED" : "all checks passed");

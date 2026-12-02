@@ -611,8 +611,23 @@ the METARs of the new time, and reports of the old time that still come in are
 ignored.
 
 These are the sim's own METARs, describing the same weather MSFS renders. No
-outside weather service or Active Sky is involved. Everything the add-on does
-with them is logged in `%LOCALAPPDATA%\AtmosphereMod\logs\weather.log`.
+outside weather service is involved. Everything the add-on does with them is
+logged in `%LOCALAPPDATA%\AtmosphereMod\logs\weather.log`.
+
+**With Active Sky.** When Active Sky feeds the sim, the weather MSFS renders
+is Active Sky's, not the sim's live weather. Once a minute the add-on asks
+Active Sky's local API (`localhost:19285`, served while it runs) for its
+mode. Active Sky counts as feeding the sim when the time it names is the
+sim's, or keeps moving: while it isn't connected, that time stays at its last
+session. While it feeds the sim, the add-on replaces each METAR from the EFB
+app with Active Sky's depicted METAR for the same station. A station Active
+Sky has no METAR for is skipped. When Active Sky disconnects or closes, the
+add-on goes back to the sim's METARs. The log notes each switch and marks the
+depicted METARs `Active Sky:`. Active Sky's weather comes into MSFS as
+injected weather, so its METARs drive the haze, and the cloud anchoring stays
+off (see above). In Active Sky's passive mode, it injects nothing and MSFS
+shows its own live weather, so the add-on keeps the sim's METARs and the
+cloud anchoring.
 
 **What it can't do.**
 - Without the EFB app, the haze uses fixed values and the cloud anchoring
@@ -806,7 +821,9 @@ drawn and to change the mod's settings. Its pages are **Home**,
   **No answer**; its **Troubleshooting** button opens
   [that section](#the-efb-app-says-no-answer).
 - **METAR Link**: **Live** while the app passes METARs on, **Failed** in red,
-  with the reason, when it can't.
+  with the reason, when it can't. While Active Sky feeds the sim, it says
+  **Pulling live METARs from Active Sky**
+  ([With Active Sky](#metar-passing)).
 - **Presets**: tap one to load it. **Manage presets** and
   **Community Presets** open the Presets page.
 - **About This Mod**, with **Buy me a coffee** and **PayPal**.

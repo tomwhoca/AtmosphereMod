@@ -20,6 +20,8 @@ export interface SliderSpec {
   needs?: string;
   /** Shown only while the haze comes from the METAR (T13). */
   metarOnly?: boolean;
+  /** Live weather only: greyed out while a weather engine injects its own (AddonState.metarSource). */
+  liveWeather?: boolean;
   /** Still an experiment: the app marks it with an icon. */
   experimental?: boolean;
 }
@@ -33,6 +35,8 @@ export interface SwitchSpec {
   /** Its description, in paragraphs split at line breaks: what happens in reality, then what the setting does. */
   tip: string;
   experimental?: boolean;
+  /** Live weather only: greyed out while a weather engine injects its own (AddonState.metarSource). */
+  liveWeather?: boolean;
 }
 
 export type Spec = SliderSpec | SwitchSpec;
@@ -356,14 +360,14 @@ export const TABS: TabSpec[] = [
               + "eight stations around you; new stations fade in over a few minutes. 100 % follows the reports fully "
               + "within the station radius. Live weather only: weather presets and other weather add-ons keep their "
               + "own clouds.",
-              1),
+              1, { liveWeather: true }),
       plain("C21", "Station radius",
             "A weather report describes the sky around its station, and the farther you are from it, the less it "
             + "tells you.\nEach station's clouds apply fully within this distance and fade out over the same "
             + "distance beyond, so the sim's own weather takes over at about twice the radius.",
-            10, 100, 5, 0, { format: (d) => `${Math.round(d)} km` }),
+            10, 100, 5, 0, { format: (d) => `${Math.round(d)} km`, liveWeather: true }),
       {
-        kind: "switch", key: "C32", label: "Thunderstorms", experimental: true,
+        kind: "switch", key: "C32", label: "Thunderstorms", experimental: true, liveWeather: true,
         tip: "A thunderstorm grows from a cumulus into a towering cumulonimbus that reaches the top of the weather "
           + "layer, the tropopause, and spreads out there into a flat anvil.\nGrows such storms where a station "
           + "nearby reports thunder or CB/TCU, or where the sim's rain is very heavy; each lives 45–80 minutes. "

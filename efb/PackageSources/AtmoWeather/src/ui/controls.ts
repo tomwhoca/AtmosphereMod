@@ -346,7 +346,7 @@ TABS.forEach((t) => t.settings.forEach((s) => SPECS.set(s.key, s)));
 
 /** Why a setting has no effect now, in words, or "" if it has: a manual haze setting while the haze comes from the
  * METAR (T13); a setting whose `needs` is at 0, along the chain (Cloud bases needs Solid clouds, which needs Mod
- * clouds). */
+ * clouds); a live-weather setting while a weather engine injects its own (metarSource). */
 export function blocked(store: Store, spec: Spec): string {
   // (the chain first: with Mod Atmosphere off, that's the reason, not Haze from METAR)
   const need = spec.needs;
@@ -361,6 +361,11 @@ export function blocked(store: Store, spec: Spec): string {
     if (why) {
       return why;
     }
+  }
+  // (a live-weather setting while a weather engine such as Active Sky injects its own: the sim shows that instead)
+  const engine = spec.liveWeather && (store.state.get() || {}).metarSource;
+  if (engine) {
+    return `Has no effect while ${engine} injects the weather`;
   }
   if (spec.kind === "slider" && spec.manualHaze && store.raw("T13") > 0) {
     return "Set by the METAR while “Haze from METAR” is on";

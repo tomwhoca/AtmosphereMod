@@ -71,6 +71,11 @@ float ozone_du();
 // until a METAR arrives. Any thread.
 std::string summary();
 
+// The weather engine whose depicted METARs the feed uses while it feeds the sim
+// ("Active Sky", for the EFB app's METAR link); empty while it uses the sim's.
+// Any thread.
+std::string metar_source();
+
 // METAR anchoring of the clouds (cloud_stations.h): the station table the
 // patched ch_cloudDensity reads from the debug buffer (tools/patch_dxil.py
 // ANCHOR_TABLE) as it is now: fades and crossfades advance with time. With the

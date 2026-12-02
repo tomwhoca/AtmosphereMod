@@ -14,7 +14,7 @@
 //                                          {"setHotkey":{"toggle":"Ctrl+Shift+F9","cloudFog":""}} (hotkeys.h),
 //                                          {"cloudFogOff":true|false} (the in-cloud fog, as its hotkey)
 //   AtmosphereMod.State     add-on -> app  {"enabled":true,"T":[...],"C":[...],"TE":[...],"weather":"...",
-//                                          "version":"0.5.1","presets":["Default",...],"preset":"name",
+//                                          "metarSource":"Active Sky","version":"0.5.1","presets":["Default",...],"preset":"name",
 //                                          "presetSaved":true,"presetsMissing":{"name":["C34",...]},
 //                                          "presetNote":"...","report":{...},"hotkeys":{"toggle":"...",...},
 //                                          "learning":"cloudFog","hotkeyNote":"set:cloudFog",

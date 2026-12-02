@@ -15,6 +15,9 @@ export interface AddonState {
   C?: number[];
   TE?: number[];
   weather?: string;
+  /** The weather engine whose METARs the add-on uses while it feeds the sim ("Active Sky"); "" or missing: the
+   * sim's. */
+  metarSource?: string;
   version?: string;
   presets?: string[];
   preset?: string;

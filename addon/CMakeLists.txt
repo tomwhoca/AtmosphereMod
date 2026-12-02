@@ -4,7 +4,7 @@ project(AtmosphereMod VERSION 0.8.0 LANGUAGES CXX RC)
 
 configure_file(src/version.rc.in ${CMAKE_CURRENT_BINARY_DIR}/version.rc @ONLY)
 add_library(AtmosphereMod SHARED src/atmosphere_mod.cpp src/weather_feed.cpp src/settings_bridge.cpp src/hotkeys.cpp
-            src/file_dialog.cpp src/perf_report.cpp src/ab_test.cpp src/screen_shot.cpp
+            src/file_dialog.cpp src/perf_report.cpp src/ab_test.cpp src/screen_shot.cpp src/activesky.cpp
             ${CMAKE_CURRENT_BINARY_DIR}/version.rc)
 
 # The weather feed is an in-process SimConnect client; the SDK's static library
@@ -14,7 +14,7 @@ if(NOT EXISTS "${SIMCONNECT_DIR}/include/SimConnect.h")
     message(FATAL_ERROR "SimConnect SDK not found at ${SIMCONNECT_DIR}; install the MSFS 2024 SDK")
 endif()
 target_include_directories(AtmosphereMod PRIVATE "${SIMCONNECT_DIR}/include")
-target_link_libraries(AtmosphereMod PRIVATE "${SIMCONNECT_DIR}/lib/static/SimConnect.lib" ws2_32 shlwapi
+target_link_libraries(AtmosphereMod PRIVATE "${SIMCONNECT_DIR}/lib/static/SimConnect.lib" ws2_32 shlwapi winhttp
                       ole32 shell32 uuid  # (ole32, shell32, uuid: the preset import's file dialog)
                       dxgi version        # (the performance report: the GPU, ReShade's version)
                       windowscodecs oleaut32)  # (a capture's screenshot as a JPEG)

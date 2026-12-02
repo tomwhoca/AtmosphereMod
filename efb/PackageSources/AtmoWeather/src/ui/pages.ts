@@ -135,16 +135,21 @@ export function overviewPage(scope: Scope, store: Store, go: Go, latest: Value<s
   const linkTile = h("div", { class: "tile dusk", title: "The METAR link: the sim's weather reports to the add-on" },
     h("div", { class: "tlabel" }, icon("link"), h("span", { text: "METAR Link" })),
     h("div", { class: "big", style: "display: flex; align-items: center" }, live, linkBig), linkSub);
-  scope.add(store.link.watch((l) => {
+  const showLink = () => {
+    const l = store.link.get();
     const polling = /^running/.test(l) && !/failed/.test(l);
     // (a poll failed; or the link couldn't start: "CommBus unavailable: ...", the shell's words)
     const failed = /failed: (.*)$/.exec(l) || /^(CommBus unavailable.*)$/.exec(l);
+    // (a weather engine that feeds the sim: the add-on uses its METARs instead)
+    const engine = (store.state.get() || {}).metarSource;
     linkTile.className = `tile ${polling ? "dusk" : failed ? "storm" : "sun"}`;
     live.style.display = polling ? "" : "none";
     linkBig.textContent = polling ? "Live" : failed ? "Failed" : "Not started";
-    linkSub.textContent = polling ? `Pulling METARs from ${METAR_SOURCE}`
+    linkSub.textContent = polling ? (engine ? `Pulling live METARs from ${engine}` : `Pulling METARs from ${METAR_SOURCE}`)
       : failed ? (/^CommBus/.test(failed[1]) ? failed[1] : `Last poll: ${failed[1]}`) : l || "";
-  }));
+  };
+  scope.add(store.link.watch(showLink));
+  scope.add(store.state.watch(showLink));
 
   // ---- the presets: a tap loads one; at most two rows of them, then "N more", Manage presets and Community Presets
   const chips = h("div", { class: "chips" });
@@ -271,9 +276,12 @@ function depiction(store: Store, d: Decoded | undefined): { big: string; sub: st
     return sims("the mod is off.");
   }
   const radius = specValue("C21", store.raw("C21"));
-  const clouds = store.raw("C20") > 0
+  const lit = store.raw("C0") > 0 ? ", in the mod's lighting" : "";
+  const clouds = s.metarSource
+    ? `${s.metarSource}'s layers${lit}: it injects the weather.`
+    : store.raw("C20") > 0
     ? `Anchored to the reported layers near stations${radius ? `, within ${radius}` : ""} (live weather only).`
-    : `The sim's own layers${store.raw("C0") > 0 ? ", in the mod's lighting" : ""}.`;
+    : `The sim's own layers${lit}.`;
   if (!(store.raw("T0") > 0)) {
     return { big: reported, sub: "Reported visibility, in the sim's own haze: Mod Atmosphere is off.", clouds };
   }

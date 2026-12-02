@@ -4285,7 +4285,8 @@ std::string settings_state(bool pending)
     };
     return std::string("{\"enabled\":") + (g_enabled ? "true" : "false") + ",\"T\":" + list(shown, false) +
            ",\"C\":" + list(cloud, false) + ",\"TE\":" + list(effective, true) + ",\"weather\":\"" +
-           json_text(weather::summary()) + "\",\"version\":\"" ATMOSPHEREMOD_VERSION "\",\"presets\":" + presets +
+           json_text(weather::summary()) + "\",\"metarSource\":\"" + json_text(weather::metar_source()) +
+           "\",\"version\":\"" ATMOSPHEREMOD_VERSION "\",\"presets\":" + presets +
            ",\"preset\":\"" + json_text(g_preset_current.name) + "\",\"presetSaved\":" +
            (g_preset_current.saved && !pending ? "true" : "false") + ",\"presetsMissing\":" + missing +
            ",\"presetNote\":\"" + json_text(g_preset_note) + "\"" +

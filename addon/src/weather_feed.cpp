@@ -1,5 +1,6 @@
 #include "weather_feed.h"
 
+#include "activesky.h"
 #include "cloud_stations.h"
 #include "haze_mapping.h"
 #include "ozone_climatology.h"
@@ -22,6 +23,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -212,6 +214,9 @@ void log(const char *fmt, ...)
 }
 
 anchor::StationSet g_stations([](const std::string &line) { log("%s", line.c_str()); });
+activesky::ActiveSky g_activesky([](const std::string &line) { log("%s", line.c_str()); });
+engine::WeatherEngine &g_engine = g_activesky;  // weather thread only
+std::atomic<const char *> g_feeding_engine{nullptr};  // g_engine's name while it feeds the sim (metar_source)
 
 // Caller holds g_mutex. The weather's clock (s): the PC's, stopped while the sim is paused.
 double now_s()
@@ -510,6 +515,17 @@ void request_metar(HANDLE sim)
     SimConnect_CallCommBusEvent(sim, kRequestEvent, SIMCONNECT_COMM_BUS_BROADCAST_TO_JS, sizeof(body), body);
 }
 
+// The sim's and the engine's reports don't mix: report times differ (Active
+// Sky's historic mode), and the stations would blend both weathers.
+void engine_switched()
+{
+    const std::lock_guard lock(g_mutex);
+    g_newest_report = -1;
+    g_stations.restart();
+    g_held_metar.valid = false;
+    g_jumped = true;  // the aircraft's METAR from the new source now
+}
+
 // Caller holds g_mutex. The METAR nearest the aircraft: the haze, the
 // freezing level and the first anchor station.
 void use_metar(HANDLE sim, const haze::Metar &metar, std::string &last_metar, ULONGLONG &last_logged)
@@ -531,7 +547,8 @@ void use_metar(HANDLE sim, const haze::Metar &metar, std::string &last_metar, UL
     {
         last_metar = metar.raw;
         last_logged = GetTickCount64();
-        log("%s | %s", line.c_str(), metar.raw.c_str());
+        log("%s | %s%s%s", line.c_str(), metar.depicted ? g_engine.name() : "", metar.depicted ? ": " : "",
+            metar.raw.c_str());
     }
 }
 
@@ -731,6 +748,13 @@ bool dispatch(HANDLE sim, std::string &partial, std::string &last_metar, ULONGLO
             partial.clear();
             if (!metar.valid)
                 break;
+            if (g_engine.injecting() && !loading_position(metar.request_lat, metar.request_lon))
+            {
+                std::optional<haze::Metar> d = g_engine.depict(metar);
+                if (!d)
+                    break;
+                metar = std::move(*d);
+            }
             const std::lock_guard lock(g_mutex);
             const bool asked_at = std::isfinite(metar.request_lat) && std::isfinite(metar.request_lon);
             if (asked_at && loading_position(metar.request_lat, metar.request_lon))
@@ -889,6 +913,14 @@ void run_loop()
         while (!g_stop && connected)
         {
             connected = dispatch(sim, partial, last_metar, last_logged);
+            int64_t clock_min = -1;
+            {
+                const std::lock_guard lock(g_mutex);
+                clock_min = g_clock_min;
+            }
+            if (g_engine.poll(clock_min))
+                engine_switched();
+            g_feeding_engine.store(g_engine.injecting() ? g_engine.name() : nullptr, std::memory_order_relaxed);
             if (g_jumped.exchange(false))
             {
                 next_request = next_survey = GetTickCount64();
@@ -1072,6 +1104,12 @@ std::string summary()
 {
     const std::lock_guard lock(g_mutex);
     return g_summary;
+}
+
+std::string metar_source()
+{
+    const char *name = g_feeding_engine.load(std::memory_order_relaxed);
+    return name ? name : "";
 }
 
 std::array<float, kTunableCount> apply(const std::array<float, kTunableCount> &ini, float dt_seconds)

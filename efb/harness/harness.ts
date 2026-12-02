@@ -84,6 +84,12 @@ class FakeAddon {
     this.tell();
   }
 
+  /** The weather engine that feeds the sim, as the add-on reports it ("" none: the sim's METARs). */
+  public setEngine(name: string): void {
+    this.state.metarSource = name;
+    this.tell();
+  }
+
   public onState(cb: (s: AddonState) => void): () => void {
     this.states.push(cb);
     return () => {
@@ -624,6 +630,7 @@ async function main(): Promise<void> {
     host.setLink(v === "failed" ? "running, last poll failed: Error: no answer from the sim's weather (timed out)"
       : v === "off" ? "" : fixture.link);
   };
+  ($("engine") as HTMLSelectElement).onchange = (e) => addon.setEngine((e.target as HTMLSelectElement).value);
   $("reset").onclick = () => addon.reset();
   window.addEventListener("resize", fit);
   drawTablet();
