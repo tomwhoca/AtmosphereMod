@@ -8941,16 +8941,27 @@ def frustum_taps(ir: Ir) -> list[dict]:
 
 def patch_cloud_frustum(text: str) -> tuple[str, str]:
     """ch_volumetric_clouds_frustrum_pass1: the cloud frustum volume with the clouds' optical thickness (C16-C19,
-    apply_cloud_optical's), exactly stock while that's off (%mod.cooff: C16 <= 0 or Mod Clouds off).
+    apply_cloud_optical's), exactly stock while that's off (%mod.cooff: C16 <= 0 or Mod Clouds off), and the
+    view march's untiled erosion noise (apply_cloud_untile), exactly stock while C0 <= 0.
 
     MSFS fades what it draws after the clouds by this volume: city lights and the other light points, glows, glass,
     particles (notes/fog-and-transparents.md). With the stock extinction they shone through the mod's denser
     clouds (#28). Per slice the pass takes 3 density taps; at each, its cloud term c (the extinction 0.1 c times
     the boundary ramp, rain added unchanged) becomes 10 sigma'(0.1 c, h), sigma' the view march's mapping with
     the tap's altitude h, without its cap per step (OPTICAL_STEP_TAU: the view march's against its jittered surface,
-    which would let a dense far slice through e^-6 where stock lets through nothing). Not in it, the view march's
-    alone: the cloud types (C23-C27), crisper edges (C8), solid edges (C45), the in-cloud fog (C33, C34)."""
+    which would let a dense far slice through e^-6 where stock lets through nothing).
+
+    The untiling (2 Dec): MSFS's erosion noise carves the weather volume's clouds by up to 0.19 of its shape (about
+    1.5 km), so it decides where scattered cumulus are; the view march samples it up to 2.6 km away from MSFS's
+    coordinates (UNTILE_WAVES), and with the stock coordinates here the volume held other clouds than the ones on
+    screen: city lights shone through some clouds and were hidden in clear air, changing with the view (captures
+    1266-1268). Both passes take the position from the camera (Global[2] here, Global[132] there, both 0), so the
+    same offsets land on the same places. Not in it, the view march's alone: the cloud types (C23-C27, their
+    smoother stratiform sheets), its 1 km octave and surface detail (C28-C31), crisper edges (C8), solid edges
+    (C45), the in-cloud fog (C33, C34)."""
     ir = Ir(text)
+    untile = apply_cloud_untile(ir)
+    ir.reindex()
     taps = frustum_taps(ir)
     need(len(taps) == 3, f"{len(taps)} density taps (3 expected)")
     steps = {t["step"] for t in taps}
@@ -8978,7 +8989,7 @@ def patch_cloud_frustum(text: str) -> tuple[str, str]:
         need(new != rhs, f"{tap['prod']}: couldn't substitute the cloud term")
         ir.lines[at:at + 1] = em.lines + [f"{lhs} = {new}"]
         ir.reindex()
-    return finish(ir, cloud=True), f"cloud frustum: optical thickness at {len(taps)} density taps"
+    return finish(ir, cloud=True), f"cloud frustum: optical thickness at {len(taps)} density taps; {untile}"
 
 
 # ---- Moonlit clouds (2026-11-22). MSFS lights its clouds by the moon (Light c2 its direction, c3 its illuminance,

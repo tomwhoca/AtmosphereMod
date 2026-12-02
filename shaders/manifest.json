@@ -114,7 +114,7 @@
       "entry": "ch_volumetric_clouds_frustrum_pass1",
       "kind": "cloud_frustum",
       "crcs": "all",
-      "note": "the cloud frustum volume (what fades city lights, glows, glass and particles behind clouds) with the clouds' optical thickness (C16-C19), so they no longer shine through the mod's denser clouds (#28); stock while it's off"
+      "note": "the cloud frustum volume (what fades city lights, glows, glass and particles behind clouds) with the clouds' optical thickness (C16-C19), so they no longer shine through the mod's denser clouds (#28); stock while it's off; and the view march's untiled erosion noise (exactly stock with C0 = 0), so it holds the clouds on screen and not others"
     },
     {
       "entry": "ch_cloudLightMap",

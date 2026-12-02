@@ -1,5 +1,6 @@
 """Check the cloud frustum volume's patch (patch_dxil.patch_cloud_frustum): the frustum pass's density taps with the
-clouds' optical thickness (C16-C19), as the view march's (apply_cloud_optical), and exactly stock while it's off.
+clouds' optical thickness (C16-C19), as the view march's (apply_cloud_optical), and exactly stock while it's off;
+its erosion noise untiled as the view march's (apply_cloud_untile, test_cloud_lighting.check_untile).
 
     python tools/test_cloud_frustum.py
 
@@ -18,6 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import patch_dxil as P  # noqa: E402
 from test_medium_patch import Evaluator, F  # noqa: E402
+from test_cloud_lighting import check_untile  # noqa: E402
 
 DISASM = ROOT / "extracted" / "disasm" / "ch_volumetric_clouds_frustrum_pass1"
 N = 4096
@@ -121,6 +123,13 @@ def check(crc: str, stock: str, rng) -> list:
     dense = Evaluator(patched, cbs(ON[0]), dict(real))(out).astype(np.float64)
     if not dense.mean() < 0.5 * thin.mean():
         failures.append(f"{crc}: solid clouds let through {dense.mean():.3f} on average, stock {thin.mean():.3f}")
+    # the erosion noise untiled as in the view march (the clouds the volume holds are the ones on screen)
+    untile = []
+    worst = check_untile(stock, patched, untile)
+    failures += [f"{crc} {u}" for u in untile]
+    if len(P.find_noise_lookups(P.Ir(stock))) != 3:
+        failures.append(f"{crc}: {len(P.find_noise_lookups(P.Ir(stock)))} noise lookups (3 expected, one per tap)")
+    print(f"{crc}: untiling max error {worst:.2f} m")
     return failures
 
 
