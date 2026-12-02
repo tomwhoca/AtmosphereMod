@@ -301,6 +301,12 @@ export const TABS: TabSpec[] = [
         toRaw: (d) => 1 - 0.67 * d,
         format: (d) => (d <= 0.01 ? "the sim's" : d >= 0.99 ? "real" : `${Math.round(d * 100)} %`),
       },
+      plain("C45", "Soft cloud edges",
+            "A real cloud doesn't end in a hard wall: it thins out over its outer metres, so its rim looks "
+            + "soft.\nSets how deep into a cloud Solid clouds take to reach their full density. Lower values make "
+            + "edges harder, and they can look grainy; off makes clouds solid right to the edge. Higher values soften "
+            + "the rims and cost a little more performance.",
+            0, 500, 25, 0, { needs: "C16", format: (d) => (d <= 0 ? "off" : `${Math.round(d)} m`) }),
       plain("C19", "High-cloud thickness",
             "High clouds are made of ice crystals, so cirrus and thin sheets stay delicate and translucent, with "
             + "soft edges.\nToward 6,000 m the mod lets clouds return to the sim's translucent look, and this sets "
@@ -319,6 +325,14 @@ export const TABS: TabSpec[] = [
             + "Cloud types on, cumulus get the crispness of 1 anyway and layered clouds keep the sim's soft edges, "
             + "so only values above 1 make a difference.",
             0, 4, 0.25, 2, { needs: "C0" }),
+      {
+        kind: "switch", key: "C46", label: "Fix pixelated clouds issue", needs: "C0",
+        tip: "A cloud that comes into view in the distance is there all at once.\nThe sim works out one pixel in 16 "
+          + "of its clouds each frame and fills in the rest from earlier frames, which beyond a few kilometres it "
+          + "doesn't check against the fresh ones. So a distant cloud that appears from behind a nearer one, or as "
+          + "you leave a cloud, looks pixelated for a second or two. This checks them, as the sim does for nearer "
+          + "clouds. Off, the sim's own way.",
+      },
       percent("C23", "Cloud types",
               "Clouds come in kinds: dense, crisp cumulus heaps; lumpy stratocumulus decks; flat, grey stratus; "
               + "mid-level altocumulus patches; and veil-like altostratus. Each looks different up close.\nLets the "

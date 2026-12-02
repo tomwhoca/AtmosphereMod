@@ -111,6 +111,13 @@
       "note": "the full set, with the rare features (C36, the tilt view): shaders/full/, which the add-on runs while any is on"
     },
     {
+      "entry": "ph_volumetric_clouds_reproject",
+      "kind": "cloud_reproject",
+      "crcs": "all",
+      "developer_args": {"view": true},
+      "note": "the clouds' fill-in (one draw per slab): with graphics DebugCapture bit 8 (the add-on's C46, the default 1, with Mod Clouds on) the far slab's release to the unchecked history held off, so far clouds coming into view don't build up as a lattice of dots over 16 frames, and the history's colour clamped premultiplied; exactly stock without it. Developers' builds: bit 15 tints each pixel by the way it was filled"
+    },
+    {
       "entry": "ch_volumetric_clouds_frustrum_pass1",
       "kind": "cloud_frustum",
       "crcs": "all",

@@ -122,7 +122,10 @@ def literal(tok: str):
 class Evaluator:
     """Evaluates values of an IR text on demand (memoised), float32 arrays."""
 
-    def __init__(self, text: str, cbuffers: dict, seeds: dict, texture=None, buffer=None, sampler=None):
+    def __init__(self, text: str, cbuffers: dict, seeds: dict, texture=None, buffer=None, sampler=None,
+                 dxil_minmax: bool = False):
+        # dxil_minmax: FMin and FMax as DXIL has them, a NaN operand loses (else NaN wins, as numpy's)
+        self.minmax = (np.fmax, np.fmin) if dxil_minmax else (np.maximum, np.minimum)
         self.rhs = {}
         for line in text.splitlines():
             if m := re.match(r"^\s+(%[\w.]+) = (.*?)(\s+;.*)?$", line):
@@ -261,7 +264,7 @@ class Evaluator:
             if out.ndim and np.unique(out[~np.isnan(out)]).size > 1:
                 raise ValueError(f"{name}: WaveReadLaneFirst of a value that varies across lanes")
         elif m := re.match(r"call float @dx\.op\.binary\.f32\(i32 (35|36), float (\S+), float (\S+)\)", rhs):
-            out = (np.maximum if m[1] == "35" else np.minimum)(v(m[2]), v(m[3]))
+            out = (self.minmax[0] if m[1] == "35" else self.minmax[1])(v(m[2]), v(m[3]))
         elif m := re.match(r"call float @dx\.op\.tertiary\.f32\(i32 46, float (\S+), float (\S+), float (\S+)\)", rhs):
             out = v(m[1]) * v(m[2]) + v(m[3])
         elif m := re.match(r"call float @dx\.op\.dot3\.f32\(i32 55, " + ", ".join([r"float (\S+)"] * 6) + r"\)", rhs):
@@ -269,7 +272,8 @@ class Evaluator:
         elif m := re.match(r"fcmp(?: fast)? (\w+) float (\S+), (\S+)", rhs):
             a, b = v(m[2]), v(m[3])
             out = {"olt": a < b, "ole": a <= b, "ogt": a > b, "oge": a >= b, "oeq": a == b,
-                   "une": a != b, "ult": ~(a >= b), "ugt": ~(a <= b)}[m[1]]
+                   "une": a != b, "ult": ~(a >= b), "ugt": ~(a <= b),
+                   "uno": np.isnan(a) | np.isnan(b), "ord": ~(np.isnan(a) | np.isnan(b))}[m[1]]
         elif m := re.match(r"select i1 (\S+), float (\S+), float (\S+)", rhs):
             out = self.pick(m[1], m[2], m[3], v)
         elif (m := re.match(r"phi float \[ (\S+), (%mod\.[\w.]+\.go) \], \[ (\S+), %[\w.]+ \]$", rhs))                 and m[2] in self.branches:

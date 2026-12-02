@@ -287,6 +287,18 @@ static_assert(0x1300000 + 32 * 32 * 64 * 16 <= kFogFieldRegion && kFogFieldRegio
 constexpr uint32_t kFogFieldBit = 1u << 12;   // compute DebugCapture (FOG_FIELD_BIT)
 constexpr uint32_t kLampsOnBit = 1u << 10;    // compute DebugCapture (LAMPS_ON_BIT)
 constexpr uint32_t kOwnLightsBit = 1u << 14;  // graphics DebugCapture (OWN_LIGHTS_BIT)
+// The clouds' fill-in (patch_dxil.py CLOUD_FILL_BIT): C46 bit 1 (the default 1) with Mod Clouds on (C0 > 0),
+// ph_volumetric_clouds_reproject keeps far clouds clamped to the fresh samples, like near ones: MSFS lets last frame's
+// image through unchecked beyond a few km, so a far cloud coming into view builds up as a lattice of dots for 16
+// frames and more (2 Dec, captures 1270-1272); and it clamps premultiplied. 0 = MSFS's fill-in. Developers
+// (Developer=1): bit 4 tints each pixel by the way it was filled (CLOUD_FILL_VIEW_BIT: white the fresh sample, red
+// the upsample, green the clamped history, blue the released, magenta the fallback, yellow the history without an
+// upsample).
+constexpr uint32_t kCloudFillBit = 1u << 8;       // graphics DebugCapture (CLOUD_FILL_BIT)
+constexpr uint32_t kCloudFillViewBit = 1u << 15;  // graphics DebugCapture (CLOUD_FILL_VIEW_BIT)
+std::atomic<uint32_t> g_cloud_fill{kCloudFillBit};
+constexpr unsigned kCloudFillKey = 46;            // C46
+std::atomic<float> g_cloud_fill_setting{1.0f};    // C46 as set (the app's switch "Fix pixelated clouds issue")
 // The tracer and the airframe in their light (patch_dxil.py LAMP_SHADOW_*, shaders/src/lamp_shadows.hlsl): right after
 // ch_deferred_shadows, with MSFS's TLAS bound there, the add-on dispatches its own compute shader on the same root
 // signature, one group per lamp; it picks the lamps, probes the airframe about each and writes each lamp's shadow map
@@ -506,6 +518,7 @@ static_assert(cloud_constants::kTunables + cloud_constants::kCount <= kCloudAmbi
 // write it) solid to the edge.
 std::atomic<float> g_solid_edge{150.0f};
 constexpr uint32_t kSolidEdgeFloat = 162;
+constexpr unsigned kSolidEdgeKey = 45;  // C45
 static_assert(cloud_constants::kTunables + cloud_constants::kCount <= kSolidEdgeFloat &&
               kSolidEdgeFloat < cloud_constants::kCbufferBytes / 4 && kSolidEdgeFloat != kLampGlowFloat &&
               kSolidEdgeFloat != kLampBeamFloat && kSolidEdgeFloat != kLampTexFloat &&
@@ -601,6 +614,12 @@ std::atomic<bool> g_forward_fog_off{false};  // C35 < 0: no fog on the forward p
 // installer): the development hotkeys (hotkeys.h kDeveloperOnly), and the weather holding in a pause
 // (weather_feed.h), for measuring.
 bool g_developer = false;
+// C46's bits as the fill-in's graphics flags: 1 the fix (with Mod Clouds on, C0 > 0); 4 the view, developers' only.
+uint32_t cloud_fill_bits(float c46, float c0)
+{
+    const int v = c46 > 0.0f ? int(c46 + 0.5f) : 0;
+    return (v & 1 && c0 > 0.0f ? kCloudFillBit : 0) | (g_developer && (v & 4) ? kCloudFillViewBit : 0);
+}
 hotkeys::Keys g_hotkeys = hotkeys::defaults();
 hotkeys::Learner g_hotkey_learner;
 hotkeys::GlassFix g_glass_fix;
@@ -961,11 +980,12 @@ fs::path hotkeys_path()
     return g_data_dir / "hotkeys.ini";
 }
 
-// The tunables the add-on reads: T0..T16 (T14..T16 its own), R0..R13, C0..C37 (C36, C37 its own).
+// The tunables presets keep: T0..T16 (T14..T16 the add-on's own), R0..R13, C0..C37 (C36, C37 its own), C45 (soft
+// cloud edges) and C46 (the clouds' fill-in, the app's switch).
 bool known_tunable(char prefix, unsigned index)
 {
     return (prefix == 'T' && index < kTunableCount + 3) || (prefix == 'R' && index < kTunableCount) ||
-           (prefix == 'C' && index < kCloudTunableCount + 2);
+           (prefix == 'C' && (index < kCloudTunableCount + 2 || index == kSolidEdgeKey || index == kCloudFillKey));
 }
 
 // tunables.ini: lines of "<prefix><index> = <value>", T for the atmosphere,
@@ -1424,6 +1444,9 @@ void reload(device *dev)
     g_lamp_tex.store(std::clamp(load_tunable('C', 44, 0.7f), 0.0f, 2.0f), std::memory_order_relaxed);  // (the wisps)
     g_cloud_ambient.store(std::clamp(load_tunable('C', 43, 1.0f), 0.0f, 4.0f), std::memory_order_relaxed);  // (sky light)
     g_solid_edge.store(std::clamp(load_tunable('C', 45, 150.0f), 0.0f, 4000.0f), std::memory_order_relaxed);  // (edges)
+    g_cloud_fill_setting.store(load_tunable('C', 46, 1.0f), std::memory_order_relaxed);  // (the fill-in)
+    g_cloud_fill.store(cloud_fill_bits(load_tunable('C', 46, 1.0f), load_tunable('C', 0, 1.0f)),
+                       std::memory_order_relaxed);
     g_old_fog.store(load_tunable('C', 40, 0.0f) > 0.0f, std::memory_order_relaxed);     // (the earlier in-cloud fog)
     g_fog_field_off.store(load_tunable('C', 40, 0.0f) < 0.0f, std::memory_order_relaxed);  // (... or without its field)
     struct Job
@@ -1791,10 +1814,12 @@ void push_mod_args(command_list *cmd_list, const TrackedPipeline &info, const st
         // bits 10-12: the forward pass's blending, for its fog (forward_fog_mode);
         // bit 13: tint what it fogs (C35 > 0, developers; C35 < 0: the mode left
         // 0, no fog); bit 14: the aircraft lights in cloud (the merge's light);
+        // bits 8, 15: the clouds' fill-in (C46: far clouds clamped; developers: the view of its ways);
         // bits 16-31: the frame, as for compute (the fog record's age)
         if (can_capture)
             p.debug_capture |= 64 | (g_haze_rows.load(std::memory_order_relaxed) ? kHazeFieldBit : 0) |
                                (own_lights_active() ? kOwnLightsBit : 0) |
+                               g_cloud_fill.load(std::memory_order_relaxed) |
                                ((g_forward_fog_off.load(std::memory_order_relaxed) ? 0 : info.fog_mode) << 10) |
                                (g_fog_tint.load(std::memory_order_relaxed) ? 1u << 13 : 0) |
                                ((uint32_t(g_frame.load(std::memory_order_relaxed)) & 0xFFFF) << 16);
@@ -4270,7 +4295,10 @@ std::string settings_state(bool pending)
     }
     missing += "}";
     std::array<float, kTunableCount> ini, effective;
-    std::array<float, kCloudTunableCount + 1> cloud;  // (+ C36, the plane-cloud light, for its slider)
+    // (+ C36, the plane-cloud light, for its slider; C45, soft edges, for the app's reset; C46, the fill-in's
+    // switch; null between: not the app's)
+    std::array<float, kCloudFillKey + 1> cloud;
+    cloud.fill(std::numeric_limits<float>::quiet_NaN());
     float ozone_setting;
     {
         const std::shared_lock lock(g_mutex);
@@ -4280,6 +4308,8 @@ std::string settings_state(bool pending)
         ozone_setting = g_ozone_setting;
     }
     cloud[kCloudTunableCount] = g_cloud_plane_light.load(std::memory_order_relaxed);
+    cloud[kSolidEdgeKey] = g_solid_edge.load(std::memory_order_relaxed);
+    cloud[kCloudFillKey] = g_cloud_fill_setting.load(std::memory_order_relaxed);
     // (by index: T14, the ozone column, and T15, the haze field, which the app doesn't set but its performance
     // report lists when they differ from the defaults; T16, the haze strength)
     std::array<float, kTunableCount + 3> shown = {};
@@ -4291,6 +4321,11 @@ std::string settings_state(bool pending)
         std::string s = "[";
         for (const float v : values)
         {
+            if (!std::isfinite(v))
+            {
+                s += (s.size() > 1 ? ",null" : "null");
+                continue;
+            }
             char buf[32];
             if (rounded)
                 snprintf(buf, sizeof(buf), "%.3g", v);
@@ -4504,10 +4539,17 @@ bool sync_settings(bool reload_key, void *window, bool now_changed = false)
                 g_cloud_tunables[c.index] = c.value;
             else if (c.prefix == 'C' && c.index == 36)  // (the plane-cloud light, Sun-facing cloud sides)
                 g_cloud_plane_light.store(std::clamp(c.value, 0.0f, 1.0f), std::memory_order_relaxed);
+            else if (c.prefix == 'C' && c.index == kSolidEdgeKey)  // (soft cloud edges: the app's reset)
+                g_solid_edge.store(std::clamp(c.value, 0.0f, 4000.0f), std::memory_order_relaxed);
+            else if (c.prefix == 'C' && c.index == kCloudFillKey)  // (the clouds' fill-in, Fix pixelated clouds issue)
+                g_cloud_fill_setting.store(c.value, std::memory_order_relaxed);
             else
                 continue;
             unsaved.push_back(c);
         }
+        // (the fill-in's flags: C46, and C0 as Mod Clouds)
+        g_cloud_fill.store(cloud_fill_bits(g_cloud_fill_setting.load(std::memory_order_relaxed), g_cloud_tunables[0]),
+                           std::memory_order_relaxed);
         last_change = now;
     }
     const bool preset = requests.save_preset || requests.load_preset || requests.delete_preset ||
@@ -4927,6 +4969,9 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
     g_lamp_tex.store(std::clamp(load_tunable('C', 44, 0.7f), 0.0f, 2.0f), std::memory_order_relaxed);  // (the wisps)
     g_cloud_ambient.store(std::clamp(load_tunable('C', 43, 1.0f), 0.0f, 4.0f), std::memory_order_relaxed);  // (sky light)
     g_solid_edge.store(std::clamp(load_tunable('C', 45, 150.0f), 0.0f, 4000.0f), std::memory_order_relaxed);  // (edges)
+    g_cloud_fill_setting.store(load_tunable('C', 46, 1.0f), std::memory_order_relaxed);  // (the fill-in)
+    g_cloud_fill.store(cloud_fill_bits(load_tunable('C', 46, 1.0f), load_tunable('C', 0, 1.0f)),
+                       std::memory_order_relaxed);
     g_old_fog.store(load_tunable('C', 40, 0.0f) > 0.0f, std::memory_order_relaxed);     // (the earlier in-cloud fog)
     g_fog_field_off.store(load_tunable('C', 40, 0.0f) < 0.0f, std::memory_order_relaxed);  // (... or without its field)
     g_effective_tunables = g_tunables;

@@ -8992,6 +8992,261 @@ def patch_cloud_frustum(text: str) -> tuple[str, str]:
     return finish(ir, cloud=True), f"cloud frustum: optical thickness at {len(taps)} density taps; {untile}"
 
 
+# ---- The clouds' fill-in (2 Dec). ch_volumetric_clouds_render marches one pixel of each 4 x 4 block a frame (the
+# interleaved variant); ph_volumetric_clouds_reproject (one draw per slab, near and far of 3 km) writes that pixel's
+# raw sample and fills the other 15 with last frame's image moved with the camera, clamped to the 4 nearest fresh
+# samples. But in the far slab, beyond ~1-10 km while the view moves under ~10-100 px a frame, MSFS releases the
+# clamp: it blends back to the raw history, so a far pixel changes only on the frame it is its block's fresh sample.
+# A cloud that comes into view there (from behind a nearer one, or as the aircraft leaves a cloud) builds up one
+# pixel per block a frame: a lattice every 4 render pixels (6 screen pixels at 1712 x 960 to 2560 x 1440) for 16
+# frames and more, held longer by frame generation (captures 1270-1272; the developers' view below showed the
+# lattice only where released). With CLOUD_FILL_BIT the release is held off, far clouds clamped like near ones (the
+# user, 2 Dec: the lattice gone). The same bit clamps premultiplied: MSFS clamps colour and opacity apart (each
+# tap's colour / alpha and its alpha, the history's likewise, then alpha times colour), and where thin bright edges
+# meet dense darker parts that lands on (brightest colour, highest alpha), brighter than any sample; premultiplied,
+# the history stays within the samples' own range (no visible change on its own).
+CLOUD_FILL_BIT = 1 << 8  # graphics DebugCapture: the far release held off, the clamp premultiplied (the add-on's C46)
+# Developers: which of MSFS's 5 ways filled each pixel, at the colour's last phi: the fresh sample (0); the 4 taps'
+# depth-aware upsample where the history is rejected (1: off screen, behind the camera, its depth unlike the
+# scene's); the history clamped to the taps' box (2), in the far slab released toward the raw history (3: half or
+# more, only without CLOUD_FILL_BIT); a fallback where neither holds (4: the sky's colour, a discard); where the
+# upsample has no tap at the scene's depth, the raw history (5; near: the upsample of the farthest taps).
+CLOUD_FILL_VIEW_BIT = 1 << 15   # graphics DebugCapture: each pixel tinted by the way it was filled (C46 & 4)
+FILL_VIEW_TINTS = {0: (1.0, 1.0, 1.0), 1: (1.0, 0.3, 0.3), 2: (0.3, 1.0, 0.3), 3: (0.3, 0.3, 1.0),
+                   4: (1.0, 0.3, 1.0), 5: (1.0, 1.0, 0.3)}  # white, red, green, blue, magenta, yellow
+NAN_F32 = "0x7FFFFFFFE0000000"  # MSFS's mark for a tap left out of the box (FMin and FMax pass over NaN)
+
+
+def dx_binary(ir: Ir, n: str):
+    """(op, a, b) of n = call float @dx.op.binary.f32(i32 op, float a, float b), else None."""
+    if n not in ir.defs:
+        return None
+    m = re.match(r"\s+\S+ = call float @dx\.op\.binary\.f32\(i32 (\d+), float (\S+), float (\S+)\)",
+                 ir.lines[ir.defs[n]])
+    return (int(m[1]), m[2], m[3]) if m else None
+
+
+def phi_incoming(ir: Ir, n: str) -> list:
+    """[(value, block)] of n = phi float ..., else []."""
+    if n not in ir.defs:
+        return []
+    m = re.match(r"\s+\S+ = phi float (.*)$", ir.lines[ir.defs[n]])
+    return re.findall(r"\[ (\S+), (%[\w.]+) \]", m[1]) if m else []
+
+
+def binary_leaves(ir: Ir, n: str, op: int) -> list:
+    """The leaves of a tree of dx.op.binary op (35 FMax, 36 FMin) rooted at n."""
+    b = dx_binary(ir, n)
+    return binary_leaves(ir, b[1], op) + binary_leaves(ir, b[2], op) if b and b[0] == op else [n]
+
+
+def clamp_parts(ir: Ir, n: str) -> list:
+    """n = FMin(FMax(h, lo), hi): [(h, lo, hi)] (either operand order)."""
+    b = dx_binary(ir, n)
+    out = []
+    if b and b[0] == 36:
+        for inner, hi in ((b[1], b[2]), (b[2], b[1])):
+            c = dx_binary(ir, inner)
+            if c and c[0] == 35:
+                out += [(h, lo, hi) for h, lo in ((c[1], c[2]), (c[2], c[1]))]
+    return out
+
+
+def unpremultiplied(ir: Ir, n: str):
+    """n = phi [x / a], [x] (and [NaN] for a tap left out): (x, whether a NaN comes in), else None."""
+    vals = [v for v, _ in phi_incoming(ir, n)]
+    divs = [v for v in vals if v in ir.binops and ir.binops[v][0] == "fdiv"]
+    if len(divs) != 1:
+        return None
+    x = ir.binops[divs[0]][1]
+    rest = [v for v in vals if v != divs[0]]
+    if not rest or any(v not in (x, NAN_F32) for v in rest):
+        return None
+    return x, NAN_F32 in rest
+
+
+def find_reproject_clamps(ir: Ir) -> list:
+    """ph_volumetric_clouds_reproject's history clamp, per colour channel in IR order: {"out": alpha times the
+    clamped colour, "clamped", "alpha" (the clamped alpha), "history" (the history's premultiplied colour),
+    "taps" (the box's unpremultiplied phis, NaN when left out), "values" (their premultiplied colours)}."""
+    found = []
+    for name, (kind, a, b) in ir.binops.items():
+        if kind != "fmul":
+            continue
+        for c, alpha in ((a, b), (b, a)):
+            for h, lo, hi in clamp_parts(ir, c):
+                u = unpremultiplied(ir, h)
+                if not u or u[1]:
+                    continue
+                taps = binary_leaves(ir, lo, 36)
+                if sorted(taps) != sorted(binary_leaves(ir, hi, 35)):
+                    continue
+                tu = [unpremultiplied(ir, t) for t in taps]
+                if not all(t and t[1] for t in tu):
+                    continue
+                found.append({"out": name, "clamped": c, "alpha": alpha, "history": u[0], "taps": taps,
+                              "values": [t[0] for t in tu]})
+    found.sort(key=lambda f: ir.defs[f["out"]])
+    need(len(found) == 3, f"{len(found)} clamped history colours (3 expected)")
+    need(len({f["alpha"] for f in found}) == 1, "the colours' alphas differ")
+    need(clamp_parts(ir, found[0]["alpha"]), "the alpha isn't clamped")
+    need(len({len(f["taps"]) for f in found}) == 1 and len(found[0]["taps"]) == 4, "not 4 taps per channel")
+    return found
+
+
+def depends_on(ir: Ir, value: str, target: str, depth: int = 10) -> bool:
+    """Whether value is computed from target (binops, FMad, unaries, FMin/FMax, phis; up to depth steps)."""
+    if value == target:
+        return True
+    if depth == 0 or value not in ir.defs:
+        return False
+    if value in ir.binops:
+        ops = ir.binops[value][1:]
+    elif value in ir.fmad:
+        ops = ir.fmad[value]
+    elif value in ir.unary:
+        ops = [ir.unary[value][1]]
+    elif b := dx_binary(ir, value):
+        ops = b[1:]
+    else:
+        ops = [v for v, _ in phi_incoming(ir, value)]
+    return any(o.startswith("%") and depends_on(ir, o, target, depth - 1) for o in ops)
+
+
+def release_weight(ir: Ir, v: str):
+    """w if v = fadd(fmul(w, fsub(raw, x)), x) (the far slab's release toward the raw history), else None."""
+    if v not in ir.binops or ir.binops[v][0] != "fadd":
+        return None
+    a, b = ir.binops[v][1:]
+    for m, x in ((a, b), (b, a)):
+        if m in ir.binops and ir.binops[m][0] == "fmul":
+            c, d = ir.binops[m][1:]
+            for w, s in ((c, d), (d, c)):
+                if s in ir.binops and ir.binops[s][0] == "fsub" and ir.binops[s][2] == x:
+                    return w
+    return None
+
+
+def fill_ways(ir: Ir, clamps: list):
+    """The colour's last phis (r, g, b, a: the values output 0 stores), the lines storing r, g, b, and per incoming
+    block its way (above CLOUD_FILL_VIEW_BIT; 2 for the clamp's, which the caller makes 2 or 3)."""
+    stores = {}
+    for i, line in enumerate(ir.lines):
+        if m := re.search(r"storeOutput\.f32\(i32 5, i32 0, i32 0, i8 (\d), float (%[\w.]+)\)", line):
+            stores.setdefault(int(m[1]), []).append((i, m[2]))
+    need(sorted(stores) == [0, 1, 2, 3] and all(len(s) == 1 for s in stores.values()),
+         "output 0 isn't stored once per component")
+    phis = [stores[k][0][1] for k in range(4)]
+    incoming = [phi_incoming(ir, q) for q in phis]
+    need(all(len(x) == 5 for x in incoming), "the colour's last phis don't have 5 ways")
+    blocks = [b for _, b in incoming[0]]
+    need(all([b for _, b in x] == blocks for x in incoming), "the colour's last phis differ in their blocks")
+    ways, upsample = {}, False
+    for value, b in incoming[0]:
+        if depends_on(ir, value, clamps[0]["out"]):
+            ways[b] = 2
+        elif value in ir.resret:  # (a sample's component)
+            ways[b] = 0
+        elif value == clamps[0]["history"]:
+            ways[b] = 5
+        elif phi_incoming(ir, value):
+            ways[b], upsample = (5, True) if upsample else (1, True)
+        else:
+            ways[b] = 4
+    counts = [list(ways.values()).count(k) for k in range(6)]
+    need(counts[:5] == [1, 1, 1, 0, 1] and counts[5] == 1, f"the 5 ways aren't told apart: {ways}")
+    clamp_block = next(b for b, k in ways.items() if k == 2)
+    values = [dict((b, v) for v, b in x)[clamp_block] for x in incoming[:3]]
+    need(all(depends_on(ir, v, c["out"]) for v, c in zip(values, clamps)), "the clamp's way isn't each channel's")
+    return phis, [stores[k][0][0] for k in range(3)], ways, clamp_block, values
+
+
+def patch_cloud_reproject(text: str, view: bool = False) -> tuple[str, str]:
+    """ph_volumetric_clouds_reproject: with graphics DebugCapture CLOUD_FILL_BIT, the far slab's release to the raw
+    history held off (its weight 0: the clamped history, as in the near slab), and the history's colour clamped
+    premultiplied, to the premultiplied colours of the box's taps (those MSFS leaves in: its NaN marks kept), the
+    alpha clamped as MSFS does; exactly stock without the bit. The fresh pixel's raw sample, the reprojection and the
+    rejection are MSFS's (notes above CLOUD_FILL_BIT). Developers' builds (view, the manifest's developer_args): with
+    CLOUD_FILL_VIEW_BIT each pixel's colour tinted by the way MSFS filled it (FILL_VIEW_TINTS)."""
+    ir = Ir(text)
+    clamps = find_reproject_clamps(ir)
+    em = Emitter("rp.")
+    flags = em.new(f"bitcast float {em.ext(em.load('%mod.ah', 0), 0)} to i32")
+    on = em.new(f"icmp ne i32 {em.new(f'and i32 {flags}, {CLOUD_FILL_BIT}')}, 0")
+    picks = []
+    for k, c in enumerate(clamps):
+        p = []
+        for phi, x in zip(c["taps"], c["values"]):
+            # (a NaN mark stays one: the tap stays out of the box; not fast, so that the test survives)
+            out = em.new(f"fcmp uno float {phi}, 0.000000e+00")
+            p.append(em.select(out, phi, x))
+        lo, hi = p[0], p[0]
+        for q in p[1:]:
+            lo, hi = em.min(lo, q), em.max(hi, q)
+        picks.append(em.min(em.max(c["history"], lo), hi))
+    at = max(ir.defs[c["out"]] for c in clamps)
+    for c in clamps:
+        need(all(u > at for u in ir.users(c["out"])), f"{c['out']} is used before the clamp's last channel")
+    for k, c in enumerate(clamps):
+        j = ir.defs[c["out"]]
+        ir.lines[j] = ir.lines[j].replace(f"  {c['out']} = ", f"  %mod.rp.stock{k} = ", 1)
+    ir.lines[at + 1:at + 1] = em.lines + [
+        f"  {c['out']} = select i1 {on}, float {picks[k]}, float %mod.rp.stock{k}" for k, c in enumerate(clamps)]
+    ir.reindex()
+
+    # the far slab's release, held off with CLOUD_FILL_BIT; the clamp's way 2, or 3 where released half or more
+    _, _, _, clamp_block, values = fill_ways(ir, clamps)
+    weights = {release_weight(ir, v) for v in values}
+    need(len(weights) == 1, f"the colours' releases differ: {weights}")
+    w = weights.pop()
+    way = "2"
+    if w:
+        j = ir.defs[w]
+        need(block_of(ir, j) == clamp_block, "the release isn't in the clamp's last block")
+        eh = Emitter("rh.")
+        hflags = eh.new(f"bitcast float {eh.ext(eh.load('%mod.ah', 0), 0)} to i32")
+        hold = eh.new(f"icmp ne i32 {eh.new(f'and i32 {hflags}, {CLOUD_FILL_BIT}')}, 0")
+        ir.lines[j] = ir.lines[j].replace(f"  {w} = ", "  %mod.rp.w0 = ", 1)
+        ir.lines[j + 1:j + 1] = eh.lines + [f"  {w} = select i1 {hold}, float 0.000000e+00, float %mod.rp.w0"] + (
+            [f"  %mod.rp.half = fcmp fast ogt float {w}, 5.000000e-01",
+             "  %mod.rp.way = select i1 %mod.rp.half, i32 3, i32 2"] if view else [])
+        way = "%mod.rp.way"
+        ir.reindex()
+    summary = "clouds' fill-in (CLOUD_FILL_BIT): " + ("the far slab's release held off, " if w else "") + \
+        "the history's colour clamped premultiplied"
+    if not view:
+        return finish(ir), summary
+
+    # the view: each pixel's colour tinted by its way (output 0's r, g, b; alpha and depth as they are)
+    phis, store_lines, ways, _, _ = fill_ways(ir, clamps)
+    last_phi = max(ir.defs[q] for q in phis)
+    need(" = phi " not in ir.lines[last_phi + 1], "the colour's last block has more phis after its colour")
+    code = "%mod.rv.way"
+    phi_line = f"  {code} = phi i32 " + ", ".join(f"[ {way if v == 2 else v}, {b} ]" for b, v in ways.items())
+    ev = Emitter("rv.")
+    vflags = ev.new(f"bitcast float {ev.ext(ev.load('%mod.ah', 0), 0)} to i32")
+    view = ev.new(f"icmp ne i32 {ev.new(f'and i32 {vflags}, {CLOUD_FILL_VIEW_BIT}')}, 0")
+    is_way = {k: ev.new(f"icmp eq i32 {code}, {k}") for k in FILL_VIEW_TINTS}
+    tinted = []
+    for ch in range(3):
+        full = [k for k, t in FILL_VIEW_TINTS.items() if t[ch] == 1.0]
+        dim = {t[ch] for t in FILL_VIEW_TINTS.values() if t[ch] != 1.0}
+        need(len(dim) == 1, "the view's tints aren't one dim value per channel")
+        any_full = is_way[full[0]]
+        for k in full[1:]:
+            any_full = ev.new(f"or i1 {any_full}, {is_way[k]}")
+        t = ev.select(any_full, 1.0, dim.pop())
+        tinted.append(ev.mul(phis[ch], ev.select(view, t, 1.0)))
+    for ch, i in enumerate(store_lines):
+        ir.lines[i] = ir.lines[i].replace(f"float {phis[ch]})", f"float {tinted[ch]})")
+    first = min(store_lines)
+    need(first > last_phi and block_of(ir, first) == block_of(ir, last_phi), "the colour's stores aren't in its block")
+    ir.lines[first:first] = ev.lines
+    ir.lines[last_phi + 1:last_phi + 1] = [phi_line]
+    ir.reindex()
+    return finish(ir), summary + "; a view of the ways (CLOUD_FILL_VIEW_BIT)"
+
+
 # ---- Moonlit clouds (2026-11-22). MSFS lights its clouds by the moon (Light c2 its direction, c3 its illuminance,
 # the moon's extinction map) through the sky visibility above each sample alone: the light volume's .g, which scales
 # the ambient too. Nothing is computed toward the moon. ch_cloudLightMap marches along c0 only, and at night that
@@ -11048,6 +11303,7 @@ PATCHES = {"medium": patch_medium, "cloud_ap": patch_cloud_ap, "clouds": patch_c
            "shadow_capture": patch_shadow_capture, "output_capture": patch_output_capture,
            "cloud_gen_capture": patch_cloud_gen_capture, "forward_fog": patch_forward_fog,
            "fog_scale": patch_fog_scale, "cloud_frustum": patch_cloud_frustum,
+           "cloud_reproject": patch_cloud_reproject,
            "cloud_light_map": patch_cloud_light_map, "light_list": patch_light_list,
            "beam_own": patch_beam_own}
 PARALLEL_MIN_JOBS = 64  # fewer variants are patched in this process

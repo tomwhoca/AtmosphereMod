@@ -411,6 +411,13 @@ What it can do, inside MSFS's own cloud renderer:
   - with them on, it is traced from the sim's ray-tracing scene;
   - its edges soften with distance, as the sun's disc blurs them.
 - **Crisper cloud edges** (`C8`, off by default).
+- **Fix pixelated clouds issue** (`C46`, on by default):
+  - MSFS works out one pixel in 16 of its clouds each frame and fills in the
+    rest from earlier frames. Beyond a few kilometres it doesn't check those
+    against the fresh pixels.
+  - So a cloud that comes into view in the distance, from behind a nearer
+    cloud or as you leave one, looks pixelated for a second or two.
+  - The mod checks them, as MSFS does for nearer clouds.
 - **Sun-facing cloud sides** (`C36`, off by default). Light on the sides of
   clouds that face the sun, worked out as real, thick cloud reflects it:
   - it fades out where another cloud shades the spot;
@@ -875,6 +882,7 @@ ones you're most likely to touch:
 | `C37` | varied cloud tops: 2 = by rising air (default), 1 = rounded tops only, 0 = the sim's |
 | `C16`, `C17` | cloud thickness (0 = the sim's) and how solid the bases are |
 | `C45` | soft cloud edges: the depth (m) over which a cloud gets solid, 0 = solid to the edge |
+| `C46` | fix pixelated clouds issue: distant clouds as they come into view (1 = on, 0 = the sim's) |
 | `C33`, `C34` | visibility inside clouds, around your aircraft (m; 0 = the sim's), and its structure |
 | `C19` | thickness of high, icy clouds (cirrus) |
 | `C20`, `C21` | METAR anchoring: strength (0 = off) and each station's radius (km) |
