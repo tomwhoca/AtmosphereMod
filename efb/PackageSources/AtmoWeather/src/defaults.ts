@@ -34,6 +34,7 @@ export const DEFAULTS: Readonly<Record<string, number>> = {
   C12: 0.4,
   C16: 0.5,
   C17: 0.33,
+  C45: 150,
   C18: 0,
   C19: 1.5,
   C20: 1,

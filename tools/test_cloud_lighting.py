@@ -110,6 +110,11 @@ SETS = [
 ]
 
 
+# C45: solid edges (SOLID_EDGE_FLOAT), over the first sets with optical thickness: a width longer than most steps,
+# one shorter (the step's then), and off (0, below 0)
+SOLID_EDGES = (150.0, 40.0, 0.0, -10.0)
+
+
 def near_set(c0=1.0, c16=0.0, c17=0.0, c18=0.0, c19=0.0, c33=40.0, c34=0.0):
     c = [0.0] * 35
     c[0], c[1], c[16], c[17], c[18], c[19], c[33], c[34] = c0, 0.9, c16, c17, c18, c19, c33, c34
@@ -941,9 +946,10 @@ def check(crc: str, stock: str) -> list[str]:
     # settings below check its value
     if detail and "  br i1 %mod.fo.on, label %mod.fo.go, " not in patched:
         failures.append("detail: the finer octave's lookup isn't behind C30")
-    for c in SETS:
+    solid_sets = [c for c in SETS if len(c) > 17 and c[16] > 0 and c[0] > 0][:2]
+    for c, edge in [(c, None) for c in SETS] + [(c, e) for c in solid_sets for e in SOLID_EDGES]:
         c = tuple(c) + (0.0,) * (P.CLOUD_TUNABLES_SIZE // 4 - len(c))
-        cloud = P.cloud_cbuffer(c)
+        cloud = P.cloud_cbuffer(c, solid_edge=edge)
         cbs = {"b1 space50": cloud, "b0 space50": np.zeros((4, 4))}
         seeds = {ms["s"]: s, **rain, opt["sigma"]: sigma, opt["height"]: height, **dseeds, step_name: step,
                  **inside_seeds}
@@ -973,7 +979,7 @@ def check(crc: str, stock: str) -> list[str]:
         spread = clamp(c[11], 0.01, 0.5) if c[11] > 0 else 0.15
         gamma = np.sqrt(2 * np.maximum(1 + c64, 0))
         channels = [0, 1, 2] if len(ms["adds"]) == 3 else [1]
-        tag = f"C={c}"
+        tag = f"C={c}" + (f" C45={edge}" if edge is not None else "")
 
         # forward lobe
         for name, cosname, forward, g_fwd, g_back in blends:
@@ -1065,7 +1071,12 @@ def check(crc: str, stock: str) -> list[str]:
             ice = (clamp(c[19], 0.0, 20.0) if c[19] > 0 else 1.0) * s64
             h_ice = c[18] if c[18] > 0 else P.OPTICAL_ICE_DEFAULT_M
             wi = np.clip((h64 - h_ice + P.OPTICAL_ICE_BLEND_M) / P.OPTICAL_ICE_BLEND_M, 0, 1)
-            ref = ramp_v.astype(np.float64) * np.minimum(liquid + wi * (ice - liquid), cap)
+            solid = np.minimum(liquid + wi * (ice - liquid), cap)
+            if edge is not None and edge > 0:
+                # (solid edges: from the sim's sigma at the surface to sigma' at max(C45, step) in)
+                xw = np.clip(depth.astype(np.float64) / np.maximum(edge, step.astype(np.float64)), 0, 1)
+                solid = s64 + xw * xw * (3 - 2 * xw) * (solid - s64)
+            ref = ramp_v.astype(np.float64) * solid
             # relative to 1e-5/m at least (products near a cloud's edge are ~0), and to the liquid
             # term's float32 resolution: the ice blend is a lerp, so near the ice side its error
             # is that of the (much larger) liquid value

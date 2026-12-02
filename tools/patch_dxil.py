@@ -518,10 +518,10 @@ def eval_cloud_constants(c) -> dict:
     return env
 
 
-def cloud_cbuffer(c, ambient=None):
+def cloud_cbuffer(c, ambient=None, solid_edge=None):
     """The cloud cbuffer (b1 space50) as the add-on writes it for the tunables c: C0..C35, then the constants
     (CLOUD_CONSTANTS), as rows of 4 (a numpy array, for the tests' evaluator); with ambient (C43), 1 - C43 at
-    AMBIENT_FLOAT (else 0, as an add-on that doesn't write it)."""
+    AMBIENT_FLOAT, with solid_edge (C45) that at SOLID_EDGE_FLOAT (else 0, as an add-on that doesn't write them)."""
     import numpy as np
     out = np.zeros((CLOUD_PARAMS_SIZE // 16, 4))
     flat = out.reshape(-1)
@@ -531,6 +531,8 @@ def cloud_cbuffer(c, ambient=None):
         flat[CLOUD_TUNABLES_SIZE // 4 + k] = env[name]
     if ambient is not None:
         flat[AMBIENT_FLOAT] = 1.0 - ambient
+    if solid_edge is not None:
+        flat[SOLID_EDGE_FLOAT] = solid_edge
     return out
 
 
@@ -2126,6 +2128,14 @@ def apply_cloud_phase(ir: Ir) -> str:
 # writes 1 - C43 into CloudParams float AMBIENT_FLOAT, a row after the cloud constants, so 0 (an add-on without it)
 # reads as stock, and so does Mod Clouds off.
 AMBIENT_FLOAT = 160
+# Solid edges (2 Dec; the user, captures 1253-1254 at Solid clouds the sim's and 2: grainy cloud edges at 2, "make
+# clouds solid except for their edges"). The solid extinction (C16, C17: (sigma / 0.01)^(1/3) lifts thin cloud the
+# most) turns the whole of MSFS's soft edge ramp opaque, so the erosion noise along the rim becomes hard detail that
+# the jittered march samples into grain, where the sim's thin edge blends it. apply_cloud_optical fades the solid
+# extinction in from the surface over C45 depth units (MSFS's depth into the cloud, about metres: the clouds of
+# capture 1254 reach 220 at the median, 470 at the 90th percentile), at least a march step as MSFS's own ramp. The
+# add-on writes C45 into CloudParams float SOLID_EDGE_FLOAT; 0 (off, or an add-on without it): solid to the edge.
+SOLID_EDGE_FLOAT = 162
 FOUR_THIRDS = "0x3FF5555560000000"
 AMBIENT_MUL = re.compile(rf"^\s+({V}) = fmul fast float ({V}), {FOUR_THIRDS}(\s+;.*)?$")
 
@@ -3073,6 +3083,10 @@ def apply_cloud_optical(ir: Ir, front: str | None = None, frame: dict | None = N
     visible surface gets more solid without darkening the cloud. At most
     OPTICAL_STEP_TAU per march step (sigma' <= tau / step).
 
+    Solid edges (SOLID_EDGE_FLOAT, C45 > 0): sigma' only inside, from the sim's sigma at the cloud's surface
+    to it at C45 depth units in (the depth: MSFS's, which its own edge ramp uses), or a march step where that's
+    longer: sigma + smoothstep(0, max(C45, step), depth) (sigma' - sigma).
+
     In-cloud fog (C33, independent of C16). MSFS's clouds are so thin inside
     (hundreds of metres to kilometres of visibility, real ones 20-150 m) that
     the aircraft never fades into them, although the march does include the
@@ -3151,7 +3165,21 @@ def apply_cloud_optical(ir: Ir, front: str | None = None, frame: dict | None = N
         "  %mod.op.m = call float @dx.op.tertiary.f32(i32 46, float %mod.op.d, float %mod.op.iw, float %mod.op.w)",
         f"  %mod.op.cap = fdiv fast float {f32(OPTICAL_STEP_TAU)}, {step}",
         "  %mod.op.mc = call float @dx.op.binary.f32(i32 36, float %mod.op.m, float %mod.op.cap)",
-        f"  %mod.op.s = select i1 %mod.cooff, float {sigma}, float %mod.op.mc",
+        # solid edges (SOLID_EDGE_FLOAT, C45): from the sim's extinction at the surface to the solid one at the width
+        # in, at least a march step; the whole cloud solid without it (0)
+        f"  %mod.se.f = extractvalue %dx.types.CBufRet.f32 %mod.cr{SOLID_EDGE_FLOAT // 4}, {SOLID_EDGE_FLOAT % 4}",
+        f"  %mod.se.wd = call float @dx.op.binary.f32(i32 35, float %mod.se.f, float {step})",
+        f"  %mod.se.x0 = fdiv fast float {depth}, %mod.se.wd",
+        "  %mod.se.x = call float @dx.op.unary.f32(i32 7, float %mod.se.x0)",
+        "  %mod.se.x3 = call float @dx.op.tertiary.f32(i32 46, float %mod.se.x, float -2.000000e+00, "
+        "float 3.000000e+00)",
+        "  %mod.se.xx = fmul fast float %mod.se.x, %mod.se.x",
+        "  %mod.se.ss = fmul fast float %mod.se.xx, %mod.se.x3",
+        "  %mod.se.on = fcmp fast ogt float %mod.se.f, 0.000000e+00",
+        "  %mod.se.w = select i1 %mod.se.on, float %mod.se.ss, float 1.000000e+00",
+        f"  %mod.se.d = fsub fast float %mod.op.mc, {sigma}",
+        f"  %mod.se.b = call float @dx.op.tertiary.f32(i32 46, float %mod.se.d, float %mod.se.w, float {sigma})",
+        f"  %mod.op.s = select i1 %mod.cooff, float {sigma}, float %mod.se.b",
         # the in-cloud fog around the camera (C33)
         f"  %mod.nf.r = fmul fast float {sigma}, {f32(1.0 / OPTICAL_REF)}",
         "  %mod.nf.l = call float @dx.op.unary.f32(i32 23, float %mod.nf.r)",
@@ -8921,7 +8949,7 @@ def patch_cloud_frustum(text: str) -> tuple[str, str]:
     the boundary ramp, rain added unchanged) becomes 10 sigma'(0.1 c, h), sigma' the view march's mapping with
     the tap's altitude h, without its cap per step (OPTICAL_STEP_TAU: the view march's against its jittered surface,
     which would let a dense far slice through e^-6 where stock lets through nothing). Not in it, the view march's
-    alone: the cloud types (C23-C27), crisper edges (C8), the in-cloud fog (C33, C34)."""
+    alone: the cloud types (C23-C27), crisper edges (C8), solid edges (C45), the in-cloud fog (C33, C34)."""
     ir = Ir(text)
     taps = frustum_taps(ir)
     need(len(taps) == 3, f"{len(taps)} density taps (3 expected)")
@@ -11175,6 +11203,8 @@ assert CLOUD_TUNABLES_SIZE // 4 + len(CLOUD_CONSTANTS) <= min(LAMP_BEAM_FLOAT, L
 assert max(LAMP_BEAM_FLOAT, LAMP_GLOW_FLOAT) < CLOUD_PARAMS_SIZE // 4 and LAMP_BEAM_FLOAT != LAMP_GLOW_FLOAT
 assert CLOUD_TUNABLES_SIZE // 4 + len(CLOUD_CONSTANTS) <= AMBIENT_FLOAT < CLOUD_PARAMS_SIZE // 4
 assert AMBIENT_FLOAT not in (LAMP_BEAM_FLOAT, LAMP_GLOW_FLOAT)
+assert SOLID_EDGE_FLOAT not in (LAMP_BEAM_FLOAT, LAMP_GLOW_FLOAT, LAMP_TEX_FLOAT, AMBIENT_FLOAT)
+assert CLOUD_TUNABLES_SIZE // 4 + len(CLOUD_CONSTANTS) <= SOLID_EDGE_FLOAT < CLOUD_PARAMS_SIZE // 4
 assert LAMP_TEX_FLOAT not in (LAMP_BEAM_FLOAT, LAMP_GLOW_FLOAT, AMBIENT_FLOAT) and LAMP_TEX_FLOAT < CLOUD_PARAMS_SIZE // 4
 assert CLOUD_TUNABLES_SIZE // 4 + len(CLOUD_CONSTANTS) <= LAMP_TEX_FLOAT
 assert CLOUD_PARAMS_SIZE % 16 == 0 and CLOUD_PARAMS_SIZE <= CLOUD_SETTINGS_SLOT_BYTES

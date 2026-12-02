@@ -500,6 +500,16 @@ static_assert(kLampTexFloat > kCloudAmbientFloat && kLampTexFloat < cloud_consta
 static_assert(cloud_constants::kTunables + cloud_constants::kCount <= kCloudAmbientFloat &&
               kCloudAmbientFloat < cloud_constants::kCbufferBytes / 4 && kCloudAmbientFloat != kLampGlowFloat &&
               kCloudAmbientFloat != kLampBeamFloat);
+// Solid edges (patch_dxil.py SOLID_EDGE_FLOAT): C45, the depth (MSFS's units, about metres) over which Solid clouds
+// fade in from a cloud's surface, at least a march step; 0 = solid to the edge; 150 by default (2 Dec: no grain at
+// the rims, about 9% on the cloud pass). CloudParams float kSolidEdgeFloat, its default 0 (an add-on that doesn't
+// write it) solid to the edge.
+std::atomic<float> g_solid_edge{150.0f};
+constexpr uint32_t kSolidEdgeFloat = 162;
+static_assert(cloud_constants::kTunables + cloud_constants::kCount <= kSolidEdgeFloat &&
+              kSolidEdgeFloat < cloud_constants::kCbufferBytes / 4 && kSolidEdgeFloat != kLampGlowFloat &&
+              kSolidEdgeFloat != kLampBeamFloat && kSolidEdgeFloat != kLampTexFloat &&
+              kSolidEdgeFloat != kCloudAmbientFloat);
 // The shadow maps' tracer (lamp_shadows.cso, or lamp_shadows_space<n>.cso for another register space), read at init
 // and on reload; a pipeline of it per ch_deferred_shadows pipeline (TrackedPipeline::lamp_shadows).
 std::vector<uint8_t> g_lamp_shadow_code;  // guarded by g_mutex
@@ -646,6 +656,7 @@ float g_cloud_settings_beam = 0.0f;  // (kLampBeamFloat's C41 as last written)
 float g_cloud_settings_glow = 0.0f;  // (kLampGlowFloat's C42 as last written)
 float g_cloud_settings_tex = 0.0f;   // (kLampTexFloat's C44 as last written)
 float g_cloud_settings_ambient = 1.0f;  // (kCloudAmbientFloat's C43 as last written)
+float g_cloud_settings_edge = 0.0f;     // (kSolidEdgeFloat's C45 as last written)
 std::array<uint8_t, weather::kAnchorTableBytes> g_anchor_uploaded = {};
 uint64_t g_anchor_uploaded_at = 0;
 uint32_t g_anchor_uploads = 0;
@@ -1412,6 +1423,7 @@ void reload(device *dev)
     g_lamp_glow.store(std::clamp(load_tunable('C', 42, 1.0f), 0.0f, 100.0f), std::memory_order_relaxed);  // (their glow)
     g_lamp_tex.store(std::clamp(load_tunable('C', 44, 0.7f), 0.0f, 2.0f), std::memory_order_relaxed);  // (the wisps)
     g_cloud_ambient.store(std::clamp(load_tunable('C', 43, 1.0f), 0.0f, 4.0f), std::memory_order_relaxed);  // (sky light)
+    g_solid_edge.store(std::clamp(load_tunable('C', 45, 150.0f), 0.0f, 4000.0f), std::memory_order_relaxed);  // (edges)
     g_old_fog.store(load_tunable('C', 40, 0.0f) > 0.0f, std::memory_order_relaxed);     // (the earlier in-cloud fog)
     g_fog_field_off.store(load_tunable('C', 40, 0.0f) < 0.0f, std::memory_order_relaxed);  // (... or without its field)
     struct Job
@@ -3062,9 +3074,10 @@ void write_cloud_settings()
     const float glow = g_lamp_glow.load(std::memory_order_relaxed);
     const float tex = g_lamp_tex.load(std::memory_order_relaxed);
     const float ambient = g_cloud_ambient.load(std::memory_order_relaxed);
+    const float edge = g_solid_edge.load(std::memory_order_relaxed);
     if (g_cloud_settings_writes != 0 && std::memcmp(cloud.data(), g_cloud_settings_written.data(), sizeof(cloud)) == 0 &&
         beam == g_cloud_settings_beam && glow == g_cloud_settings_glow && tex == g_cloud_settings_tex &&
-        ambient == g_cloud_settings_ambient)
+        ambient == g_cloud_settings_ambient && edge == g_cloud_settings_edge)
         return;
     const uint64_t offset = (g_cloud_settings_writes % kCloudSettingsSlots) * kCloudSettingsSlotBytes;
     std::array<uint8_t, kCloudSettingsSlotBytes> slot = {};  // (the spare values 0)
@@ -3079,12 +3092,14 @@ void write_cloud_settings()
     std::memcpy(slot.data() + 4 * kLampTexFloat, &tex, sizeof(tex));     // (the wisps' strength, C44)
     const float ambient_off = 1.0f - ambient;  // (the clouds' sky light, C43: 0 = stock)
     std::memcpy(slot.data() + 4 * kCloudAmbientFloat, &ambient_off, sizeof(ambient_off));
+    std::memcpy(slot.data() + 4 * kSolidEdgeFloat, &edge, sizeof(edge));  // (solid edges, C45)
     std::memcpy(g_cloud_settings_mapped + offset, slot.data(), slot.size());  // (write-combined memory: written once)
     g_cloud_settings_written = cloud;
     g_cloud_settings_beam = beam;
     g_cloud_settings_glow = glow;
     g_cloud_settings_tex = tex;
     g_cloud_settings_ambient = ambient;
+    g_cloud_settings_edge = edge;
     ++g_cloud_settings_writes;
     g_cloud_settings_va.store(g_cloud_settings_base + offset, std::memory_order_release);
 }
@@ -4911,6 +4926,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
     g_lamp_glow.store(std::clamp(load_tunable('C', 42, 1.0f), 0.0f, 100.0f), std::memory_order_relaxed);  // (their glow)
     g_lamp_tex.store(std::clamp(load_tunable('C', 44, 0.7f), 0.0f, 2.0f), std::memory_order_relaxed);  // (the wisps)
     g_cloud_ambient.store(std::clamp(load_tunable('C', 43, 1.0f), 0.0f, 4.0f), std::memory_order_relaxed);  // (sky light)
+    g_solid_edge.store(std::clamp(load_tunable('C', 45, 150.0f), 0.0f, 4000.0f), std::memory_order_relaxed);  // (edges)
     g_old_fog.store(load_tunable('C', 40, 0.0f) > 0.0f, std::memory_order_relaxed);     // (the earlier in-cloud fog)
     g_fog_field_off.store(load_tunable('C', 40, 0.0f) < 0.0f, std::memory_order_relaxed);  // (... or without its field)
     g_effective_tunables = g_tunables;

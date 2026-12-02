@@ -432,6 +432,8 @@ What it can do:
     are see-through and the sun glows through an overcast.
   - The mod makes low clouds and cumulus solid from the base up, without
     making them darker.
+  - A cloud gets solid over its outer 150 m (`C45`), so its edges stay soft
+    instead of grainy.
 - **Fly-through clouds** (`C33`, `C34`):
   - MSFS's clouds are so thin inside that you can see for hundreds of metres
     in them, and the wings never fade into the cloud. In real clouds you see
@@ -872,6 +874,7 @@ ones you're most likely to touch:
 | `C36` | sun-facing cloud sides (0 = off, up to 1); best with `C6`, the powder effect, at 0 |
 | `C37` | varied cloud tops: 2 = by rising air (default), 1 = rounded tops only, 0 = the sim's |
 | `C16`, `C17` | cloud thickness (0 = the sim's) and how solid the bases are |
+| `C45` | soft cloud edges: the depth (m) over which a cloud gets solid, 0 = solid to the edge |
 | `C33`, `C34` | visibility inside clouds, around your aircraft (m; 0 = the sim's), and its structure |
 | `C19` | thickness of high, icy clouds (cirrus) |
 | `C20`, `C21` | METAR anchoring: strength (0 = off) and each station's radius (km) |
