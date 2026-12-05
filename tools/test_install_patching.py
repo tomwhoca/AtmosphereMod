@@ -6,7 +6,9 @@
 - run_jobs returns every result in order, at below normal priority, inherited by child processes
   (dxc). Workers that die as they start, or partway, give a quick switch to one at a time: no restarting
   of workers without end, no waiting for ever (issue #18).
-- worker_count: one at a time unless more are asked for.
+- worker_count: sized to the PC (half its logical cores, at most 4, as its free memory holds), one at a time
+  from a run that never finished on (the marker a frozen run leaves behind, then the note that keeps later runs on
+  one core) or as asked (--one-core, --workers).
 - --renodx: the register space, and only the mod's bindings move with it in the patched shaders (issue #22).
 
     python tools/test_install_patching.py
@@ -141,10 +143,38 @@ def test_run_jobs(temp: Path) -> None:
     del os.environ["TEST_WORKER_STARTS"]
 
 
-def test_workers(_: Path) -> None:
-    check("by default: one at a time", install.worker_count(None) == 1)
-    check("--workers chooses another number", install.worker_count(6) == 6)
+def test_workers(temp: Path) -> None:
+    for cores, expected in ((24, 4), (16, 4), (8, 4), (6, 3), (4, 2), (2, 1), (1, 1)):
+        check(f"{cores} logical cores: {expected} worker(s)",
+              install.worker_count(None, cpus=cores, free_mb=32000) == expected)
+    for free, expected in ((3600, 4), (2600, 2), (2300, 1), (1000, 1)):
+        check(f"{free} MB free: {expected} worker(s)", install.worker_count(None, cpus=24, free_mb=free) == expected)
+    check("this PC: 1 to 4 workers", 1 <= install.worker_count(None) <= 4, str(install.worker_count(None)))
+    check("this PC's free memory is known", (install.free_memory_mb() or 0) > 0, str(install.free_memory_mb()))
+    check("since an unfinished run: 1 worker", install.worker_count(None, True, cpus=24, free_mb=32000) == 1)
+    check("--workers wins, also after an unfinished run", install.worker_count(6, True) == 6)
     check("--workers 0 counts as 1", install.worker_count(0) == 1)
+    source = (ROOT / "tools" / "install.py").read_text(encoding="utf-8")
+    check("--one-core: one worker", "given = 1 if args.one_core else args.workers" in source)
+    check("the run after an unfinished one leaves the note, and runs go by it",
+          "if last_run_unfinished and given is None:\n        note.write_text(" in source.replace("\r\n", "\n")
+          and "workers = worker_count(given, note.exists())" in source)
+    marker = temp / install.UNFINISHED_MARKER
+    with install.unfinished_marker(marker):
+        check("marker there while patching", marker.exists())
+    check("marker gone after a normal finish", not marker.exists())
+    try:
+        with install.unfinished_marker(marker):
+            raise install.InstallError("reported as usual")
+    except install.InstallError:
+        pass
+    check("marker gone after an error", not marker.exists())
+    # a freeze or a power cut: the process just stops
+    code = (f"import os, sys; sys.path.insert(0, {str(ROOT / 'tools')!r}); import install; from pathlib import Path\n"
+            f"with install.unfinished_marker(Path({str(marker)!r})):\n    os._exit(9)\n")
+    subprocess.run([sys.executable, "-c", code], check=False)
+    check("a run that stops dead leaves the marker", marker.exists())
+    marker.unlink(missing_ok=True)
 
 
 def test_register_space(temp: Path) -> None:
@@ -176,7 +206,7 @@ def test_register_space(temp: Path) -> None:
         crcs = target.get("crcs", "all")
         for blob in (b for b in blobs if crcs == "all" or b.name.split(".")[0] in crcs):
             job = (blob, kind, target.get("args", {}), True, dxc)
-            base, moved = patch_dxil._patch_job((*job, 50)), patch_dxil._patch_job((*job, 51))
+            base, moved = patch_dxil._patch_job((*job, 50))[0], patch_dxil._patch_job((*job, 51))[0]
             if base[1] == "skip":
                 continue
             check(f"{kind}: patched in both spaces", base[1] == moved[1] == "ok", f"{base[1]} {moved[1]}: {base[2][:200]}")
@@ -216,7 +246,7 @@ def test_developer_targets(temp: Path) -> None:
     def fake_jobs(fn, jobs, workers):
         asked.append([Path(job[0]).name for job in jobs])
         args.append({Path(job[0]).name: job[2] for job in jobs})
-        return Results([("0x0", "skip", "", None, None)] * len(jobs))
+        return Results([[("0x0", "skip", "", None, None)]] * len(jobs))  # (_patch_job: a list a job)
 
     real = patch_dxil.run_jobs
     patch_dxil.run_jobs = fake_jobs

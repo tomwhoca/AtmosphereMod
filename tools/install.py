@@ -3,7 +3,7 @@
 Run "Install AtmosphereMod.cmd" from the release folder (it starts this with
 the bundled or the system Python), or:
 
-    python install.py [--sim DIR] [--community DIR] [--data DIR] [--dxc DIR] [--yes]
+    python install.py [--sim DIR] [--community DIR] [--data DIR] [--dxc DIR] [--one-core] [--yes]
     python install.py --uninstall
 
 What it does, with the sim closed:
@@ -15,7 +15,8 @@ What it does, with the sim closed:
    dxc folder, else the Windows SDK's, else a copy it downloads once from Microsoft's
    GitHub release, after asking);
 3. extracts the sim's shaders from its own shader pack into a work folder and
-   patches them there (patch_dxil.py); targets the patcher doesn't recognise
+   patches them there (patch_dxil.py), on up to 4 cores (one from a run that
+   never finished on, or with --one-core); targets the patcher doesn't recognise
    (after a sim update) are skipped and stay stock;
 4. puts the patched shaders and tunables.ini into the data
    folder (%LOCALAPPDATA%\\AtmosphereMod by default; an existing tunables.ini is
@@ -32,6 +33,7 @@ files; the patched shaders are made here, from this PC's installation.
 import argparse
 import contextlib
 import csv
+import ctypes
 import hashlib
 import json
 import locale
@@ -84,6 +86,10 @@ DXC_SIZE = 26346851
 # (2026-10-23, build 1.8.2502.8). The installer checks both.
 DXC_SHA256 = "70b1913a1bfce4a3e1a5311d16246f4ecdf3a3e613abec8aa529e57668426f85"
 DXC_FILES = ("dxc.exe", "dxcompiler.dll", "dxil.dll")
+MAX_PATCH_WORKERS = 4
+WORKER_MEMORY_MB = 250  # (a patching process's peak, with room: about 184 MB measured, 5 Dec 2026)
+UNFINISHED_MARKER = "patching.unfinished"
+ONE_CORE_NOTE = "patch on one core.txt"  # (left by a run after one that never finished: later runs use one core too)
 
 
 DISCLAIMER = """\
@@ -598,10 +604,46 @@ def merge_tunables(new: str, old: str) -> tuple[str, list[str]]:
 
 # ---------------------------------------------------------------- the steps
 
-def worker_count(given: int | None) -> int:
-    """Processes for patching: one at a time unless the user asks for more. Patching
-    on several cores at once hard-froze a PC (issue 18), and one at a time worked there."""
-    return 1 if given is None else max(1, given)
+def free_memory_mb() -> int | None:
+    """The physical memory free now, in MB (None if Windows doesn't say)."""
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32)] + \
+                   [(n, ctypes.c_uint64) for n in ("total", "free", "total_page", "free_page", "total_virtual",
+                                                   "free_virtual", "free_extended")]
+    status = MemoryStatus()
+    status.length = ctypes.sizeof(status)
+    try:
+        return status.free // 2 ** 20 if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)) else None
+    except (AttributeError, OSError):
+        return None
+
+
+def worker_count(given: int | None, one_core: bool = False, cpus: int | None = None,
+                 free_mb: int | None = None) -> int:
+    """Processes for patching: what the user asked for (--workers, --one-core); one at a time since a run that
+    never finished (one_core: it may have frozen the PC, issue 18, an overclocked PC under the load of 8); else
+    sized to the PC: half its logical cores (about one a physical core), at most 4, and no more than its free
+    memory holds with 2 GB to spare. cpus, free_mb: this PC's when not given."""
+    if given is not None:
+        return max(1, given)
+    if one_core:
+        return 1
+    n = min(MAX_PATCH_WORKERS, (cpus or os.cpu_count() or 2) // 2)
+    free_mb = free_memory_mb() if free_mb is None else free_mb
+    if free_mb is not None:
+        n = min(n, (free_mb - 2048) // WORKER_MEMORY_MB)
+    return max(1, n)
+
+
+@contextlib.contextmanager
+def unfinished_marker(path: Path):
+    """A file that exists only while patching. A freeze or a power cut leaves it behind, which is how the next run
+    knows to take the lightest load; an error is reported as usual."""
+    path.write_text(f"patching started {datetime.now():%Y-%m-%d %H:%M}\n")
+    try:
+        yield
+    finally:
+        path.unlink(missing_ok=True)
 
 
 def patch(pak: Path, dxc: Path, work: Path, shaders: Path, log, workers: int, space: int) -> tuple[int, int, list[str]]:
@@ -613,12 +655,15 @@ def patch(pak: Path, dxc: Path, work: Path, shaders: Path, log, workers: int, sp
     shutil.copy2(HERE / "manifest.json", work / "shaders" / "manifest.json")
     say(f"Extracting the sim's shaders from {pak.name} ...")
     # (-X utf8: the bundled Python is isolated, it ignores PYTHONIOENCODING)
+    # (--manifest: only the shaders the manifest patches are written out; the index lists them all)
     res = subprocess.run([sys.executable, "-X", "utf8", str(HERE / "extract_pak.py"), "--pak", str(pak), "--out",
-                          str(work / "extracted")], capture_output=True, encoding="utf-8", errors="replace")
+                          str(work / "extracted"), "--manifest", str(work / "shaders" / "manifest.json")],
+                         capture_output=True, encoding="utf-8", errors="replace")
     log.write(res.stdout + res.stderr)
     if res.returncode != 0:
         raise InstallError(f"extracting the shaders failed:\n{res.stderr.strip()}")
-    say("Patching them, one at a time (several minutes) ..." if workers == 1 else "Patching them (a minute or two) ...")
+    say("Patching them on one core (several minutes) ..." if workers == 1 else
+        f"Patching them on {workers} cores (a few minutes at most) ...")
     import patch_dxil
     with contextlib.redirect_stdout(log):
         failed = patch_dxil.patch_all(root=work, dxc=dxc, strict=False, workers=workers, mod_space=space,
@@ -626,13 +671,15 @@ def patch(pak: Path, dxc: Path, work: Path, shaders: Path, log, workers: int, sp
     made = sorted((work / "build" / "shaders").glob("*.cso"))
     for f in made:
         shutil.move(str(f), shaders / f.name)
-    # the cloud renderer's full set (patch_dxil.LEAN_LEAVE_OUT): the add-on runs it while a rare feature is on
-    full = sorted((work / "build" / "shaders" / "full").glob("*.cso"))
-    if full:
-        (shaders / "full").mkdir(exist_ok=True)
-        for f in full:
-            shutil.move(str(f), shaders / "full" / f.name)
-    made += full
+    # the cloud renderer's other sets (patch_dxil.CLOUD_SETS): the add-on runs the one with the rare features that are
+    # on (the caller emptied the folder: an earlier version's full/ had other shaders)
+    for name in ("sides", "lights", "full"):
+        made_set = sorted((work / "build" / "shaders" / name).glob("*.cso"))
+        if made_set:
+            (shaders / name).mkdir(exist_ok=True)
+            for f in made_set:
+                shutil.move(str(f), shaders / name / f.name)
+        made += made_set
     rows = list(csv.DictReader(open(work / "extracted" / "index.csv")))
     names = sorted({f"{r['crc32']}\t{r['entry']}" for r in rows})
     (shaders.parent / "shader_names.tsv").write_text("\n".join(names) + "\n")
@@ -720,12 +767,27 @@ def install(args) -> None:
         shutil.rmtree(shaders)  # (stale patches from an older sim version)
     shaders.mkdir()
     work = data / "work"
-    workers = worker_count(args.workers)
+    marker, note = data / UNFINISHED_MARKER, data / ONE_CORE_NOTE
+    last_run_unfinished = marker.exists()
+    given = 1 if args.one_core else args.workers
+    if last_run_unfinished and given is None:
+        note.write_text(f"An install stopped while patching shaders ({datetime.now():%Y-%m-%d}): if the PC froze or "
+                        f"restarted, the load may be why.\nSo the installer patches on one core, the lightest load, "
+                        f"as long as this file is here. Delete it to let it use several cores again.\n")
+        say("The last install stopped while patching shaders: if your PC froze or restarted, that may be why.")
+        say("From now on they're patched on one core, the lightest load. To use several cores again, delete")
+        say(f"{note}.")
+    elif note.exists() and given is None:
+        say(f"Patching on one core since an install stopped while patching ({note}: delete it to use more).")
+    workers = worker_count(given, note.exists())
+    why = (" (the last run did not finish)" if last_run_unfinished and given is None else
+           f" ({ONE_CORE_NOTE})" if note.exists() and given is None else "")
     with open(data / "logs" / "install.log", "w", encoding="utf-8") as log:
         log.write(f"AtmosphereMod {version()} installer, {datetime.now():%Y-%m-%d %H:%M}\nsim {sim}\npak {pak}\n"
-                  f"reshade {rv or 'unknown'} ({reshade})\ndxc {dxc}\nworkers {workers}\nregister space {space}\n\n")
+                  f"reshade {rv or 'unknown'} ({reshade})\ndxc {dxc}\nworkers {workers}{why}\nregister space {space}\n\n")
         log.flush()
-        patched, failed, pack = patch(pak, dxc, work, shaders, log, workers, space)
+        with unfinished_marker(marker):
+            patched, failed, pack = patch(pak, dxc, work, shaders, log, workers, space)
     shutil.rmtree(work, ignore_errors=True)  # (the extracted game shaders aren't kept)
 
     # (a release may also carry replacement shaders of its own, for the variants this sim has, named by the stock
@@ -858,8 +920,11 @@ def main() -> int:
     ap.add_argument("--data", type=Path, default=Path(os.environ.get("LOCALAPPDATA", ".")) / "AtmosphereMod",
                     help="where the patched shaders, settings and logs go")
     ap.add_argument("--dxc", type=Path, help="a folder with dxc.exe, dxcompiler.dll and dxil.dll")
-    ap.add_argument("--workers", type=int, help="processes for patching the shaders (default: 1, one at a time, the "
-                    "lightest load; more is faster, but several at once froze one PC)")
+    cores = ap.add_mutually_exclusive_group()
+    cores.add_argument("--workers", type=int, help="processes for patching the shaders (default: sized to the PC, "
+                       "at most 4; one from a run that never finished on)")
+    cores.add_argument("--one-core", action="store_true", help="patch the shaders on one core, the lightest load "
+                       "(as --workers 1): slower, for PCs that freeze under full load, such as overclocked ones")
     ap.add_argument("--renodx", action=argparse.BooleanOptionalAction, default=None,
                     help="work next to the RenoDX HDR mod (a different register space for the mod). Installing again "
                          "keeps it; --no-renodx goes back")

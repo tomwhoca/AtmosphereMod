@@ -331,9 +331,11 @@ def box(x0, x1, y0, y1, z0, z1) -> list:
     return [tri for a, b, c_, d in faces for tri in quad(c[a], c[b], c[c_], c[d])]
 
 
-def keep_scenario(dxc: Path, src: Path) -> None:
+def keep_scenario(dxc: Path, src: Path, step: int = 1) -> None:
     """The lamps MSFS's list leaves out for the view, kept (CACHE_*), on the GPU, the tracer built with CACHE_STEADY 3
-    and CACHE_KEEP 6. An aircraft of two parts (a fuselage, a pylon at x = 7.6), the camera at its nose:
+    and CACHE_KEEP 6 runs. step: the frames (presents) from one run to the next: 1, or frame generation's 2 or 3 (the
+    cache's halves by the runs, not the frame's parity; the copy a run old). Frames below as runs (step 1).
+    An aircraft of two parts (a fuselage, a pylon at x = 7.6), the camera at its nose:
       A a spot on the pylon shining out to +x (its sphere: from x = 8 to about 29), B a point light by the camera (its
       sphere holds the camera: always listed), C a spot shining out to -x from x = -8, S a spot by A (a flash).
     Frames 200-203 the view looks to +x (A, B, C listed: C as steady); 204 to -x: A left out (kept); 205, 206 the
@@ -341,9 +343,9 @@ def keep_scenario(dxc: Path, src: Path) -> None:
     207 to +x, A listed again (once); 208-209 S listed (a flash), 210 to -x (A kept, S not: 2 frames); A kept until
     CACHE_KEEP frames out of the list (gone at 216). All of it at an attitude (20 deg of heading, 3 of bank, 2 of
     pitch: a part with the world's own axes is passed over as no mount)."""
-    cso = LAB / "lamp_shadows_keep.cso"
-    res = subprocess.run([str(dxc), "-nologo", "-T", "cs_6_5", "-E", "main", "-O3", "-D", "CACHE_STEADY=3", "-D",
-                          "CACHE_KEEP=6", "-Fo", str(cso), str(src)], capture_output=True, text=True)
+    cso = LAB / f"lamp_shadows_keep{step}.cso"
+    res = subprocess.run([str(dxc), "-nologo", "-T", "cs_6_5", "-E", "main", "-O3", "-D", f"CACHE_STEADY={3 * step}",
+                          "-D", f"CACHE_KEEP={6 * step}", "-Fo", str(cso), str(src)], capture_output=True, text=True)
     if res.returncode:
         check("the tracer with a short keep compiles", False, res.stderr)
         return
@@ -388,8 +390,9 @@ def keep_scenario(dxc: Path, src: Path) -> None:
     for f, n, view, names in plan:
         mats, lamp = moved(n)
         recs = np.array([lamp(c) for c in names])
-        steps.append(step_bytes(flags | f << 16, (0, 0, 0), (0, 0, 0),
-                                [(P.LAMP_RAW_REGION, raw_bytes(recs, 0x10000 | (f - 1), 1.0, 0.0, 1.0))], mats, view))
+        at = 200 + step * (f - 200)  # (the run's frame)
+        steps.append(step_bytes(flags | at << 16, (0, 0, 0), (0, 0, 0),
+                                [(P.LAMP_RAW_REGION, raw_bytes(recs, 0x10000 | (at - step), 1.0, 0.0, 1.0))], mats, view))
     got = run(steps, parts, [(P.LAMP_REGION, P.LAMP_BYTES)], cso)
     if got is None:
         return
@@ -415,12 +418,13 @@ def keep_scenario(dxc: Path, src: Path) -> None:
             want |= {"A"}  # (left out for the view: kept)
         if f == 204 or f == 205:
             want |= set()
-        check(f"frame {f}: the lamps {''.join(sorted(want))}, each once", set(counts) == want and all(v == 1 for v in counts.values()),
+        tag = f"frame {f}" if step == 1 else f"{step} frames a run, run {f - 200}"
+        check(f"{tag}: the lamps {''.join(sorted(want))}, each once", set(counts) == want and all(v == 1 for v in counts.values()),
               f"{counts}")
         if "A" in found:
             q, ax = found["A"]
             rec = lamp("A")
-            check(f"frame {f}: A where it is ({'kept, re-found on its mount' if 'A' not in names else 'listed'})",
+            check(f"{tag}: A where it is ({'kept, re-found on its mount' if 'A' not in names else 'listed'})",
                   np.abs(q - rec[0:3]).max() < 2e-3 and np.abs(ax - rec[4:7]).max() < 2e-4,
                   f"{q} {ax} vs {rec[0:3]} {rec[4:7]}")
 
@@ -454,6 +458,7 @@ def main() -> int:
             "SHADOW_FULL_RAD": P.LAMP_SHADOW_FULL_RAD, "SHADOW_TAPS": P.LAMP_SHADOW_TAPS,
             "SHADOW_PER_OCT": P.LAMP_SHADOW_PER_OCT, "SHADOW_NONE": hex(P.LAMP_SHADOW_NONE) + "u",
             "CACHE_REGION": hex(P.LAMP_CACHE_REGION), "CACHE_BYTES": P.LAMP_CACHE_BYTES,
+            "CACHE_HALF_MAGIC": hex(P.LAMP_CACHE_HALF_MAGIC) + "u",
             "CACHE_STEADY": P.LAMP_CACHE_STEADY, "CACHE_KEEP": P.LAMP_CACHE_KEEP, "CACHE_MATCH_M": P.LAMP_CACHE_MATCH_M,
             "CACHE_MATCH_PART": P.LAMP_CACHE_MATCH_PART, "CACHE_EDGE": P.LAMP_CACHE_EDGE,
             "CACHE_COS_MIN": P.LAMP_CACHE_COS_MIN, "FIELD_BIT": f"{P.FOG_FIELD_BIT}u",
@@ -705,7 +710,8 @@ def main() -> int:
         print(f"{tag}: the maps' texels changed since the frame before the turns: at most {100 * worst:.3f} % of a "
               f"map (rays at an edge); in the world's axes this turn{('', ' of 1.9 deg')[k]} alone would have changed "
               f"{100 * float(np.mean(world)):.1f} % on average, up to {100 * max(world):.1f} %")
-    keep_scenario(dxc[-1], src)
+    for step in (1, 2, 3):
+        keep_scenario(dxc[-1], src, step)
     print("the tracer on the GPU: " + ("all pass" if not FAILURES else f"{len(FAILURES)} FAILED"))
     return 1 if FAILURES else 0
 

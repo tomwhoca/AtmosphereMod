@@ -1,8 +1,10 @@
 """Assemble DXIL from LLVM IR text (as dxc -dumpbin prints it) into a
-validated, signed shader container, in this process.
+validated, signed shader container, in this process; and disassemble a
+container into that text (what dxc -dumpbin prints), also in this process.
 
     from dxil_assemble import Assembler
     cso = Assembler(dxc_bin_dir).assemble(ir_text)
+    ir_text = Assembler(dxc_bin_dir).disassemble(cso)
 
 Uses only dxcompiler.dll and dxil.dll from Microsoft's DirectX Shader Compiler
 (the Windows SDK's or the release's), through their COM interfaces: the
@@ -29,10 +31,12 @@ CLSID_DXC_UTILS = "6245d6af-66e0-48fd-80b4-4d271796748c"  # (CLSID_DxcLibrary)
 CLSID_DXC_OPTIMIZER = "ae2cd79f-cc22-453f-9b6b-b124e7a5204c"
 CLSID_DXC_ASSEMBLER = "d728db68-f903-4f80-94cd-dccf76ec7151"
 CLSID_DXC_VALIDATOR = "8ca3e215-f728-4cf3-8cdd-88af917587a1"
+CLSID_DXC_COMPILER = "73e22d93-e6ce-47f3-b5bf-f0664f39c1b0"
 IID_UTILS = "4605c4cb-2019-492a-ada4-65f20bb7d67f"
 IID_OPTIMIZER = "25740e2e-9cba-401b-9119-4fb42f39f270"
 IID_ASSEMBLER = "091f7a26-1c1f-4948-904b-e6e3a8a771d5"
 IID_VALIDATOR = "a6e82bd2-1fd7-4826-9811-2857e797f49a"
+IID_COMPILER = "8c210bf3-011f-4422-8d70-6f9acb8db617"
 RELEASE = 2
 BLOB_POINTER, BLOB_SIZE = 3, 4                                   # IDxcBlob
 RESULT_STATUS, RESULT_BLOB, RESULT_ERRORS = 3, 4, 5              # IDxcOperationResult
@@ -40,6 +44,7 @@ UTILS_CREATE_BLOB = 6                                            # IDxcUtils::Cr
 OPTIMIZER_RUN = 5                                                # IDxcOptimizer::RunOptimizer
 ASSEMBLER_ASSEMBLE = 3                                           # IDxcAssembler::AssembleToContainer
 VALIDATOR_VALIDATE = 3                                           # IDxcValidator::Validate
+COMPILER_DISASSEMBLE = 5                                         # IDxcCompiler::Disassemble
 
 
 class AssemblyError(Exception):
@@ -114,6 +119,7 @@ class Assembler:
         self.optimizer = self._create(compiler, CLSID_DXC_OPTIMIZER, IID_OPTIMIZER)
         self.assembler = self._create(compiler, CLSID_DXC_ASSEMBLER, IID_ASSEMBLER)
         self.validator = self._create(validator, CLSID_DXC_VALIDATOR, IID_VALIDATOR)
+        self.compiler = None  # (made on the first disassemble)
 
     @staticmethod
     def _create(dll, clsid: str, iid: str) -> Com:
@@ -126,6 +132,18 @@ class Assembler:
     def _blob(self, data: ctypes.c_void_p, size: int, code_page: int) -> Com:
         return out_com(lambda p: self.utils.call(UTILS_CREATE_BLOB, HRESULT, (PTR, ctypes.c_uint32, ctypes.c_uint32, OUT),
                                                  data, size, code_page, p), "creating a blob")
+
+    def disassemble(self, container: bytes) -> str:
+        """The IR text of a shader container, as dxc -dumpbin prints it (dxc.exe calls the same Disassemble; its text
+        mode's line ends and the line end it adds)."""
+        if self.compiler is None:
+            self.compiler = self._create(self._dlls[0], CLSID_DXC_COMPILER, IID_COMPILER)
+        buf = ctypes.create_string_buffer(container, len(container))
+        with self._blob(ctypes.cast(buf, PTR), len(container), DXC_CP_ACP) as source:
+            with out_com(lambda p: self.compiler.call(COMPILER_DISASSEMBLE, HRESULT, (PTR, OUT), source.ptr, p),
+                         "disassembly") as text:
+                text = text.bytes().rstrip(b"\0").decode("utf-8", "replace")
+        return text.replace("\r\n", "\n").replace("\r", "\n") + "\n"
 
     def assemble(self, ir_text: str) -> bytes:
         text = ir_text.encode("utf-8")

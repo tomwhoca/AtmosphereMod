@@ -6,7 +6,8 @@ build/shaders has it (what runs while the rare features are off), unless --full.
     python tools/build_ab.py old --rev HEAD        # tools/patch_dxil.py as committed (any git revision)
     python tools/build_ab.py apc --patch-dir DIR   # the patch_dxil.py in DIR
     python tools/build_ab.py stock --stock         # the sim's own cloud shaders, unpatched
-    python tools/build_ab.py full --full           # the full set (build/shaders/full: C36, the tilt view)
+    python tools/build_ab.py full --full           # the full set (build/shaders/full: C36 and the lights)
+    python tools/build_ab.py sides --set sides     # another of the cloud renderer's sets (patch_dxil.CLOUD_SETS)
     python tools/build_ab.py no-haze --leave-out haze   # the cost profile: one feature (or several, comma
                                                         # separated) left out (patch_dxil.CLOUD_FEATURES)
 
@@ -32,6 +33,8 @@ def main():
     source.add_argument("--patch-dir", type=Path, help="a folder with the patch_dxil.py to use")
     source.add_argument("--stock", action="store_true", help="the sim's own cloud shaders, unpatched")
     ap.add_argument("--full", action="store_true", help="the full set (patch_dxil.LEAN_LEAVE_OUT kept)")
+    ap.add_argument("--set", choices=("sides", "lights", "full"),
+                    help="one of the cloud renderer's sets (patch_dxil.CLOUD_SETS; default the plain one)")
     ap.add_argument("--leave-out", default="", help="cost profile: features left out, comma separated "
                     "(patch_dxil.CLOUD_FEATURES)")
     args = ap.parse_args()
@@ -77,8 +80,14 @@ def main():
                 shutil.copyfile(ROOT / "extracted" / row["path"], out / f"{crc}.cso")
                 continue
             source = P.disassemble(ROOT / "extracted" / row["path"], dxc)
-            # (a patch_dxil.py from before the lean set has no such option: its one set)
-            lean = {} if args.full or not hasattr(P, "LEAN_LEAVE_OUT") else {"lean": True}
+            # (a patch_dxil.py from before the lean set has no such option: its one set; from before the four sets,
+            # two)
+            if args.set and args.set != "full":
+                if not hasattr(P, "CLOUD_SETS"):
+                    raise SystemExit(f"this patch_dxil.py has no set {args.set!r} (only the lean and full ones)")
+                lean = {"leave_out": P.CLOUD_SETS[args.set]}
+            else:
+                lean = {} if args.full or args.set or not hasattr(P, "LEAN_LEAVE_OUT") else {"lean": True}
             patched, _ = P.patch_clouds(source, **lean)
             (out / f"{crc}.cso").write_bytes(asm.assemble(patched))
         print(len(rows), "shaders in", out)

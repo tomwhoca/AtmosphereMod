@@ -58,6 +58,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <set>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -417,9 +418,10 @@ struct TrackedPipeline
     // While an A/B test runs (developer installs, ab_test.h): its sides' pipelines, A's (none: the replacement)
     // and B's. Only pipelines with a B take part.
     std::array<pipeline, 2> ab = {};
-    // The full set's (make_full_pipelines): bound instead of the replacement while a rare feature is on.
-    pipeline full = {};
-    bool has_full = false;  // the full set has a shader for it (g_full_files)
+    // The cloud renderer's other sets' (make_set_pipelines, by kCloudSetDirs' index; [0] unused: the replacement is
+    // the plain set's): bound instead of the replacement while their rare features are on (wanted_cloud_set).
+    std::array<pipeline, 4> sets = {};
+    uint8_t set_files = 0;  // bit s: set s has a shader for it (g_set_files)
     int pass = -1;  // the performance report's pass (perf::pass_of), timed on its own while measuring
     // ch_deferred_shadows': the aircraft lights' shadow maps' tracer on its root signature (dispatched after it)
     pipeline lamp_shadows = {};
@@ -587,19 +589,33 @@ std::array<float, kCloudTunableCount> g_effective_cloud_tunables = {};  // pushe
 std::atomic<bool> g_storms_off{true};
 std::atomic<bool> g_cloud_tilt_view{false};  // T17 > 0 (developers): DebugCapture bit 14, patch_dxil.py DEBUG_CLOUD_TILT
 std::atomic<float> g_cloud_plane_light{0.0f};  // C36 (0..1, the app's Sun-facing cloud sides): pushed as C35's slot, patch_dxil.py PLANE_*
-// The cloud renderer's full set (<DataPath>/shaders/full, patch_dxil.py LEAN_LEAVE_OUT): its replacements with the
-// features few use that slow the lean ones (shaders/) by their mere presence, now C36 and the tilt view. While one of
-// them is on, the full set's pipelines run instead, made in the background the first time (make_full_pipelines).
-std::unordered_map<uint32_t, fs::path> g_full_files;  // by crc (g_mutex)
-// The pipelines bound while a rare feature was on, without their full set's yet: made next (only those in use).
-std::mutex g_full_needed_mutex;
-std::unordered_set<uint64_t> g_full_needed;  // (g_full_needed_mutex)
-std::atomic<bool> g_full_stale{false};  // g_full_needed has some
-std::atomic<bool> g_full_busy{false};   // the background thread is making them
-std::mutex g_full_thread_mutex;
-std::thread g_full_thread;  // (g_full_thread_mutex)
+// The cloud renderer's sets (<DataPath>/shaders/<kCloudSetDirs>, patch_dxil.py CLOUD_SETS): the replacements (shaders/
+// itself, the plain set) without the features few use that slow the cloud pass by their mere presence, even while
+// off; the other sets with them: bit kSidesSet the tilt patch (C36, the tilt view: sides_wanted), bit kLightsSet the
+// aircraft lights' fog profile (lights_wanted; 2.5-3 % of the cloud pass on an RTX 5080 with the lights off, 4 Dec).
+// While one is on, its set's pipelines run instead (wanted_cloud_set), made in the background the first time
+// (make_set_pipelines).
+constexpr const char *kCloudSetDirs[4] = {"", "sides", "lights", "full"};
+constexpr unsigned kSidesSet = 1, kLightsSet = 2;
+std::array<std::unordered_map<uint32_t, fs::path>, 4> g_set_files;  // by crc ([0] unused; g_mutex)
+// The pipelines bound while a rare feature was on, without their set's yet, as (pipeline, set): made next (only
+// those in use).
+std::mutex g_set_needed_mutex;
+std::set<std::pair<uint64_t, unsigned>> g_set_needed;  // (g_set_needed_mutex)
+std::atomic<bool> g_set_stale{false};  // g_set_needed has some
+std::atomic<bool> g_set_busy{false};   // the background thread is making them
+std::mutex g_set_thread_mutex;
+std::thread g_set_thread;  // (g_set_thread_mutex)
+// The cloud renderer's latest run: its frame (present count), and whether its set has the lights' fog profile. The
+// lights run only while it does (own_lights_active), not while their set's pipelines are still being made (the merge
+// would light no fog, the sim's beams already cut). Not a distance in presents: frame generation presents 2 to 4
+// frames a rendered one (3 on an RTX 5080 with MFG, 5 Dec: a limit of 2 kept the lights off while the sim was in
+// front); kLightsSetFrames only ends it if the cloud pass stops running.
+std::atomic<uint64_t> g_cloud_set_frame{0};
+std::atomic<bool> g_cloud_set_lights{false};
+constexpr uint64_t kLightsSetFrames = 30;  // (as kOwnLightsTlasFrames)
 
-bool full_wanted()
+bool sides_wanted()
 {
     return g_cloud_plane_light.load(std::memory_order_relaxed) > 0.0f ||
            g_cloud_tilt_view.load(std::memory_order_relaxed);
@@ -703,12 +719,25 @@ std::ofstream g_rate_log;  // dispatch_rates.log
 std::atomic<bool> g_enabled{true};
 std::atomic<uint64_t> g_frame{0};
 
-// The mod's own aircraft lights in cloud run: C39, the debug buffer, and MSFS building its TLAS (kOwnLightsTlasFrames).
-bool own_lights_active()
+// The mod's own aircraft lights in cloud are wanted: C39, the debug buffer, and MSFS building its TLAS
+// (kOwnLightsTlasFrames). The cloud pass then binds a set with their fog profile (wanted_cloud_set) ...
+bool lights_wanted()
 {
     return g_own_lights.load(std::memory_order_relaxed) && g_debug_view.handle != 0 &&
            g_tlas_va.load(std::memory_order_relaxed) != 0 &&
            g_frame.load(std::memory_order_relaxed) - g_tlas_frame.load(std::memory_order_relaxed) <= kOwnLightsTlasFrames;
+}
+// ... and they run once it has (the light list's copy, the tracer, the merge's light, the sim's beams cut).
+bool own_lights_active()
+{
+    const uint64_t ran = g_cloud_set_frame.load(std::memory_order_relaxed);
+    return lights_wanted() && g_cloud_set_lights.load(std::memory_order_relaxed) && ran != 0 &&
+           g_frame.load(std::memory_order_relaxed) - ran <= kLightsSetFrames;
+}
+// The cloud renderer's set wanted now: bit kSidesSet, bit kLightsSet (kCloudSetDirs' index; 0 the plain set).
+unsigned wanted_cloud_set()
+{
+    return (sides_wanted() ? kSidesSet : 0u) | (lights_wanted() ? kLightsSet : 0u);
 }
 // On capture, the draws of the next whole frame, in recording order per
 // command list, and the order the command lists ran in: captures/<id>_draws.tsv
@@ -938,24 +967,38 @@ std::unordered_map<uint32_t, std::vector<uint8_t>> load_replacements(std::unorde
     return result;
 }
 
-// The full set's files, <DataPath>/shaders/full/<crc>.cso, by crc (read when a pipeline needs one).
-std::unordered_map<uint32_t, fs::path> load_full_files()
+// The cloud renderer's other sets' files, <DataPath>/shaders/<kCloudSetDirs>/<crc>.cso, by crc (read when a pipeline
+// needs one).
+std::array<std::unordered_map<uint32_t, fs::path>, 4> load_set_files()
 {
-    std::unordered_map<uint32_t, fs::path> result;
-    std::error_code ec;
-    for (const auto &item : fs::directory_iterator(g_data_dir / "shaders" / "full", ec))
+    std::array<std::unordered_map<uint32_t, fs::path>, 4> result;
+    for (unsigned s = 1; s < 4; ++s)
     {
-        if (item.path().extension() != ".cso")
-            continue;
-        try
+        std::error_code ec;
+        for (const auto &item : fs::directory_iterator(g_data_dir / "shaders" / kCloudSetDirs[s], ec))
         {
-            result[static_cast<uint32_t>(std::stoul(item.path().stem().string(), nullptr, 16))] = item.path();
-        }
-        catch (const std::exception &)
-        {
+            if (item.path().extension() != ".cso")
+                continue;
+            try
+            {
+                result[s][static_cast<uint32_t>(std::stoul(item.path().stem().string(), nullptr, 16))] = item.path();
+            }
+            catch (const std::exception &)
+            {
+            }
         }
     }
     return result;
+}
+
+// Bit s for each set with a shader for crc (g_mutex held).
+uint8_t set_files_for(uint32_t crc)
+{
+    uint8_t bits = 0;
+    for (unsigned s = 1; s < 4; ++s)
+        if (g_set_files[s].contains(crc))
+            bits |= uint8_t(1u << s);
+    return bits;
 }
 
 // [ATMOSPHEREMOD] TunablesPath, else <DataPath>/tunables.ini.
@@ -1420,14 +1463,14 @@ void retire(device *dev, pipeline pipe)
         g_graveyard.push_back({ dev, pipe, g_frame.load(), std::chrono::steady_clock::now() });  // caller holds g_mutex
 }
 
-void join_full_thread();
+void join_set_thread();
 
 void reload(device *dev)
 {
-    join_full_thread();  // (its pipelines would come from the old files)
+    join_set_thread();  // (its pipelines would come from the old files)
     std::unordered_map<uint32_t, fs::path> lazy;
     auto fresh = load_replacements(lazy);
-    auto full_files = load_full_files();
+    auto set_files = load_set_files();
     auto lamp_shadow_code = read_file(lamp_shadow_file());
     const auto tunables = load_tunables();
     const auto radar_tunables = load_tunables('R');
@@ -1463,12 +1506,13 @@ void reload(device *dev)
         const std::unique_lock lock(g_mutex);
         g_replacements = fresh;
         g_lazy_replacements = std::move(lazy);
-        g_full_files = std::move(full_files);
+        g_set_files = std::move(set_files);
         g_lamp_shadow_code = std::move(lamp_shadow_code);
         for (auto &[handle, info] : g_pipelines)  // (made again from the new files when next needed)
         {
-            retire(info.dev != nullptr ? info.dev : dev, std::exchange(info.full, pipeline{}));
-            info.has_full = !info.graphics && g_full_files.contains(info.crc);
+            for (pipeline &p : info.sets)
+                retire(info.dev != nullptr ? info.dev : dev, std::exchange(p, pipeline{}));
+            info.set_files = info.graphics ? 0 : set_files_for(info.crc);
         }
         g_tunables = tunables;
         g_radar_tunables = radar_tunables;
@@ -1532,25 +1576,27 @@ void reload(device *dev)
                     : ""));
 }
 
-// The full set's pipelines (g_full_files) for the pipelines bound while a rare feature was on (g_full_needed), made in
-// a background thread: switching C36 or the tilt view on doesn't stall a frame, it shows once they're made (the lean
-// replacements run meanwhile). The present thread starts it (on_present).
-void make_full_pipelines()
+// The cloud renderer's other sets' pipelines (g_set_files) for the pipelines bound while their rare features were on
+// (g_set_needed), made in a background thread: switching C36, the tilt view or the lights on doesn't stall a frame, it
+// shows once they're made (the plain set, or the sides one, runs meanwhile; the lights wait, own_lights_active). The
+// present thread starts it (on_present).
+void make_set_pipelines()
 {
-    const std::lock_guard thread_lock(g_full_thread_mutex);
-    if (g_full_thread.joinable())
-        g_full_thread.join();  // (the last one, done: g_full_busy was false)
-    g_full_busy = true;
-    std::unordered_set<uint64_t> needed;
+    const std::lock_guard thread_lock(g_set_thread_mutex);
+    if (g_set_thread.joinable())
+        g_set_thread.join();  // (the last one, done: g_set_busy was false)
+    g_set_busy = true;
+    std::set<std::pair<uint64_t, unsigned>> needed;
     {
-        const std::lock_guard lock(g_full_needed_mutex);
-        needed.swap(g_full_needed);
-        g_full_stale = false;
+        const std::lock_guard lock(g_set_needed_mutex);
+        needed.swap(g_set_needed);
+        g_set_stale = false;
     }
-    g_full_thread = std::thread([needed = std::move(needed)] {
+    g_set_thread = std::thread([needed = std::move(needed)] {
         struct Job
         {
             uint64_t handle;
+            unsigned set;
             uint32_t crc;
             pipeline_layout layout;
             device *dev;
@@ -1559,44 +1605,48 @@ void make_full_pipelines()
         std::vector<Job> jobs;
         {
             const std::shared_lock lock(g_mutex);
-            for (const uint64_t handle : needed)
-                if (const auto it = g_pipelines.find(handle); it != g_pipelines.end())
+            for (const auto &[handle, set] : needed)
+                if (const auto it = g_pipelines.find(handle); it != g_pipelines.end() && set > 0 && set < 4)
                 {
                     const TrackedPipeline &info = it->second;
-                    if (const auto file = g_full_files.find(info.crc);
-                        !info.graphics && info.replacement.handle != 0 && info.full.handle == 0 &&
-                        info.dev != nullptr && file != g_full_files.end() && g_layouts.contains(info.layout.handle))
-                        jobs.push_back({handle, info.crc, info.layout, info.dev, file->second});
+                    if (const auto file = g_set_files[set].find(info.crc);
+                        !info.graphics && info.replacement.handle != 0 && info.sets[set].handle == 0 &&
+                        info.dev != nullptr && file != g_set_files[set].end() && g_layouts.contains(info.layout.handle))
+                        jobs.push_back({handle, set, info.crc, info.layout, info.dev, file->second});
                 }
         }
-        size_t made = 0;
+        std::array<size_t, 4> made = {}, tried = {};
         for (const Job &job : jobs)
         {
+            ++tried[job.set];
             const std::vector<uint8_t> code = read_file(job.file);
-            const pipeline full = code.empty() ? pipeline{} : create_replacement(job.dev, job.layout, code, job.crc);
+            const pipeline made_pipe = code.empty() ? pipeline{} : create_replacement(job.dev, job.layout, code, job.crc);
             const std::unique_lock lock(g_mutex);
             const auto it = g_pipelines.find(job.handle);
-            if (it == g_pipelines.end() || full.handle == 0 || it->second.full.handle != 0)
+            if (it == g_pipelines.end() || made_pipe.handle == 0 || it->second.sets[job.set].handle != 0)
             {
-                retire(job.dev, full);
+                retire(job.dev, made_pipe);
                 continue;
             }
-            it->second.full = full;
-            ++made;
+            it->second.sets[job.set] = made_pipe;
+            ++made[job.set];
         }
-        if (!jobs.empty())
-            event(made == jobs.size() ? reshade::log::level::info : reshade::log::level::warning,
-                  "the cloud shaders' full set (C36 or the tilt view on): " + std::to_string(made) + " of " +
-                      std::to_string(jobs.size()) + " pipeline(s) made");
-        g_full_busy = false;
+        static constexpr const char *kWhy[4] = {"", "Sun-facing cloud sides or the tilt view on",
+                                                "the aircraft lights in cloud running", "both"};
+        for (unsigned s = 1; s < 4; ++s)
+            if (tried[s] != 0)
+                event(made[s] == tried[s] ? reshade::log::level::info : reshade::log::level::warning,
+                      std::string("the cloud shaders' ") + kCloudSetDirs[s] + " set (" + kWhy[s] + "): " +
+                          std::to_string(made[s]) + " of " + std::to_string(tried[s]) + " pipeline(s) made");
+        g_set_busy = false;
     });
 }
 
-void join_full_thread()
+void join_set_thread()
 {
-    const std::lock_guard thread_lock(g_full_thread_mutex);
-    if (g_full_thread.joinable())
-        g_full_thread.join();
+    const std::lock_guard thread_lock(g_set_thread_mutex);
+    if (g_set_thread.joinable())
+        g_set_thread.join();
 }
 
 void collect_garbage(uint64_t frame)
@@ -3215,7 +3265,7 @@ void create_debug_resources(device *dev)
 // F10 afterwards hung the GPU (the replacements' debug UAV was gone).
 void on_destroy_device(device *dev)
 {
-    join_full_thread();  // (it may be making pipelines on this device)
+    join_set_thread();  // (it may be making pipelines on this device)
     std::vector<pipeline> pipes;
     {
         const std::unique_lock lock(g_mutex);
@@ -3231,7 +3281,8 @@ void on_destroy_device(device *dev)
                 ++it;
                 continue;
             }
-            for (const pipeline p : {it->second.replacement, it->second.full, it->second.ab[0], it->second.ab[1]})
+            for (const pipeline p : {it->second.replacement, it->second.sets[1], it->second.sets[2], it->second.sets[3],
+                                     it->second.ab[0], it->second.ab[1]})
                 if (p.handle != 0)
                     pipes.push_back(p);
             it = g_pipelines.erase(it);  // (the game's pipeline goes with its device)
@@ -3524,7 +3575,7 @@ void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count, const
             code = it->second;
         else if (const auto lazy = g_lazy_replacements.find(info.crc); lazy != g_lazy_replacements.end())
             lazy_file = lazy->second;
-        info.has_full = !info.graphics && g_full_files.contains(info.crc);
+        info.set_files = info.graphics ? 0 : set_files_for(info.crc);
     }
     info.pass = info.graphics ? -1 : perf::pass_of(info.entry);
     info.watched = kWatchedEntries.contains(info.entry);
@@ -3581,7 +3632,8 @@ void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count, const
 
 void on_destroy_pipeline(device *dev, pipeline pipe)
 {
-    pipeline replacement = {}, full = {}, tracer = {};
+    pipeline replacement = {}, tracer = {};
+    std::array<pipeline, 4> sets = {};
     std::array<pipeline, 2> ab_pipes = {};
     {
         const std::unique_lock lock(g_mutex);
@@ -3590,14 +3642,14 @@ void on_destroy_pipeline(device *dev, pipeline pipe)
         if (it == g_pipelines.end())
             return;
         replacement = it->second.replacement;
-        full = it->second.full;
+        sets = it->second.sets;
         ab_pipes = it->second.ab;
         tracer = it->second.lamp_shadows;
         g_pipelines.erase(it);
     }
     // The game only destroys a pipeline once the GPU is done with it, and the
-    // replacement (and the full set's, an A/B test's, the shadow maps' tracer) was only ever used in its place.
-    for (const pipeline p : {replacement, full, ab_pipes[0], ab_pipes[1], tracer})
+    // replacement (and the other cloud sets', an A/B test's, the shadow maps' tracer) was only ever used in its place.
+    for (const pipeline p : {replacement, sets[1], sets[2], sets[3], ab_pipes[0], ab_pipes[1], tracer})
         if (p.handle != 0)
             dev->destroy_pipeline(p);
 }
@@ -3666,11 +3718,13 @@ bool pass_timed_dispatch(command_list *cmd_list, uint32_t x, uint32_t y, uint32_
 void on_bind_pipeline(command_list *cmd_list, pipeline_stage stages, pipeline pipe)
 {
     start_frame_timing(cmd_list);
-    pipeline replacement = {}, full = {};
+    pipeline replacement = {};
+    std::array<pipeline, 4> sets = {};
     std::array<pipeline, 2> ab_pipes = {};
     uint32_t shader_index = UINT32_MAX, crc = 0;
     bool graphics = true;  // every compute pipeline is tracked, so an unknown one is graphics
-    bool tracked = false, shaded = false, cloud = false, has_full = false, beam = false;
+    bool tracked = false, shaded = false, cloud = false, beam = false;
+    uint8_t set_files = 0;
     int pass = -1;
     {
         const std::shared_lock lock(g_mutex);
@@ -3679,8 +3733,8 @@ void on_bind_pipeline(command_list *cmd_list, pipeline_stage stages, pipeline pi
             tracked = true;
             graphics = it->second.graphics;
             replacement = it->second.replacement;
-            full = it->second.full;
-            has_full = it->second.has_full;
+            sets = it->second.sets;
+            set_files = it->second.set_files;
             pass = it->second.pass;
             ab_pipes = it->second.ab;
             shader_index = it->second.shader_index;
@@ -3721,19 +3775,34 @@ void on_bind_pipeline(command_list *cmd_list, pipeline_stage stages, pipeline pi
     if (replacement.handle != 0 && g_enabled.load(std::memory_order_relaxed) &&
         (graphics || (cloud && g_cloud_settings_va.load(std::memory_order_acquire) != 0)))
     {
-        // (the full set's while a rare feature is on: C36, the tilt view; made in the background the first time)
-        if (has_full && full_wanted())
+        // (another of the cloud renderer's sets while its rare features are on: C36, the tilt view, the lights; made in
+        // the background the first time, the plain set or the sides one meanwhile)
+        if (set_files != 0)
         {
-            if (full.handle != 0)
+            unsigned use = 0;
+            if (const unsigned want = wanted_cloud_set(); want != 0)
             {
-                replacement = full;
+                if (sets[want].handle != 0)
+                {
+                    use = want;
+                }
+                else
+                {
+                    if (set_files & (1u << want))
+                    {
+                        const std::lock_guard lock(g_set_needed_mutex);
+                        g_set_needed.emplace(pipe.handle, want);
+                        g_set_stale = true;
+                    }
+                    if (const unsigned fallback = want & ~kLightsSet; fallback != 0 && sets[fallback].handle != 0)
+                        use = fallback;  // (the lights wait for theirs: own_lights_active)
+                }
+                if (use != 0)
+                    replacement = sets[use];
             }
-            else
-            {
-                const std::lock_guard lock(g_full_needed_mutex);
-                g_full_needed.insert(pipe.handle);
-                g_full_stale = true;
-            }
+            // (every run: the lights stop as soon as their set isn't the one bound)
+            g_cloud_set_lights.store((use & kLightsSet) != 0, std::memory_order_relaxed);
+            g_cloud_set_frame.store(g_frame.load(std::memory_order_relaxed), std::memory_order_relaxed);
         }
         // (an A/B test: this frame's side)
         if (!graphics && ab_pipes[1].handle != 0 && g_ab_on.load(std::memory_order_relaxed))
@@ -4853,8 +4922,8 @@ std::array<bool, hotkeys::kActions> poll_hotkeys(effect_runtime *runtime)
 void on_present(effect_runtime *runtime)
 {
     const uint64_t frame = ++g_frame;
-    if (g_full_stale.load(std::memory_order_relaxed) && !g_full_busy.load(std::memory_order_acquire))
-        make_full_pipelines();
+    if (g_set_stale.load(std::memory_order_relaxed) && !g_set_busy.load(std::memory_order_acquire))
+        make_set_pipelines();
     // (once the GPU has run the logged frames: their GPU times)
     if (const uint64_t first = g_draw_log_frame.load();
         first != UINT64_MAX && frame == first + kDrawLogFrames + kGpuTimerDelayFrames)
@@ -4951,7 +5020,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
         event(reshade::log::level::info, "root parameters in register space " + std::to_string(g_mod_space) + " (installed with --renodx)");
     load_names();
     g_replacements = load_replacements(g_lazy_replacements);
-    g_full_files = load_full_files();
+    g_set_files = load_set_files();
     g_lamp_shadow_code = read_file(lamp_shadow_file());
     if (g_lamp_shadow_code.empty())
         event(reshade::log::level::warning, "no " + lamp_shadow_file().filename().string() +
@@ -5031,7 +5100,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon_module, HMODULE reshade_module)
 {
     weather::stop();
-    join_full_thread();
+    join_set_thread();
     screen_shot::join();
     reshade::unregister_addon(addon_module, reshade_module);
 }

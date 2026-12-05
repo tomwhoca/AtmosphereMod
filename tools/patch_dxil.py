@@ -34,6 +34,7 @@ in atmolab) to build/patched/<crc>.cso.
 
 import argparse
 import concurrent.futures
+import copy
 import csv
 import ctypes
 import json
@@ -135,26 +136,30 @@ class Ir:
         self.atmo_handles = set()
         self.cbs = {}     # annotated cbuffer handle -> (binding handle, size in bytes)
         self.resret = {}  # value -> (resource load/sample, component)
+        # (every pattern below starts as DEFINE does, so the lines it doesn't match are skipped; and each is tried only
+        # where a word it needs is in the line: the install's patching runs this some 60 times a cloud variant)
+        define = DEFINE.match
         for i, line in enumerate(self.lines):
-            if m := DEFINE.match(line):
-                self.defs[m[1]] = i
-            if m := ANNOTATE_CB.match(line):
+            if not line[:1].isspace() or not (m := define(line)):
+                continue
+            self.defs[m[1]] = i
+            if "annotateHandle" in line and (m := ANNOTATE_CB.match(line)):
                 self.cbs[m[1]] = (m[2], int(m[3]))
                 if int(m[3]) == 208:
                     self.atmo_handles.add(m[1])
-            elif m := RESRET.match(line):
+            elif "ResRet" in line and (m := RESRET.match(line)):
                 self.resret[m[1]] = (m[2], int(m[3]))
-            elif m := LOAD.match(line):
+            elif "cbufferLoadLegacy" in line and (m := LOAD.match(line)):
                 self.loads[m[1]] = (m[2], int(m[3]))
-            elif m := EXTRACT.match(line):
+            elif "CBufRet" in line and (m := EXTRACT.match(line)):
                 self.extracts[m[1]] = (m[2], int(m[3]))
-            elif m := BINOP.match(line):
+            elif " fast float " in line and (m := BINOP.match(line)):
                 self.binops[m[1]] = (m[2], m[3], m[4])
-            elif m := UNARY.match(line):
+            elif "unary" in line and (m := UNARY.match(line)):
                 self.unary[m[1]] = (m[2], m[3])
-            elif m := TERTIARY.match(line):
+            elif "tertiary" in line and (m := TERTIARY.match(line)):
                 self.fmad[m[1]] = (m[2], m[3], m[4])
-            elif m := DOT3.match(line):
+            elif "dot3" in line and (m := DOT3.match(line)):
                 self.dot3[m[1]] = tuple(m[i] for i in range(2, 8))
 
     def atmo(self, value: str):
@@ -941,13 +946,14 @@ def guard_block(ir: Ir, at: int, cond: str, body: list[str], outputs: dict, tag:
         names[n] = f"%mod.{tag}.{n}"
         lines.append(f"  {names[n]} = phi float [ {a}, {go} ], [ {b}, {head} ]")
     edits = []
+    phi_line, from_head = re.compile(rf"\s+{V} = phi "), re.compile(rf"\[ ([^\[\]]+?), {re.escape(head)} \]")
     for label in sorted(set(re.findall(r"label (%[\w.]+)", ir.lines[k]))):
-        top = [i for i, l in enumerate(ir.lines)
-               if re.match(rf"; <label>:{re.escape(label[1:])}\b", l) or l.rstrip() == f"{label[1:]}:"]
+        numbered, named = re.compile(rf"; <label>:{re.escape(label[1:])}\b"), f"{label[1:]}:"
+        top = [i for i, l in enumerate(ir.lines) if numbered.match(l) or l.rstrip() == named]
         need(len(top) == 1, f"no block {label}")
         i = top[0] + 1
-        while re.match(rf"\s+{V} = phi ", ir.lines[i]):
-            new = re.sub(rf"\[ ([^\[\]]+?), {re.escape(head)} \]", rf"[ \1, {join} ]", ir.lines[i])
+        while phi_line.match(ir.lines[i]):
+            new = from_head.sub(rf"[ \1, {join} ]", ir.lines[i])
             if new != ir.lines[i]:
                 edits.append((i, [new]))
             i += 1
@@ -965,8 +971,8 @@ def guard_run(ir: Ir, start: int, end: int, cond: str, tag: str, otherwise: dict
     need(body and all(re.match(rf"\s+{V} = ", l) and " = phi " not in l for l in body),
          f"{tag}: lines {start}-{end} aren't one run of values")
     defined = [re.match(rf"\s+({V}) = ", l)[1] for l in body]
-    rest = "\n".join(ir.lines[:start] + ir.lines[end:])
-    used = [n for n in defined if re.search(rf"{re.escape(n)}(?![\w.])", rest)]
+    rest = set(re.findall(rf"{V}", "\n".join(ir.lines[:start] + ir.lines[end:])))  # (the names used outside)
+    used = [n for n in defined if n in rest]
     otherwise = otherwise or {}
     need(set(otherwise) <= set(used), f"{tag}: {sorted(set(otherwise) - set(used))} not used outside")
     inner = {n: f"{n}.g" if keep else n for n in used}
@@ -985,12 +991,11 @@ def guard_run(ir: Ir, start: int, end: int, cond: str, tag: str, otherwise: dict
         return {n: n for n in used}
     ir.lines[start:end] = lines
     joined = {n: names[f"o{k}"] for k, n in enumerate(used)}
-    for i, line in enumerate(ir.lines):
-        if start <= i < start + len(lines):
-            continue
-        for n, j in joined.items():
-            line = re.sub(rf"{re.escape(n)}(?![\w.])", j, line)
-        ir.lines[i] = line
+    if joined:
+        pat = re.compile("|".join(rf"{re.escape(n)}(?![\w.])" for n in sorted(joined, key=len, reverse=True)))
+        for i, line in enumerate(ir.lines):
+            if not start <= i < start + len(lines) and "%" in line:
+                ir.lines[i] = pat.sub(lambda m: joined[m[0]], line)
     ir.reindex()
     return joined
 
@@ -3381,19 +3386,20 @@ def dominating_lines(ir: Ir, at: int) -> set:
     end = next(i for i in range(start, len(ir.lines)) if ir.lines[i].startswith("}"))
     blocks, label = [], "%0"  # (label, first line, last line); the entry block is %0
     first = start
+    numbered, named = re.compile(r"; <label>:(\d+)"), re.compile(r"([\w.]+):\s*$")
     for i in range(start, end):
-        m = re.match(r"; <label>:(\d+)", ir.lines[i]) or re.match(r"([\w.]+):\s*$", ir.lines[i])
+        m = numbered.match(ir.lines[i]) or named.match(ir.lines[i])
         if m:
             if i > first:
                 blocks.append((label, first, i - 1))
             label, first = f"%{m[1]}", i
     blocks.append((label, first, end - 1))
-    succ = {}
+    succ, branch, label_of = {}, re.compile(r"\s+(br|switch) "), re.compile(r"label (%[\w.]+)")
     for name, a, b in blocks:
         succ[name] = set()
         for i in range(a, b + 1):
-            if re.match(r"\s+(br|switch) ", ir.lines[i]):
-                succ[name] |= set(re.findall(r"label (%[\w.]+)", ir.lines[i]))
+            if branch.match(ir.lines[i]):
+                succ[name] |= set(label_of.findall(ir.lines[i]))
     preds = {name: {p for p, s in succ.items() if name in s} for name, _, _ in blocks}
     names = [name for name, _, _ in blocks]
     dom = {n: set(names) for n in names}
@@ -3603,7 +3609,8 @@ FOG_COLOUR_MAX = 1e6       # the grid's colours are kept within 0 .. this (a NaN
 FOG_RAY_MAX = 3.0          # a ray's length per unit view depth, at most (the screen's corners: ~1.5 at 90 deg)
 FOG_POINT_PIXELS = 2.0     # a thread records a point within this many pixels (interleaved variants step 4)
 FOG_RECORD_T_M = 25.0      # the first step's sample (the second ends at 40 m or more)
-FOG_FRESH_FRAMES = 4      # (not synchronised with the record: this frame's or the last; frame generation counts 2)
+FOG_FRESH_FRAMES = 12     # (presents, not synchronised with the record: this frame's or the last; frame generation
+#                           presents 2 to 4 frames a rendered one: 3 on the user's RTX 5080, 5 Dec, where 4 flickered)
 FOG_COCKPIT_M = 3.0       # a point whose first sample is nearer sees the cockpit (left out of the extinction)
 # The forward shader's blending and target, from the add-on (ModParams.DebugCapture
 # bits 10-12, forward_fog_mode): what fogging its output means. Refraction:
@@ -5876,59 +5883,72 @@ CLOUD_FEATURES = ("haze", "optical", "untile", "detail", "shape", "types", "ms",
                   "tilt", "moon", "lights", "dump")
 
 
-# The lean set (2026-11-19): the cloud renderer without the features few use that slow it by their mere presence, the
-# shaders the add-on runs while all of them are off (build/shaders/<crc>.cso); the full set, with them, goes to
-# shaders/full/, for while any is on (atmosphere_mod.cpp, full_wanted). Now the tilt patch: the app's Sun-facing cloud
-# sides (C36) and the developers' tilt view (T17): their sums in the sun march made the cloud pass about 2.7 % slower
-# even with both off, when they never run (their branch at every step, five values carried through the march; RTX
-# 5080, the add-on's switch checked against both sets with C36 0 and on, 19 Nov).
-LEAN_LEAVE_OUT = ("tilt",)
+# The cloud renderer's sets (2026-11-19 two, 2026-12-04 four): features few use slow the cloud pass by their mere
+# presence, even while off, so each is left out of the sets for while it's off, and the add-on runs the set with just
+# the ones that are on (atmosphere_mod.cpp, kCloudSetDirs, wanted_cloud_set). CLOUD_SETS: the set's folder in
+# build/shaders ("": the plain set, build/shaders/<crc>.cso itself) -> the features left out of it.
+# - tilt: the app's Sun-facing cloud sides (C36) and the developers' tilt view (T17): their sums in the sun march made
+#   the cloud pass about 2.7 % slower with both off, when they never run (their branch at every step, five values
+#   carried through the march; RTX 5080, the add-on's switch checked against both sets with C36 0 and on, 19 Nov).
+# - lights: the fog profile (apply_cloud_fog_profile), the aircraft lights in cloud's (C39, while MSFS builds its
+#   ray-tracing scene). Recording it made the cloud pass 2.5-3.0 % slower with the lights off (A/B 1311-1313, RTX
+#   5080, 4 Dec) and costs RDNA 4 a wave a SIMD (RGA: 125 -> 129 VGPRs). The forward pass's fog reads it too where
+#   it's fresh (fans and propeller discs fog with the airframe, 25 Nov); without it, from the fog record, as in 0.8.0.
+CLOUD_SETS = {"": ("tilt", "lights"), "sides": ("lights",), "lights": ("tilt",), "full": ()}
+LEAN_LEAVE_OUT = CLOUD_SETS[""]
 
 
-def patch_clouds(text: str, lean: bool = False) -> tuple[str, str]:
+def patch_clouds(text: str, lean: bool = False, leave_out: tuple | list = ()) -> tuple[str, str]:
     """ch_volumetric_clouds_render: the haze colour (T11), the build-up of
     bounced light, crisper edges and the glory (C6-C11), multiple scattering
     (C3-C5) and the forward lobe (C0-C2). The order matters: each step finds the stock
-    patterns the next one rewrites. lean: the lean set, without LEAN_LEAVE_OUT."""
-    ir = Ir(text)
-    inside_site = find_inside_site(ir)  # (in the stock IR; applied last)
-    march = find_sun_march(ir, find_cloud_ms(ir))  # (likewise)
-    moon_site = find_cloud_moon(ir)  # (likewise)
-    light_site = find_cloud_step(ir)  # (likewise)
-    field_frame = find_march_frame(ir, light_site)  # (likewise)
-    ambient_site = find_cloud_ambient(ir)  # (likewise)
-    view_ext = find_view_extinction(ir)["prod"]  # (likewise: the name stays when apply_cloud_optical rewrites it)
-    leave_out = set(PROFILE_LEAVE_OUT) | (set(LEAN_LEAVE_OUT) if lean else set())
-    need(leave_out <= set(CLOUD_FEATURES), f"unknown cloud features: {sorted(leave_out - set(CLOUD_FEATURES))}")
+    patterns the next one rewrites. lean: the plain set, without LEAN_LEAVE_OUT; leave_out: features left out
+    (CLOUD_FEATURES; the manifest's sets, CLOUD_SETS)."""
+    return patch_cloud_sets(text, {"": (LEAN_LEAVE_OUT if lean else ()) + tuple(leave_out)})[""]
 
-    def step(feature, apply, *args):
-        if feature in leave_out:
+
+class _CloudBranch:
+    """patch_cloud_sets: one IR on its way, the sites the steps use (found in the stock IR), the summary's parts, and
+    the features its sets leave out (they agree on every step taken so far)."""
+
+    INDEXES = ("defs", "binops", "unary", "fmad", "dot3", "extracts", "loads", "atmo_handles", "cbs", "resret")
+
+    def __init__(self, ir: Ir, sites: dict, leave_out: set):
+        self.ir, self.sites, self.leave_out, self.parts = ir, sites, leave_out, {}
+
+    def fork(self, leave_out: set) -> "_CloudBranch":
+        ir = Ir.__new__(Ir)
+        for k, v in self.ir.__dict__.items():  # (the indexes hold strings and tuples: a flat copy is a copy)
+            setattr(ir, k, list(v) if k == "lines" else copy.copy(v) if k in self.INDEXES else copy.deepcopy(v))
+        twin = _CloudBranch(ir, copy.deepcopy(self.sites), leave_out)
+        twin.parts = dict(self.parts)
+        return twin
+
+    def step(self, feature: str, apply, *args) -> str:
+        if feature in self.leave_out:
             return f"{feature} left out (cost profile)"
-        out = apply(ir, *args)
-        ir.reindex()
+        out = apply(self.ir, *args)
+        self.ir.reindex()
         return out
-    colour = step("haze", apply_cloud_ap)
-    optical = step("optical", apply_cloud_optical, light_site["T"], field_frame)  # (before apply_cloud_shape renames the edge ramps)
-    untile = step("untile", apply_cloud_untile)  # (its offset coordinates keep their names; the finer octave inherits them)
-    optical += "; " + untile
-    detail = step("detail", apply_cloud_detail)
-    shape = step("shape", apply_cloud_shape)
-    types = step("types", apply_cloud_types)
-    ms = step("ms", apply_cloud_ms)
-    phase = step("phase", apply_cloud_phase)
-    phase += "; " + step("ambient", apply_cloud_ambient, ambient_site)
-    inside = step("inside", apply_cloud_inside, inside_site)
-    inside += "; " + step("fogrec", apply_cloud_fog_record, inside_site)
-    inside += "; " + step("tilt", apply_cloud_tilt_view, march, inside_site)
-    if "types" not in leave_out:
-        types += "; " + guard_cloud_storms(ir)
-        types += "; " + guard_cloud_types_noise(ir)
-        types += "; " + guard_cloud_types(ir)
-    if "shape" not in leave_out:
-        shape += "; " + guard_cloud_shadow(ir)
-    if "detail" not in leave_out:
-        detail += "; " + guard_cloud_detail(ir)
-    if "shape" in leave_out:
+
+    def put(self, part: str, text: str) -> None:
+        self.parts[part] = text
+
+    def add(self, part: str, text: str) -> None:
+        self.parts[part] += "; " + text
+
+
+def _cloud_guards(b: _CloudBranch) -> None:
+    ir, lo = b.ir, b.leave_out
+    if "types" not in lo:
+        b.add("types", guard_cloud_storms(ir))
+        b.add("types", guard_cloud_types_noise(ir))
+        b.add("types", guard_cloud_types(ir))
+    if "shape" not in lo:
+        b.add("shape", guard_cloud_shadow(ir))
+    if "detail" not in lo:
+        b.add("detail", guard_cloud_detail(ir))
+    if "shape" in lo:
         # (the plane light reads the glory's and the shadow's terms: as without them, 0 and 1)
         body = "\n".join(ir.lines)
         entry = next(i for i, l in enumerate(ir.lines) if l.startswith("define void @")) + 1
@@ -5936,15 +5956,85 @@ def patch_clouds(text: str, lean: bool = False) -> tuple[str, str]:
                                  for n, v in [(f"%mod.gl.t{k}", 0.0) for k in range(3)] + [("%mod.sh.f", 1.0)]
                                  if re.search(rf"{re.escape(n)}(?![\w.])", body) and n not in ir.defs]
         ir.reindex()
-    moon = step("moon", apply_cloud_moon, moon_site)  # (last: it swaps the Light values the steps before find by their loads)
-    moon += "; " + step("lights", apply_cloud_fog_profile, light_site)  # (after it: its own sun reads stay the sun's)
-    if "optical" not in leave_out:
+
+
+def _cloud_near(b: _CloudBranch) -> None:
+    if "optical" not in b.leave_out:
+        s = b.sites
         # (late: the copies the steps before make of the march's chains, light_volume_at_camera's, keep MSFS's step)
-        optical += "; " + apply_near_steps(ir, light_site, view_ext)
-        optical += "; " + apply_fog_field(ir, light_site, field_frame, view_ext)  # (last: every value the loop carries)
-    user = step("dump", append_user_dump)
-    return finish(ir, cloud=True, debug_uav=True), (f"{colour}; {optical}; {detail}; {shape}; {types}; {ms}; {phase}; "
-                                                    f"{inside}; {moon}; {user}")
+        b.add("optical", apply_near_steps(b.ir, s["light"], s["view_ext"]))
+        b.add("optical", apply_fog_field(b.ir, s["light"], s["frame"], s["view_ext"]))  # (last: every value the loop carries)
+
+
+# patch_cloud_sets' steps in order: (the feature that decides it, or None, the step). The order matters: each step finds
+# the stock patterns the next one rewrites.
+_CLOUD_STEPS = (
+    ("haze", lambda b: b.put("colour", b.step("haze", apply_cloud_ap))),
+    # (before apply_cloud_shape renames the edge ramps)
+    ("optical", lambda b: b.put("optical", b.step("optical", apply_cloud_optical, b.sites["light"]["T"], b.sites["frame"]))),
+    # (its offset coordinates keep their names; the finer octave inherits them)
+    ("untile", lambda b: b.add("optical", b.step("untile", apply_cloud_untile))),
+    ("detail", lambda b: b.put("detail", b.step("detail", apply_cloud_detail))),
+    ("shape", lambda b: b.put("shape", b.step("shape", apply_cloud_shape))),
+    ("types", lambda b: b.put("types", b.step("types", apply_cloud_types))),
+    ("ms", lambda b: b.put("ms", b.step("ms", apply_cloud_ms))),
+    ("phase", lambda b: b.put("phase", b.step("phase", apply_cloud_phase))),
+    ("ambient", lambda b: b.add("phase", b.step("ambient", apply_cloud_ambient, b.sites["ambient"]))),
+    ("inside", lambda b: b.put("inside", b.step("inside", apply_cloud_inside, b.sites["inside"]))),
+    ("fogrec", lambda b: b.add("inside", b.step("fogrec", apply_cloud_fog_record, b.sites["inside"]))),
+    ("tilt", lambda b: b.add("inside", b.step("tilt", apply_cloud_tilt_view, b.sites["march"], b.sites["inside"]))),
+    (None, _cloud_guards),  # (on the features decided above: the branch's sets agree on them)
+    # (last: it swaps the Light values the steps before find by their loads)
+    ("moon", lambda b: b.put("moon", b.step("moon", apply_cloud_moon, b.sites["moon"]))),
+    # (after it: its own sun reads stay the sun's)
+    ("lights", lambda b: b.add("moon", b.step("lights", apply_cloud_fog_profile, b.sites["light"]))),
+    (None, _cloud_near),
+    ("dump", lambda b: b.put("user", b.step("dump", append_user_dump))),
+)
+assert {f for f, _ in _CLOUD_STEPS if f} == set(CLOUD_FEATURES)
+
+
+def patch_cloud_sets(text: str, sets: dict) -> dict:
+    """patch_clouds for several sets of one variant at once (name -> features left out, as CLOUD_SETS): the steps all
+    of them take run once, and each group of sets that differs in a step goes on with a copy of the IR from there (the
+    four sets of each of the 140 variants, in the installer too: 4 Dec). Returns name -> (IR text, summary), each the
+    same as patch_clouds gives for that set alone."""
+    leave = {}
+    for name, out in sets.items():
+        lo = set(PROFILE_LEAVE_OUT) | set(out)
+        need(lo <= set(CLOUD_FEATURES), f"unknown cloud features: {sorted(lo - set(CLOUD_FEATURES))}")
+        leave[name] = lo
+    ir = Ir(text)
+    sites = {"inside": find_inside_site(ir)}  # (in the stock IR; applied last)
+    sites["march"] = find_sun_march(ir, find_cloud_ms(ir))  # (likewise)
+    sites["moon"] = find_cloud_moon(ir)  # (likewise)
+    sites["light"] = find_cloud_step(ir)  # (likewise)
+    sites["frame"] = find_march_frame(ir, sites["light"])  # (likewise)
+    sites["ambient"] = find_cloud_ambient(ir)  # (likewise)
+    sites["view_ext"] = find_view_extinction(ir)["prod"]  # (likewise: the name stays when apply_cloud_optical rewrites it)
+    results = {}
+
+    def run(b: _CloudBranch, names: list, k: int) -> None:
+        while k < len(_CLOUD_STEPS):
+            feature, apply = _CLOUD_STEPS[k]
+            if feature is not None:
+                without = [n for n in names if feature in leave[n]]
+                if without and len(without) < len(names):
+                    run(b.fork(leave[without[0]]), without, k)
+                    names = [n for n in names if feature not in leave[n]]
+                    b.leave_out = leave[names[0]]
+            apply(b)
+            k += 1
+        p = b.parts
+        out = finish(b.ir, cloud=True, debug_uav=True), (f"{p['colour']}; {p['optical']}; {p['detail']}; {p['shape']}; "
+                                                         f"{p['types']}; {p['ms']}; {p['phase']}; {p['inside']}; "
+                                                         f"{p['moon']}; {p['user']}")
+        for n in names:
+            results[n] = out
+
+    names = list(sets)
+    run(_CloudBranch(ir, sites, leave[names[0]]), names, 0)
+    return results
 
 
 DEBUG_REGION_SHADOW = 2048       # ch_deferred_shadows: its 720-byte shadow cbuffer, 43 registers
@@ -9597,7 +9687,8 @@ LIGHT_COUNT_REG = 4032  # the count, .x
 #        strength now (LAMP_TEX_*)
 #   +16  float3 the texture's offset (texels, LAMP_TEX_*), float the fog's extinction at the camera (FOG_REGION's
 #        record, FOG_NEAR_FILL_M)
-#   +32  uint the texture's volume written (LAMP_TEX_MAGIC), 7 spare
+#   +32  uint the texture's volume written (LAMP_TEX_MAGIC); +36 uint the tracer's cache half (LAMP_CACHE_HALF_MAGIC);
+#        6 spare
 #   +64  per lamp 5 float4: the candidate's 4, then (a spot's or disk's free length along its axis (m; 1e9: free)
 #        or how much of a point light the camera sees (0-1), the glow's power factor (its cone's solid angle times
 #        LAMP_GLOW / (LAMP_GLOW_SAMPLES 16 pi^2); 0 under LAMP_GLOW_CUT of the strongest lamp's power), its shadow
@@ -9656,7 +9747,7 @@ LAMP_GLOW_FLOAT = 158
 # float LAMP_TEX_FLOAT (0: none, an add-on without it), the copy passes it on.
 LAMP_TEX_FLOAT = 161
 OWN_LIGHTS_BIT = 1 << 14  # graphics DebugCapture: the same (the merge's light)
-LAMP_FRESH_FRAMES = 4
+LAMP_FRESH_FRAMES = 12  # (presents, as FOG_FRESH_FRAMES: frame generation)
 
 
 def emit_lamp_taken(em: Emitter, flags: str, r2w: str, d2: str, colour: list, rng: str) -> dict:
@@ -10314,7 +10405,7 @@ LAMP_SHADOW_NONE = 0xFFFF
 # and with it its glow and bounced light all about the aircraft. The sphere, from the captures (every one to 1e-6): a
 # spot's half its range R along its beam, R sqrt(1.25 - cos) across (its cone's own edge, before the narrowing C41,
 # at most 89.5 deg, LAMP_CACHE_COS_MIN); a point light's R about it. So the tracer keeps the frame's lamps
-# (LAMP_CACHE_REGION, two by the frame's parity, LAMP_CACHE_BYTES each: the rows; the lamp in its mount's own space,
+# (LAMP_CACHE_REGION, two by turns, LAMP_CACHE_BYTES each: the rows; the lamp in its mount's own space,
 # from the TLAS's matrix (its place, its axis, the mount's point its ray met) and that instance's id; the stamp, a mount
 # or not; when first listed, since when kept; the ray to the mount; its move a frame) and the next frame continues each
 # with the copy's candidate of its kind (range, cone, axis) within LAMP_CACHE_MATCH_M + LAMP_CACHE_MATCH_PART of its
@@ -10325,6 +10416,10 @@ LAMP_SHADOW_NONE = 0xFFFF
 # the 24 MB buffer (FOG_FIELD_BIT; C40 below 0 leaves it off too).
 LAMP_CACHE_REGION = 0x1600000
 LAMP_CACHE_BYTES = 144
+# The halves by the tracer's runs, not the frame's parity (5 Dec: frame generation presents 2 to 4 frames a run; with an
+# even number a run would write the half it reads): LAMP_REGION + 36 holds the magic | the half the last run wrote << 16
+# | its frame; a run continues the entries of the last run within LAMP_FRESH_FRAMES (no longer exactly the frame before).
+LAMP_CACHE_HALF_MAGIC = 0x43000000
 LAMP_CACHE_STEADY = 30
 LAMP_CACHE_KEEP = 1800
 LAMP_CACHE_MATCH_M = 1.0
@@ -11400,13 +11495,28 @@ def patch_all(keep_ir: bool = False, root: Path | None = None, dxc: Path | None 
         need(out not in seen, f"{'/'.join(x for x in out if x)}: patched by two manifest entries "
                               f"({seen.get(out)}, {target.get('kind', 'medium')})")
         seen[out] = target.get("kind", "medium")
+    # the cloud renderer's sets of a variant in one job (patch_cloud_sets: one disassembly, the steps they share once)
+    merged, cloud_jobs = [], {}  # ([targets], job); blob -> its index in merged
+    for target, job in jobs:
+        args = job[2]
+        if target.get("kind") == "clouds" and not target.get("lab_only") and set(args) <= {"lean", "leave_out"}:
+            if job[0] not in cloud_jobs:
+                cloud_jobs[job[0]] = len(merged)
+                merged.append(([], (job[0], "clouds", {"sets": {}}, *job[3:])))
+            targets, cloud_job = merged[cloud_jobs[job[0]]]
+            targets.append(target)
+            cloud_job[2]["sets"][target.get("out", "")] = \
+                tuple(LEAN_LEAVE_OUT if args.get("lean") else ()) + tuple(args.get("leave_out", ()))
+        else:
+            merged.append(([target], job))
     # (thousands of forward-pass variants: patched and assembled in worker processes)
     if workers is None:
         workers = min(8, max(1, (os.cpu_count() or 2) - 1))
-    results = run_jobs(_patch_job, [job for _, job in jobs], workers)
+    results = run_jobs(_patch_job, [job for _, job in merged], workers)
     failures, skipped = 0, {}
     try:
-        for (target, _), (crc, status, message, code, ir_text) in zip(jobs, results):
+        for target, (crc, status, message, code, ir_text) in (
+                (t, r) for (targets, _), job_results in zip(merged, results) for t, r in zip(targets, job_results)):
             entry = target["entry"]
             if status == "skip":
                 key = entry + (f" ({target['out']})" if target.get("out") else "")
@@ -11437,28 +11547,41 @@ def patch_all(keep_ir: bool = False, root: Path | None = None, dxc: Path | None 
 _WORKER_ASSEMBLER = None
 
 
-def _patch_job(job: tuple) -> tuple:
-    """One target variant (patch_all; also in a worker process): (crc, status,
-    message, DXIL, IR), status ok, skip, fail or error (an unexpected exception,
-    its traceback in message)."""
+def _patch_job(job: tuple) -> list:
+    """One target variant (patch_all; also in a worker process), or the cloud renderer's sets of one variant (args
+    {"sets": {out: features left out}}, patch_cloud_sets): a list of (crc, status, message, DXIL, IR), one a target,
+    status ok, skip, fail or error (an unexpected exception, its traceback in message)."""
     global _WORKER_ASSEMBLER, MOD_SPACE
     blob, kind, args, keep_ir, dxc, MOD_SPACE = job  # (in the job: spawned workers don't see the parent's)
     crc = blob.name.split(".")[0]
-    try:
-        patched, summary = PATCHES[kind](disassemble(blob, dxc), **args)
-    except SkipPatch as e:
-        return crc, "skip", str(e), None, None
-    except PatchError as e:
-        return crc, "fail", f"NOT PATCHED: {e}", None, None
-    except Exception:
-        return crc, "error", f"NOT PATCHED: {traceback.format_exc()}", None, None
+    n = len(args["sets"]) if "sets" in args else 1
     if _WORKER_ASSEMBLER is None:
         _WORKER_ASSEMBLER = Assembler(dxc.parent)
     try:
-        code = _WORKER_ASSEMBLER.assemble(patched)
-    except AssemblyError as e:
-        return crc, "fail", str(e), None, None
-    return crc, "ok", summary, code, patched if keep_ir else None
+        try:  # (in this process: the same text as dxc -dumpbin, without a process a shader)
+            text = _WORKER_ASSEMBLER.disassemble(blob.read_bytes())
+        except AssemblyError:
+            text = disassemble(blob, dxc)
+        if "sets" in args:
+            by_set = patch_cloud_sets(text, args["sets"])  # (filled as its branches finish: in args' order here)
+            patched = [by_set[name] for name in args["sets"]]
+        else:
+            patched = [PATCHES[kind](text, **args)]
+    except SkipPatch as e:
+        return [(crc, "skip", str(e), None, None)] * n
+    except PatchError as e:
+        return [(crc, "fail", f"NOT PATCHED: {e}", None, None)] * n
+    except Exception:
+        return [(crc, "error", f"NOT PATCHED: {traceback.format_exc()}", None, None)] * n
+    results = []
+    for ir_text, summary in patched:
+        try:
+            code = _WORKER_ASSEMBLER.assemble(ir_text)
+        except AssemblyError as e:
+            results.append((crc, "fail", str(e), None, None))
+            continue
+        results.append((crc, "ok", summary, code, ir_text if keep_ir else None))
+    return results
 
 
 # The cloud cbuffer's layout (cloud_prologue_lines): C0..C35, then the cloud constants the add-on computes from them

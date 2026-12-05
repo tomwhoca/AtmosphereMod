@@ -28,7 +28,7 @@
 #define LAMP_HEADER 64
 #define LAMP_RECORD 80
 #define LAMP_MAX 32
-#define LAMP_FRESH_FRAMES 4
+#define LAMP_FRESH_FRAMES 12  // (presents: frame generation presents 2 to 4 frames a rendered one)
 #define LAMP_STAMP_BIT 0x80000u  // (the lamps' table's stamp: this layout)
 #define IMPORTANCE_M 10.0
 #define RANK_FADE 0.5
@@ -63,7 +63,7 @@
 #define FOG_REGION 0x3E3000
 #define FOG_POINTS 4
 #define FOG_POINT_BYTES 32
-#define FOG_FRESH_FRAMES 4
+#define FOG_FRESH_FRAMES 12
 #define FOG_COCKPIT_M 3.0
 #define TEX_REGION 0xF80000
 #define TEX_N 32
@@ -76,7 +76,8 @@
 #define TEX_STILL_M 1e-4     // (a move under this in a frame: paused, the streaks stay)
 #define TEX_CUT_M 150.0      // a longer move in one frame is a camera cut
 #define TEX_GAIN 2.4
-#define CACHE_REGION 0x1600000  // the lamps of a frame, kept for the next (two: the frame's parity)
+#define CACHE_REGION 0x1600000  // the lamps of a run, kept for the next (two: by turns, CACHE_HALF_MAGIC)
+#define CACHE_HALF_MAGIC 0x43000000u  // LAMP_REGION + 36: | the half the last run wrote << 16 | its frame
 #define CACHE_BYTES 144
 #ifndef CACHE_STEADY
 #define CACHE_STEADY 30      // frames a lamp was in the list at least, to be kept when it leaves it (not a flash)
@@ -502,8 +503,19 @@ void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     // the lights in view; one gone in view was switched off)
     const bool cache_on = (g_flags & FIELD_BIT) != 0;
     const float3 moved = g_global[132].xyz - g_global[133].xyz;  // (the camera's move this frame)
+    // the cache's halves by the tracer's runs (not by the frame's parity: frame generation presents 2 to 4 frames a
+    // run, and a run writing the half it reads would race its groups): this run writes the half the last one didn't.
+    // The last run's half and frame are at LAMP_REGION + 36 (group 0 stores this run's at once: a group that starts
+    // after that finds its own frame there, and the half it stored, so all of them agree)
+    const uint half_mark = g_buffer.Load(LAMP_REGION + 36);
+    const uint last_half = (half_mark >> 16) & 1;
+    const uint write_half = (half_mark & 0xFF000000) != CACHE_HALF_MAGIC ? (frame & 1)
+                            : (half_mark & 0xFFFF) == (frame & 0xFFFF) ? last_half : (last_half ^ 1);
+    if (cache_on && slot == 0 && thread == 0)
+        g_buffer.Store(LAMP_REGION + 36, CACHE_HALF_MAGIC | (write_half << 16) | (frame & 0xFFFF));
     // (the cache's addresses at the buffer's start without it: a load the compiler hoists out of its branch stays in it)
-    const uint before = cache_on ? CACHE_REGION + ((frame - 1) & 1) * (LAMP_MAX * CACHE_BYTES) : 0;
+    const uint before = cache_on ? CACHE_REGION + (write_half ^ 1) * (LAMP_MAX * CACHE_BYTES) : 0;
+    const uint after = cache_on ? CACHE_REGION + write_half * (LAMP_MAX * CACHE_BYTES) : 0;
     if (thread < LAMP_MAX)
     {
         uint matched = 0xFFFFFFFF, kept = 0;
@@ -518,7 +530,9 @@ void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
             m3 = g_buffer.Load4(e + 96);
             m4 = g_buffer.Load4(e + 112);
         }
-        if (cache_on && fresh && (m2.w & 0x10000) != 0 && ((frame - m2.w) & 0xFFFF) == 1)
+        // (written by the last run: the frames between them, at most LAMP_FRESH_FRAMES)
+        const uint age = (frame - m2.w) & 0xFFFF;
+        if (cache_on && fresh && (m2.w & 0x10000) != 0 && age >= 1 && age <= LAMP_FRESH_FRAMES)
         {
             for (uint r = 0; r < 4; ++r)
                 row[r] = asfloat(g_buffer.Load4(e + 16 * r));
@@ -746,7 +760,8 @@ void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
             g_buffer.Store4(LAMP_REGION + 16, asuint(float4(offset, near_sigma)));
             const bool written = mark == TEX_MAGIC ||
                                  ((mark & 0xFFFF0000) == TEX_PENDING && (mark & 0xFFFF) != (frame & 0xFFFF));
-            g_buffer.Store4(LAMP_REGION + 32, uint4(written ? TEX_MAGIC : (TEX_PENDING | (frame & 0xFFFF)), 0, 0, 0));
+            // (one word: + 36 is the cache's half)
+            g_buffer.Store(LAMP_REGION + 32, written ? TEX_MAGIC : (TEX_PENDING | (frame & 0xFFFF)));
             g_buffer.Store4(LAMP_REGION + 48, asuint(float4(streak, 0.0)));
             // (the maps' header, for the captures: this frame's, from that copy)
             g_buffer.Store4(SHADOW_REGION, uint4((frame & 0xFFFF) | 0x10000, raw.x, min(lamps, (uint)LAMP_MAX), 0));
@@ -755,7 +770,7 @@ void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
     // (a slot without a lamp: its cache entry none)
     if (cache_on && thread == 0 && slot < LAMP_MAX && s_mine == 0xFFFFFFFF)
-        g_buffer.Store(CACHE_REGION + (frame & 1) * (LAMP_MAX * CACHE_BYTES) + slot * CACHE_BYTES + 92, 0);
+        g_buffer.Store(after + slot * CACHE_BYTES + 92, 0);
     if (slot >= LAMP_MAX || s_mine == 0xFFFFFFFF)
         return;
     const float3 lamp = s_row[0].xyz;
@@ -944,7 +959,7 @@ void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
                 hl = mul(inv, hit - tr);
                 hoff = hit - s_row[0].xyz;
             }
-            const uint c = CACHE_REGION + (frame & 1) * (LAMP_MAX * CACHE_BYTES) + slot * CACHE_BYTES;
+            const uint c = after + slot * CACHE_BYTES;
             for (uint r = 0; r < 4; ++r)
                 g_buffer.Store4(c + 16 * r, asuint(s_row[r]));
             g_buffer.Store4(c + 64, uint4(asuint(pl), frame_mark & 0xFFFFFF));

@@ -811,6 +811,8 @@ def check_lean_set(stock: str, patched: str, failures: list) -> None:
     lean, _ = P.patch_clouds(stock, lean=True)
     if "%mod.tv." in lean or "%mod.pl." in lean:
         failures.append("lean set: the tilt patch is in it")
+    if "%mod.fp." in lean:
+        failures.append("lean set: the aircraft lights' fog profile is in it")
     ir = P.Ir(stock)
     march = P.find_sun_march(ir, P.find_cloud_ms(ir))
     if march is None:

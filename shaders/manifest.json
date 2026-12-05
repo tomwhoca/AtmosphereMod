@@ -101,14 +101,30 @@
       "kind": "clouds",
       "crcs": "all",
       "args": {"lean": true},
-      "note": "the lean set (patch_dxil.LEAN_LEAVE_OUT: without the rare features, for while they are off): per-channel aerial-perspective transmittance on volumetric clouds (T11), a forward lobe in their sun/moon phase, multiple scattering, build-up of bounced light, crisper edges, a glory and the aircraft's shadow from ch_deferred_shadows' window, else a drawn silhouette (C0-C15); at night the sunlight's path lit by the moon (apply_cloud_moon)"
+      "note": "the plain set (patch_dxil.CLOUD_SETS: without the rare features, for while they are off): per-channel aerial-perspective transmittance on volumetric clouds (T11), a forward lobe in their sun/moon phase, multiple scattering, build-up of bounced light, crisper edges, a glory and the aircraft's shadow from ch_deferred_shadows' window, else a drawn silhouette (C0-C15); at night the sunlight's path lit by the moon (apply_cloud_moon)"
+    },
+    {
+      "entry": "ch_volumetric_clouds_render",
+      "kind": "clouds",
+      "crcs": "all",
+      "args": {"leave_out": ["lights"]},
+      "out": "sides",
+      "note": "the sides set (patch_dxil.CLOUD_SETS): with the tilt patch (C36, the tilt view), without the aircraft lights' fog profile: shaders/sides/, which the add-on runs while C36 or the tilt view is on and the lights aren't"
+    },
+    {
+      "entry": "ch_volumetric_clouds_render",
+      "kind": "clouds",
+      "crcs": "all",
+      "args": {"leave_out": ["tilt"]},
+      "out": "lights",
+      "note": "the lights set (patch_dxil.CLOUD_SETS): with the aircraft lights' fog profile, without the tilt patch: shaders/lights/, which the add-on runs while the lights run (C39, MSFS's ray-tracing scene) and C36 and the tilt view are off"
     },
     {
       "entry": "ch_volumetric_clouds_render",
       "kind": "clouds",
       "crcs": "all",
       "out": "full",
-      "note": "the full set, with the rare features (C36, the tilt view): shaders/full/, which the add-on runs while any is on"
+      "note": "the full set (patch_dxil.CLOUD_SETS): with both, shaders/full/, which the add-on runs while the lights run and C36 or the tilt view is on"
     },
     {
       "entry": "ph_volumetric_clouds_reproject",

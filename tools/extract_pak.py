@@ -16,6 +16,7 @@ logs can be joined against index.csv.
 
 import argparse
 import csv
+import json
 import struct
 import zlib
 from pathlib import Path
@@ -80,7 +81,12 @@ def main() -> None:
                     default=Path(__file__).resolve().parent.parent / "extracted")
     ap.add_argument("--index-only", action="store_true",
                     help="write index.csv without dumping blobs")
+    ap.add_argument("--manifest", type=Path,
+                    help="dump only the blobs of the entry points this manifest's patches target (the installer's: "
+                         "index.csv still lists every shader)")
     args = ap.parse_args()
+    wanted = None if args.manifest is None else \
+        {t["entry"] for t in json.loads(args.manifest.read_text()).get("patches", [])}
 
     pak = find_pak(args.pak)
     data = pak.read_bytes()
@@ -107,7 +113,7 @@ def main() -> None:
 
         crc = f"{zlib.crc32(blob):08x}"
         rel = Path("blobs") / entry / f"0x{crc}.{stage}_{sm}.cso"
-        if not args.index_only:
+        if not args.index_only and (wanted is None or entry in wanted):
             dst = args.out / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_bytes(blob)

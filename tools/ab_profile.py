@@ -58,7 +58,7 @@ ROWS = [
     ("noise (the same shaders)", "p-mod", "p-null"),
 ]
 KEYS = {"whole mod": "stock", "haze colour": "haze", "untiling": "untile", "surface detail": "detail",
-        "rare features: the full set (C36, tilt view)": "full",
+        "rare features: the full set (C36, tilt view, aircraft lights)": "full",
         "cloud types": "types", "multiple scattering": "ms", "forward lobe": "phase",
         "in-cloud structure + fog record": "inside", "fog record": "fogrec",
         "capture dump (developers)": "dump", "optical thickness (without types, in-cloud structure)": "optical",

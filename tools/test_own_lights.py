@@ -360,12 +360,14 @@ def check_profile_scheme(rng) -> None:
     check(f"... where the scheme before 2 Dec lost a cloud between depths in {lost} of them", lost >= 40)
 
 
-def check_profile(name: str, text: str, lean: bool, rng) -> None:
+def check_profile(name: str, text: str, lights_set: bool, rng) -> None:
+    """The fog profile in the cloud renderer's lights set (lights_set) or its full set: the two with the lights
+    (patch_dxil.CLOUD_SETS)."""
     ir = P.Ir(text)
     site = P.find_cloud_step(ir)
     uv = P.find_screen_uv(ir)
-    patched, _ = P.patch_clouds(text, lean=lean)
-    tag = f"{name}{' lean' if lean else ''}"
+    patched, _ = P.patch_clouds(text, leave_out=P.CLOUD_SETS["lights"] if lights_set else ())
+    tag = f"{name}{' lights set' if lights_set else ''}"
     nx, ny = P.FOG_PROFILE_N
     # the recording thread: threads at random places, some at cells' centres
     cu = (rng.integers(0, nx, LANES) + 0.5) / nx
@@ -851,7 +853,7 @@ def check_merge(name: str, text: str, rng) -> None:
     cells = np.cumsum(rng.uniform(0, 3, (ny, nx, 4)) * (rng.random((ny, nx, 1)) < 0.8), 2)
     cells[rng.random((ny, nx)) < 0.2, 1] = 0  # (a depth after clear air: not stored)
     stamps = np.full((ny, nx), (frame - 1) & 0xFFFF | 0x10000, np.int64)
-    stamps[rng.random((ny, nx)) < 0.1] = (frame - 9) & 0xFFFF | 0x10000
+    stamps[rng.random((ny, nx)) < 0.1] = (frame - P.LAMP_FRESH_FRAMES - 5) & 0xFFFF | 0x10000  # (stale)
     # the cells' surfaces: most far, some within the profile (the airframe in front)
     surf = np.stack([np.where(rng.random((ny, nx)) < 0.4, rng.uniform(2, 150, (ny, nx)), 1e5),
                      rng.uniform(0, 0.3, (ny, nx)), rng.uniform(0, 6, (ny, nx))], 2)
@@ -979,7 +981,7 @@ def check_merge(name: str, text: str, rng) -> None:
     check(f"{name}: the samples at the middles of their shares (no jitter)", bool(np.all(got_xi == P.LAMP_SAMPLE_AT)))
     # the header: fresh, with lamps; else nothing more is read
     check(f"{name}: lamps in a fresh table", bool(np.all(np.asarray(e("%mod.lmn.has"), bool))))
-    for what, head in (("a stale table", {"frame": frame - 9}), ("an empty table", {"count": 0}),
+    for what, head in (("a stale table", {"frame": frame - P.LAMP_FRESH_FRAMES - 5}), ("an empty table", {"count": 0}),
                        ("a table never written", None), ("a table of the first layout (its stamp's bit)", 0x10000),
                        ("a table of 28 Nov's tracer (its maps in the world's axes; its stamp's bit)", P.LAMP_STAMP_28NOV)):
         w2 = words.copy()
@@ -1540,6 +1542,35 @@ def check_shadow_maps(rng) -> None:
           and shut[0] == 0.0 and abs(shut[1] - 2.0) < 1e-6 and abs(half[0] - 9 / 14) < 1e-9 and 0.5 < half[1] < 1.0)
 
 
+def check_sets(variants: list) -> None:
+    """The cloud renderer's sets (patch_dxil.CLOUD_SETS) as the manifest builds them, and the lights' code only in the
+    two with the lights: the fog profile (apply_cloud_fog_profile, %mod.fp.) cost the cloud pass 2.5-3 % with the
+    lights off (4 Dec), so the plain and sides sets must not have it, nor the tilt patch (%mod.tv., %mod.pl.)."""
+    manifest = json.loads((ROOT / "shaders" / "manifest.json").read_text())
+    entries = [t for t in manifest["patches"] if t["entry"] == "ch_volumetric_clouds_render"]
+    sets = {}
+    for t in entries:
+        args = t.get("args", {})
+        sets[t.get("out", "")] = tuple(sorted(set(P.LEAN_LEAVE_OUT if args.get("lean") else ())
+                                              | set(args.get("leave_out", ()))))
+    want = {k: tuple(sorted(v)) for k, v in P.CLOUD_SETS.items()}
+    check(f"the manifest's cloud sets are patch_dxil.CLOUD_SETS ({len(entries)} entries)", sets == want,
+          f"{sets} against {want}")
+    def features(patched: str) -> tuple[bool, bool]:
+        return "%mod.fp." in patched, "%mod.tv." in patched or "%mod.pl." in patched
+
+    for f in variants:
+        text = f.read_text(encoding="utf-8", errors="replace")
+        # (what the variant takes at all: the full set's; some have no short march for the tilt patch)
+        can_profile, can_tilt = features(P.patch_clouds(text, leave_out=P.CLOUD_SETS["full"])[0])
+        check(f"{f.name.split('.')[0]} full set: the fog profile in it", can_profile)
+        for name, leave_out in P.CLOUD_SETS.items():
+            profile, tilt = features(P.patch_clouds(text, leave_out=leave_out)[0])
+            check(f"{f.name.split('.')[0]} set {name or 'plain'}: the fog profile {'in' if profile else 'out'}, "
+                  f"the tilt patch {'in' if tilt else 'out'}",
+                  profile == (can_profile and "lights" not in leave_out) and tilt == (can_tilt and "tilt" not in leave_out))
+
+
 def main() -> int:
     rng = np.random.default_rng(24)
     check_fill_limit()
@@ -1551,6 +1582,7 @@ def main() -> int:
     sample = clouds[::14]
     for k, f in enumerate(sample):
         check_profile(f.name.split(".")[0], f.read_text(encoding="utf-8", errors="replace"), k % 2 == 0, rng)
+    check_sets(sample[:2])
     merges = sorted((DISASM / "ph_volumetric_clouds_merge").glob("0x*.asm"))
     for f in merges:
         check_merge(f.name.split(".")[0], f.read_text(encoding="utf-8", errors="replace"), rng)

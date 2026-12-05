@@ -55,11 +55,13 @@ def write_names() -> None:
 
 
 def remove_stale(since: float) -> list[Path]:
-    """Delete the shaders in build/shaders (and its full/) that this build didn't write (older than since): variants
-    the patches now leave alone, removed targets, sources missing from this copy. The add-on loads whatever is there
-    as a replacement, so an old file would keep an old patch running (as 211 ph_base variants from 2 Nov did until
-    24 Nov). The installer starts from an empty folder anyway. Only after a build without failures."""
-    stale = [p for d in (OUT, OUT / "full") if d.exists() for p in d.glob("*.cso") if p.stat().st_mtime < since]
+    """Delete the shaders in build/shaders (and the cloud renderer's set folders in it: sides/, lights/, full/) that
+    this build didn't write (older than since): variants the patches now leave alone, removed targets, sources missing
+    from this copy. The add-on loads whatever is there as a replacement, so an old file would keep an old patch
+    running (as 211 ph_base variants from 2 Nov did until 24 Nov). The installer starts from an empty folder anyway.
+    Only after a build without failures."""
+    sets = [OUT / d for d in ("sides", "lights", "full")]
+    stale = [p for d in (OUT, *sets) if d.exists() for p in d.glob("*.cso") if p.stat().st_mtime < since]
     for p in stale:
         p.unlink()
     return stale

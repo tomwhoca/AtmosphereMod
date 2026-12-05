@@ -693,8 +693,9 @@ Store or Steam version. Systems that have been reported will be added here.
      also drag `FlightSimulator2024.exe` into the installer's window). If it
      can't find your Community folder, it asks for that too;
    - extracts the sim's shaders from **your own copy of the game** and patches
-     them on your PC, one at a time, in a work folder it deletes afterwards (the
-     mod contains none of the game's files). This takes several minutes;
+     them on your PC, on up to four CPU cores at once, in a work folder it
+     deletes afterwards (the mod contains none of the game's files). This takes
+     a few minutes;
    - puts the patched shaders and `tunables.ini` into
      `%LOCALAPPDATA%\AtmosphereMod`;
    - installs the add-on next to ReShade, the EFB app into your Community
@@ -717,8 +718,13 @@ The game's own files stay untouched: the add-on swaps shaders in memory as the
 sim creates them. The installer's log is in
 `%LOCALAPPDATA%\AtmosphereMod\logs\install.log`.
 
-Patching on several CPU cores at once is faster, but it froze one user's PC, so
-it's off by default. To try it, run `Install AtmosphereMod.cmd --workers 4` from
+While it patches, the installer keeps several CPU cores fully busy for a few
+minutes. One user's overclocked PC froze under that load. If your PC freezes or
+restarts during the install, start it again and run the installer again: it
+notices that the last run didn't finish and patches on one core from then on.
+That takes longer, but it's the lightest load. (To let it use several cores
+again, delete `patch on one core.txt` in `%LOCALAPPDATA%\AtmosphereMod`.) To use
+one core from the start, run `Install AtmosphereMod.cmd --one-core` from
 Command Prompt, in the folder you unzipped.
 
 ### After a sim update
