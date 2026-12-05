@@ -216,6 +216,26 @@ shipping values are now 10 m and 10 %), solid clouds 0.5.
   </tr>
 </table>
 
+### Aircraft lights in cloud
+
+With the mod only, at night: the aircraft's own lights in the fog and the
+cloud (`C39`, which needs the sim's Raytraced Shadows). Taken on the night of
+2 December 2026, in an A350 taking off from Munich.
+
+<table>
+  <tr>
+    <td width="50%"><img src="Screenshots/lights-in-cloud-munich-cockpit.jpg" alt="The landing lights glowing in the fog over the runway's centre-line lights, from the cockpit"></td>
+    <td width="50%"><img src="Screenshots/lights-in-cloud-munich-wing.jpg" alt="The wing and the engine in the dark cloud, the red navigation light glowing at the wingtip"></td>
+  </tr>
+  <tr>
+    <td><b>Taking off in fog</b> at Munich: the landing lights fill the fog ahead with a soft glow over the runway's centre-line lights.</td>
+    <td><b>In the cloud</b> two minutes later: the red navigation light glows in the droplets around the wingtip, and the cloud below the wing is lit softly by the aircraft's lights.</td>
+  </tr>
+  <tr>
+    <td colspan="2"><sub>METAR <code>EDDM 022120Z AUTO 09005KT 060V130 1200 0900 R08L/1500D R08R/1000N BCFG OVC001 M02/M02 Q1033 BECMG 0700 FZFG</code></sub></td>
+  </tr>
+</table>
+
 ### Thunderstorms
 
 Near Manaus in the late afternoon, with thunderstorms switched on (`C32`,
