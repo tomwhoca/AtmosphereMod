@@ -40,6 +40,8 @@ JS_RULES = [
     (r"\bPointerEvent\b|['\"]pointer(down|move|up|enter|leave|cancel)['\"]|\.onpointer", "no pointer events (measured): mouse events only"),
     (r"\bIntersectionObserver\b", "IntersectionObserver: assumed missing (WebKit 604)"),
     (r"\btouch(start|move|end)\b", "touch events: the tablet is driven by the mouse (assumed)"),
+    (r"\bh\(\s*[\"'](ul|ol|li)[\"']|createElement\(\s*[\"'](ul|ol|li)[\"']",
+     "ul, ol and li show no markers on the tablet (seen in the sim 2026-12-05): use steps() from controls.ts"),
 ]
 
 

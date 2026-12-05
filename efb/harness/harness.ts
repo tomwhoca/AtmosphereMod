@@ -249,6 +249,8 @@ function log(line: string): void {
 class HarnessHost implements Host {
   /** The app's version: "dev (harness)", or ?app=0.8.0 in the page's address (screenshots of a release). */
   public readonly version = new URLSearchParams(location.search).get("app") || "dev (harness)";
+  /** The Performance Guide's charts: dev.js copies them from docs/performance. */
+  public readonly assets = "build/Assets";
   /** The performance report's way out: nothing reaches the sheet from here; the harness answers as its script would
    * when the post can't be read (as in the sim): the post's answer unreadable, the confirmation ok. */
   /** Community Presets: a library in memory (two samples), so nothing reaches the server from here. */

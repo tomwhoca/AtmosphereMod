@@ -478,8 +478,20 @@ export const UI_CSS = units(`
 .atmo-ui .news-line { font-size: 13u; line-height: 1.4; color: var(--text-2); margin-bottom: 4u; }
 .atmo-ui .news-label { color: var(--text); }
 .atmo-ui .q { font-size: 13u; color: var(--text-2); margin-top: 14u; }
-.atmo-ui .steps { margin: 6u 0 0; padding-left: 20u; font-size: 14u; line-height: 1.45; color: var(--text-2); }
-.atmo-ui .steps li { margin-bottom: 6u; }
+/* a list (controls.ts steps()): its markers are text, the tablet draws none */
+.atmo-ui .steps { margin: 6u 0 0; font-size: 14u; line-height: 1.45; color: var(--text-2); }
+.atmo-ui .steps .step-item { display: flex; margin-bottom: 6u; }
+.atmo-ui .steps .step-mark { flex: 0 0 auto; width: 16u; margin-right: 6u; text-align: right; }
+.atmo-ui .steps .step-text { flex: 1 1 auto; min-width: 0; }
+/* the Performance Guide: headings, bold, and each chart in the app's theme (the other theme's hidden) */
+.atmo-ui .guide-top { margin: 0 0 6u; }
+.atmo-ui .guide-h2 { font-family: var(--f-med); font-size: 17u; color: var(--text); margin: 20u 0 6u; }
+.atmo-ui .guide-h3 { font-family: var(--f-med); font-size: 15u; color: var(--text); margin: 16u 0 4u; }
+.atmo-ui .sheet-body b { font-family: var(--f-med); font-weight: normal; color: var(--text); }
+.atmo-ui .guide-img { margin: 8u 0 14u; }
+.atmo-ui .guide-img img { display: block; width: 100%; height: auto; }
+.atmo-ui .guide-img img.light, .atmo-ui.light .guide-img img.dark { display: none; }
+.atmo-ui.light .guide-img img.light { display: block; }
 .atmo-ui .details { margin: 4u 0 8u; padding: 10u 12u; border-radius: 12u; font-size: 11u; color: var(--text-2);
   white-space: pre-wrap; word-wrap: break-word; background: var(--fill); }
 

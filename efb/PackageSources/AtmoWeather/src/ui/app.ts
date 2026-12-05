@@ -15,7 +15,7 @@ import { icon } from "./icons";
 import { PRESET_DEFAULT, sameName, Store } from "./model";
 import { CLOUD_TABS, overviewPage, settingsPage, SKY_TABS } from "./pages";
 import { presetsPage } from "./presetsPage";
-import { reportSheet, shareSheet, Sheet, whatsNewSheet } from "./sheets";
+import { guideSheet, reportSheet, shareSheet, Sheet, whatsNewSheet } from "./sheets";
 import { THEME_CHOICES, UI_CSS } from "./theme";
 import { SheetName, toolsPage } from "./toolsPage";
 import { latestRelease } from "./update";
@@ -264,7 +264,7 @@ export function mount(root: HTMLElement, host: Host): () => void {
     scroll.innerHTML = "";
     scroll.scrollTop = 0;
     const ps = pageScope;
-    scroll.appendChild(def.id === "overview" ? overviewPage(ps, store, go, latest)
+    scroll.appendChild(def.id === "overview" ? overviewPage(ps, store, go, latest, openSheet)
       : def.id === "sky" ? settingsPage(ps, store, SKY_TABS())
       : def.id === "clouds" ? settingsPage(ps, store, CLOUD_TABS(), true)
       : def.id === "presets" ? presetsPage(ps, store, focusName, community, openShare, jump)
@@ -294,6 +294,7 @@ export function mount(root: HTMLElement, host: Host): () => void {
     }
     sheetScope = new Scope();
     shown = name === "news" ? whatsNewSheet(sheetScope, closeNews, (url) => host.openUrl(url))
+      : name === "guide" ? guideSheet(sheetScope, () => sheetName.set(""), (url) => host.openUrl(url), host.assets)
       : name === "share" ? shareSheet(sheetScope, store, sharing, community, () => sheetName.set(""), sharingTarget)
       : reportSheet(sheetScope, store, report);
     dragToScroll(sheetScope, shown.body);

@@ -15,6 +15,7 @@ import build_efb  # noqa: E402
 
 def main():
     build_efb.write_defaults()
+    build_efb.write_guide()
     test = build_efb.APP / "test" / "settings.test.js"
     sys.exit(subprocess.run([str(build_efb.NODE), str(test)], cwd=build_efb.APP).returncode)
 

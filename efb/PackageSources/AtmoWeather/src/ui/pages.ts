@@ -8,7 +8,8 @@ import { icon } from "./icons";
 import { aboutTile } from "./about";
 import { CATEGORIES, categoryPosition, decode, Decoded, flightCategory, hazeReading, layersText } from "./metar";
 import { PRESET_DEFAULT, sameName, Store } from "./model";
-import { newer, RELEASE_PAGE, TROUBLESHOOTING } from "./update";
+import { GUIDE_PAGE, newer, RELEASE_PAGE, TROUBLESHOOTING } from "./update";
+import type { SheetName } from "./toolsPage";
 
 /** To a page; `target` a place on it ("community": the Presets page's Community Presets). */
 export type Go = (page: string, target?: string) => void;
@@ -29,7 +30,8 @@ const ADDON_WAIT_MS = 20000;
 /** Where the METARs come from (the sim's weather now; other sources, as ActiveSky or StrataWx, may follow). */
 const METAR_SOURCE = "the sim";
 
-export function overviewPage(scope: Scope, store: Store, go: Go, latest: Value<string | undefined>): HTMLElement {
+export function overviewPage(scope: Scope, store: Store, go: Go, latest: Value<string | undefined>,
+                             openSheet: (s: SheetName) => void): HTMLElement {
   // ---- the weather now, as it's drawn: the visibility with the haze (from the METAR, by hand, or the sim's own, as
   // the settings and the mod's switch have it), the clouds and how they're drawn, the rest of the METAR, its flight
   // category from LIFR to VFR, and the METAR as it came
@@ -251,11 +253,18 @@ export function overviewPage(scope: Scope, store: Store, go: Go, latest: Value<s
       h("span", { class: "right", text: "Tap one to load it" })),
     chips);
 
+  // ---- the Performance Guide: in a sheet here, or on GitHub in the PC's browser
+  const perfTile = h("div", { class: "tile sky wide" }, tileLabel("tools", "Performance"),
+    h("p", { class: "tp", text: "Learn more about how the mod affects your sim's performance, and what the "
+                                + "performance reports you've sent show." }),
+    h("div", { class: "actions" }, button(scope, "Read the guide", "primary", () => openSheet("guide")),
+      button(scope, "Open in browser", "", () => store.host.openUrl(GUIDE_PAGE))));
+
   // ---- about the mod, and how to support it (the user's wish, 2026-11-21; also at the end of What's New)
   const about = aboutTile(scope, (url) => store.host.openUrl(url));
 
   return h("div", null, fogNotice(scope, store),
-           h("div", { class: "tiles" }, wxTile, addonTile, linkTile, presetTile, about));
+           h("div", { class: "tiles" }, wxTile, addonTile, linkTile, presetTile, perfTile, about));
 }
 
 /** The weather as the sim draws it now, by the mod's switch and settings: the visibility (the haze's, with the

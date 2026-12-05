@@ -10,6 +10,12 @@ const globalExternals = require("@fal-works/esbuild-plugin-global-externals");
 fs.rmSync(path.join(__dirname, "dist"), { recursive: true, force: true });
 fs.mkdirSync(path.join(__dirname, "dist", "Assets"), { recursive: true });
 fs.copyFileSync(path.join(__dirname, "src", "Assets", "app-icon.svg"), path.join(__dirname, "dist", "Assets", "app-icon.svg"));
+// the Performance Guide's charts (src/guide.ts names them), each in a dark and a light version
+const GUIDE_CHARTS = path.join(__dirname, "..", "..", "..", "docs", "performance");
+fs.mkdirSync(path.join(__dirname, "dist", "Assets", "guide"));
+for (const f of fs.readdirSync(GUIDE_CHARTS).filter((n) => n.endsWith(".svg"))) {
+  fs.copyFileSync(path.join(GUIDE_CHARTS, f), path.join(__dirname, "dist", "Assets", "guide", f));
+}
 
 esbuild
   .build({

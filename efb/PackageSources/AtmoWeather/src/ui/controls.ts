@@ -58,6 +58,14 @@ export function section(title: string, iconName: string, ...children: (Node | nu
 }
 
 /** A tile's label: its icon and its name (and what follows, at the right). */
+/** A list, its markers drawn as text (1., 2., ... or bullets): the tablet draws no markers for ul and ol (seen in
+ * the sim, 2026-12-05). Each item: its text, or nodes (bold in it). */
+export function steps(numbered: boolean, ...items: (string | (Node | string)[])[]): HTMLElement {
+  return h("div", { class: "steps" }, ...items.map((item, i) =>
+    h("div", { class: "step-item" }, h("span", { class: "step-mark", text: numbered ? `${i + 1}.` : "\u2022" }),
+      h("span", { class: "step-text" }, ...(typeof item === "string" ? [item] : item)))));
+}
+
 export const tileLabel = (iconName: string, text: string, ...more: (Node | null)[]): HTMLElement =>
   h("div", { class: "tlabel" }, icon(iconName), h("span", { text }), ...more);
 

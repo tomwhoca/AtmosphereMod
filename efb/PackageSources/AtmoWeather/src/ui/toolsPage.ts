@@ -9,7 +9,7 @@ import { h, Scope, Value } from "./dom";
 import { bugReportUrl } from "./update";
 import { Store } from "./model";
 
-export type SheetName = "" | "news" | "report" | "share";
+export type SheetName = "" | "news" | "report" | "share" | "guide";
 
 export function toolsPage(scope: Scope, store: Store, theme: Value<string>, open: (s: SheetName) => void): HTMLElement {
   const live = new Value(false);

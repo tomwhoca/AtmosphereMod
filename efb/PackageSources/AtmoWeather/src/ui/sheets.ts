@@ -1,16 +1,19 @@
 // The sheets over the app: What's new (once per release that has news, and from Tools), the performance report
-// (from Tools: measure, review what will be sent with the user's answers, send) and sharing a preset in Community
-// Presets (from Presets). Their logic: src/whatsnew.ts, src/report.ts and src/community.ts.
+// (from Tools: measure, review what will be sent with the user's answers, send), the Performance Guide (from Home)
+// and sharing a preset in Community Presets (from Presets). Their logic: src/whatsnew.ts, src/report.ts,
+// src/guide.ts (made from docs/performance.md) and src/community.ts.
 
 import { changesFromDefault, CommunityApi, installIdOf, MY_SHARES_KEY, MyShare, mySharesOf } from "../community";
+import { GUIDE, GUIDE_TITLE, GuideBlock } from "../guide";
 import { NAME_RULE, PRESET_NAME_MAX, presetChar, presetName } from "../presets";
 import { IMPRESSION, LIMITED_BY, PHASE_TEXT, PerfReportModel, Step, STUTTERS, WEATHER } from "../report";
 import { PREVIOUS, WHATS_NEW } from "../whatsnew";
 import { aboutTile } from "./about";
-import { button, choice, sheet, switchEl, textField } from "./controls";
+import { button, choice, sheet, steps, switchEl, textField } from "./controls";
 import { h, Scope, Value } from "./dom";
 import { icon } from "./icons";
 import { sameName, Store } from "./model";
+import { GUIDE_PAGE } from "./update";
 
 /** The author last typed when sharing, offered next time. */
 const AUTHOR_KEY = "atmo-ui-author";
@@ -43,6 +46,42 @@ export function whatsNewSheet(scope: Scope, close: () => void, openUrl: (url: st
                h("div", { class: "actions end" }, button(scope, "Got it", "", close)));
 }
 
+/** A text with **bold** in it, as nodes. */
+function rich(text: string): (Node | string)[] {
+  return text.split("**").map((part, i) => i % 2 ? h("b", { text: part }) : part);
+}
+
+/** The Performance Guide: the text and charts of docs/performance.md (src/guide.ts), each chart in the app's theme
+ * (both are loaded, the theme's shown); the same page on GitHub in the PC's browser. */
+export function guideSheet(scope: Scope, close: () => void, openUrl: (url: string) => void, assets: string): Sheet {
+  const browser = () => button(scope, "Open in browser", "", () => openUrl(GUIDE_PAGE));
+  const chart = (name: string, alt: string, theme: string) => {
+    const img = h("img", { class: theme });
+    img.src = `${assets}/guide/${name}-${theme}.svg`;
+    img.alt = alt;
+    return img;
+  };
+  const block = (b: GuideBlock): HTMLElement => {
+    switch (b.k) {
+      case "h2":
+        return h("div", { class: "guide-h2", text: b.t });
+      case "h3":
+        return h("div", { class: "guide-h3", text: b.t });
+      case "note":
+        return h("div", { class: "news-text small" }, ...rich(b.t));
+      case "ul":
+      case "ol":
+        return steps(b.k === "ol", ...b.items.map(rich));
+      case "img":
+        return h("div", { class: "guide-img" }, chart(b.name, b.alt, "dark"), chart(b.name, b.alt, "light"));
+      default:
+        return h("div", { class: "news-text" }, ...rich(b.t));
+    }
+  };
+  return sheet(scope, GUIDE_TITLE, close, h("div", { class: "actions guide-top" }, browser()), ...GUIDE.map(block),
+               h("div", { class: "actions end" }, browser(), button(scope, "Close", "primary", close)));
+}
+
 export function reportSheet(scope: Scope, store: Store, model: PerfReportModel): Sheet {
   const at = (el: HTMLElement, ...steps: Step[]): HTMLElement => {
     scope.add(model.step.watch((s) => { el.style.display = steps.indexOf(s) >= 0 ? "" : "none"; }));
@@ -54,13 +93,12 @@ export function reportSheet(scope: Scope, store: Store, model: PerfReportModel):
   const intro = at(h("div", null,
     p("This measures what AtmosphereMod costs on your PC and sends me the result, with your PC's and the sim's "
       + "settings, so I can see where the mod runs well and where it needs work."),
-    h("ol", { class: "steps" },
-      h("li", { text: "Find a view with clouds (most of the mod's cost is in them) and hold it still: pause the sim or "
-                      + "slew. Keep other windows off the sim meanwhile. A frame-rate cap is fine: the GPU's time per "
-                      + "frame shows the cost anyway." }),
-      h("li", { text: "Tap Start. For about 36 seconds the mod switches itself on, off and on again while the frames "
-                      + "are timed. Don't touch anything meanwhile; you can close the tablet." }),
-      h("li", { text: "Check what will be sent, add how the mod runs for you, and tap Send. Nothing is sent before." })),
+    steps(true,
+      "Find a view with clouds (most of the mod's cost is in them) and hold it still: pause the sim or slew. Keep "
+      + "other windows off the sim meanwhile. A frame-rate cap is fine: the GPU's time per frame shows the cost anyway.",
+      "Tap Start. For about 36 seconds the mod switches itself on, off and on again while the frames are timed. Don't "
+      + "touch anything meanwhile; you can close the tablet.",
+      "Check what will be sent, add how the mod runs for you, and tap Send. Nothing is sent before."),
     h("div", { class: "actions" }, button(scope, "Start", "primary", () => model.start()),
       button(scope, "Close", "", () => model.close()))), "intro");
 

@@ -50,6 +50,8 @@ const FIELD_ID = "atmo-ui-text";
 
 export class SimHost implements Host {
   public readonly version: string;
+  /** The shell's BASE_URL/Assets (the UI module's bundle has no BASE_URL). */
+  public readonly assets = "coui://html_ui/efb_ui/efb_apps/AtmoWeather/Assets";
   private readonly drops: (() => void)[] = [];
   private readonly states: ((s: AddonState) => void)[] = [];
   private readonly panels: ((p: Panel) => void)[] = [];

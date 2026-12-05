@@ -12,6 +12,9 @@ export const RELEASE_PAGE = "https://github.com/tomwhoca/AtmosphereMod/releases/
 /** The README's troubleshooting entry for an add-on that doesn't answer (Home's Add-on tile links there): its
  * heading, "The EFB app says "No answer"", as GitHub makes it an anchor. */
 export const TROUBLESHOOTING = "https://github.com/tomwhoca/AtmosphereMod#the-efb-app-says-no-answer";
+/** The Performance Guide on GitHub (docs/performance.md; the app shows the same text, src/guide.ts), for reading
+ * in the PC's browser. */
+export const GUIDE_PAGE = "https://github.com/tomwhoca/AtmosphereMod/blob/main/docs/performance.md";
 /** GitHub's form for a new issue (it asks the user to sign in first). */
 export const NEW_ISSUE = "https://github.com/tomwhoca/AtmosphereMod/issues/new";
 

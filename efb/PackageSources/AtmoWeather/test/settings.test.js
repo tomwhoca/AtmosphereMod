@@ -761,6 +761,27 @@ check(spec("C39").kind === "switch" && spec("C39").needs === "C0" && spec("C39")
           "update: a bug report's address, the template and the versions filled in");
   }
 
+  // ---- the Performance Guide (src/guide.ts, made from docs/performance.md by tools/build_efb.py)
+  {
+    const { GUIDE, GUIDE_TITLE } = app.guide;
+    const texts = GUIDE.flatMap((b) => b.items || [b.t || b.alt]);
+    const all = texts.join("\n");
+    const imgs = GUIDE.filter((b) => b.k === "img").map((b) => b.name);
+    check(GUIDE_TITLE === "Performance Guide" && GUIDE.length > 20 && imgs.length >= 8
+          && GUIDE.filter((b) => b.k === "h2").length >= 4,
+          `guide: a title, headings, text and charts (${GUIDE.length} blocks, ${imgs.length} charts)`);
+    check(new Set(imgs).size === imgs.length && imgs.every((n) => /^[a-z0-9-]+$/.test(n))
+          && GUIDE.filter((b) => b.k === "img").every((b) => b.alt.length > 10),
+          "guide: each chart once, a plain name, a description");
+    check(texts.every((t) => t.split("**").length % 2 === 1),
+          "guide: each **bold** closed");
+    const leftover = ["](", "<picture", "<!--", "repo only", "`"].filter((m) => all.indexOf(m) >= 0);
+    check(leftover.length === 0, `guide: no Markdown or HTML left in the app's text (${leftover.join(" ")})`);
+    const words = all.replace(/\*\*/g, "").toLowerCase();
+    const banned = [/\bradar\b/, /\ba\/b\b/, /\bwe\b/, /\bour\b/, /\bus\b/, /developer=/].filter((re) => re.test(words));
+    check(banned.length === 0, `guide: nothing unreleased, no dev aids, "I" not "we" (${banned.join(" ")})`);
+  }
+
   fs.rmSync(out, { force: true });
   console.log(failures ? "FAILED" : "all checks passed");
   process.exit(failures ? 1 : 0);

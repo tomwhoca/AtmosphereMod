@@ -60,6 +60,8 @@ export interface TextEvents {
 export interface Host {
   /** The mod's version (the EFB app's). */
   readonly version: string;
+  /** The app's Assets folder, as an address (the Performance Guide's charts are in its guide folder). */
+  readonly assets: string;
   /** A message to the add-on (AtmosphereMod.Settings): {get}, {set: {T3: 4.5}}, {enabled}, ... */
   send(data: unknown): void;
   /** Each state message from the add-on as it arrives. Returns the unsubscribe. */
