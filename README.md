@@ -853,7 +853,8 @@ at once and are saved to `tunables.ini`.
 - A **value bar** shows a setting's value: drag or tap along it, or step it
   with − and + (hold them down to keep going).
 - **ⓘ** beside a setting's name opens its description below the row: what
-  happens in reality, and what the setting does.
+  happens in reality (for the settings modelled on it), and what the setting
+  does.
 - **↺** beside it puts the default back. It shows only while the setting
   differs from its default.
 - A greyed setting says why it has no effect now: its main switch is off, for

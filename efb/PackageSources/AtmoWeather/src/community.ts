@@ -7,7 +7,7 @@
 
 import { DEFAULTS } from "./defaults";
 import { settingsInWords } from "./presets";
-import { TABS } from "./specs";
+import { NOT_IN_PRESETS, TABS } from "./specs";
 
 export const COMMUNITY_URL = "https://atmospheremod-presets.tomwhoca.workers.dev";
 /** A request gives up after this long. */
@@ -233,10 +233,11 @@ export const WEB_COMMUNITY: CommunityApi = {
 // ---- versions: which have the same settings as the one installed
 
 /** The settings a preset of this version shares: the look (T and C), not C13-C15 (the aircraft's) nor R (the
- * weather radar's), as the add-on's export and the server do. */
+ * weather radar's) nor the ones presets leave out (NOT_IN_PRESETS: Aircraft lights in cloud), as the add-on's export
+ * and the server do. */
 export const OWN_KEYS: readonly string[] = Object.keys(DEFAULTS).filter((k) => {
   const m = /^([TC])(\d+)$/.exec(k);
-  return !!m && (m[1] === "T" || +m[2] < 13 || +m[2] > 15);
+  return !!m && (m[1] === "T" || +m[2] < 13 || +m[2] > 15) && NOT_IN_PRESETS.indexOf(k) < 0;
 });
 
 export interface SettingsDiff {

@@ -104,8 +104,9 @@ console.log(JSON.stringify(out));
     check(res["few"] == "values: too few to be a preset", "rules: a preset has values")
     check(res["shareable"] == [True, False, False, True], f"rules: shareable keys ({res['shareable']})")
     check(res["canon"] == "C2=2;C10=1;T1=3", f"rules: canonical order ({res['canon']})")
-    check(len(app_keys) > 40 and res["notShared"] == [],
-          f"rules: every setting the app ships is shareable (else versions differ falsely: {res['notShared']})")
+    check(len(app_keys) > 40 and res["notShared"] == ["C39"],
+          f"rules: every setting the app ships is shareable but Aircraft lights in cloud, which presets leave out "
+          f"(else versions differ falsely: {res['notShared']})")
     check(res["order"] == ["0.8", "0.9.1", "0.9.1-beta", "0.10.0", "1.0"], f"rules: version order ({res['order']})")
 
 

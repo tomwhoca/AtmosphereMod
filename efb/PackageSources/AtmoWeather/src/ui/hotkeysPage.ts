@@ -28,7 +28,7 @@ export function hotkeysPage(scope: Scope, store: Store): HTMLElement {
     const row = h("div", { class: "row hotkey" },
       h("div", { class: "text" }, h("div", { class: "label" }, h("span", { text: action.label }), info)),
       h("div", { class: "hk" }, keys, h("div", { class: "btns" }, change, clear, dflt)),
-      tipPanel(action.tip));
+      tipPanel(action.tip, false, false, false));
     scope.listen(info, "click", () => toggleTip(row));
     refresh.push(() => {
       const all = keysNow();

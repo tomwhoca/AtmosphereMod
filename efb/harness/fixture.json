@@ -215,6 +215,7 @@
   "learning": "",
   "hotkeyNote": "",
   "cloudFogOff": false,
+  "rayTracing": true,
   "otherHotkeys": [
    {
     "addon": "Glass Cockpit DLSS Fix",

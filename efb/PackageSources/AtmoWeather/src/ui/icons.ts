@@ -31,6 +31,7 @@ export const ICONS: Record<string, string> = {
   sun: svg('<circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6L7 7M17 17l1.4 1.4'
     + 'M5.6 18.4L7 17M17 7l1.4-1.4"/>'),
   haze: svg('<path d="M4 8h16M6.5 12h11M4 16h16M8.5 20h7"/>'),
+  beam: svg('<circle cx="5.5" cy="12" r="2.5"/><path d="M9.5 10L20 5.5M9.5 14L20 18.5M12.5 12h7.5"/>'),
   sliders: svg('<path d="M4.5 7h9M18.5 7h1M4.5 17h3M11.5 17h8"/><circle cx="16" cy="7" r="2.2"/><circle cx="9.5" cy="17" r="2.2"/>'),
   palette: svg('<path d="M12 3.5a8.5 8.5 0 1 0 0 17c1.4 0 1.9-1 1.4-2-.6-1.2.3-2.4 1.6-2.4h1.9a3.6 3.6 0 0 0 3.6-3.6'
     + 'C20.5 7.4 16.7 3.5 12 3.5z"/><circle cx="7.8" cy="11.5" r="1.1"/><circle cx="10.5" cy="7.6" r="1.1"/>'

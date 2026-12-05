@@ -35,6 +35,9 @@ export interface AddonState {
   /** The add-on's note on the last hotkey change (src/hotkeys.ts hotkeyNoteText). */
   hotkeyNote?: string;
   cloudFogOff?: boolean;
+  /** The sim builds its ray-tracing scene (Raytraced Shadows on), as the add-on saw in the last seconds: the
+   * switch "Aircraft lights in cloud" needs it. */
+  rayTracing?: boolean;
   /** Community Presets: the look of the preset asked for (exportPreset), to share; n counts the requests. null while
    * none was asked for; missing from an add-on without Community Presets. */
   presetExport?: { n: number; name: string; values: Record<string, number> } | null;

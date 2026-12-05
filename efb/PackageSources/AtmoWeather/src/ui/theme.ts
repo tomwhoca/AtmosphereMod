@@ -280,7 +280,7 @@ export const UI_CSS = units(`
 /* (the name takes what the control leaves: its own width never pushes the control to a line of its own) */
 .atmo-ui .row .text { flex: 1 1 0; min-width: 0; padding-right: 10u; }
 .atmo-ui .row .label { display: flex; align-items: center; }
-/* its description, on request: below the whole row, a panel in the page's colour, "In reality" and "This setting" */
+/* its description, on request: below the whole row, a panel in the page's colour, "In reality" (most) and "This setting" */
 .atmo-ui .row > .tip { display: none; flex: 1 1 100%; margin: 8u 0 4u; padding: 12u 14u; border-radius: 14u;
   font-size: 13u; color: var(--text-2); background: rgba(var(--acc), 0.09); }
 .atmo-ui .row.open > .tip { display: block; }

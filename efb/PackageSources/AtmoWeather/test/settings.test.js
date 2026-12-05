@@ -87,6 +87,18 @@ check(spec("C19").needs === "C16", "high-cloud thickness needs solid clouds");
 check(spec("T16").metarOnly && !spec("T3").metarOnly && spec("T16").toDisplay(1) === 100 && spec("T16").toRaw(50) === 0.5 &&
       spec("T16").min === 0 && spec("T16").max === 200 && spec("T16").format(100) === "100 %",
       "haze strength: 100 % is as reported, 0-200 %, only with the METAR's haze");
+// descriptions: "In reality", then "This setting" (and an experimental one's note); only "This setting" for the
+// settings not modelled on the real world (tipPanel heads them by the count)
+for (const s of TABS.flatMap((t) => t.settings)) {
+  const want = (s.reality === false ? 1 : 2) + (s.experimental ? 1 : 0);
+  check(s.tip.split("\n").length === want, `${s.key}: its description in ${want} part(s)`);
+}
+check(["C46", "T16", "C21"].every((k) => spec(k).reality === false)
+      && TABS.flatMap((t) => t.settings).filter((s) => s.reality === false).length === 3,
+      "no \"In reality\" for Fix pixelated clouds issue, Haze strength and Station radius only");
+check(spec("C39").kind === "switch" && spec("C39").needs === "C0" && spec("C39").rayTracing && spec("C39").notInPresets
+      && DEFAULTS.C39 === 0 && app.specs.NOT_IN_PRESETS.join() === "C39",
+      "Aircraft lights in cloud: off by default, needs Mod Clouds and the sim's ray tracing, kept out of presets");
 
 (async () => {
   // the store (src/ui/model.ts): the add-on's state, and the messages to it
@@ -260,9 +272,11 @@ check(spec("T16").metarOnly && !spec("T3").metarOnly && spec("T16").toDisplay(1)
           "community: by version(s); search in any case, in author and description");
     // versions: the same settings as this one's, or not
     const { OWN_KEYS, settingsDiff, compatibleVersions, diffShort, diffNote, sameSettings } = app.community;
-    check(OWN_KEYS.length === Object.keys(DEFAULTS).length && OWN_KEYS.indexOf("C37") >= 0
+    check(OWN_KEYS.length === Object.keys(DEFAULTS).length - 1 && OWN_KEYS.indexOf("C37") >= 0
+          && OWN_KEYS.indexOf("C39") < 0
           && OWN_KEYS.every((k) => /^(T\d+|C(\d|1[0-2]|1[6-9]|[2-9]\d)\d*)$/.test(k)),
-          `community: this version's shared settings: every default but the aircraft's and the radar's (${OWN_KEYS.length})`);
+          `community: this version's shared settings: every default but the aircraft's, the radar's and Aircraft lights `
+          + `in cloud (${OWN_KEYS.length})`);
     const older = OWN_KEYS.filter((k) => k !== "C9" && k !== "C34" && k !== "T7");
     const d = settingsDiff(older.concat(["C40"]));
     check(d.lacks.join() === "T7,C9,C34" && d.extra.join() === "C40" && !sameSettings(d)

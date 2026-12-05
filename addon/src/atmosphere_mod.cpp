@@ -480,8 +480,9 @@ struct GraphicsShader
 };
 
 // The sim's light beams (landing lights' cones in fog and cloud; additive, drawn before the clouds' merge). The mod's
-// own aircraft lights in cloud replace them while own_lights_active(): C39 (an experiment since 24 Nov, notes/aircraft-
-// lights.md; 0 = the sim's beams as they are) and MSFS's TLAS (Raytraced Shadows): cs_ApplyLights copies the lamps
+// own aircraft lights in cloud replace them while own_lights_active(): C39 (the app's switch "Aircraft lights in
+// cloud", off by default; notes/aircraft-lights.md) with Mod Clouds on, and MSFS's TLAS (Raytraced Shadows): 0 = the
+// sim's beams as they are. cs_ApplyLights copies the lamps
 // (compute kLampsOnBit), the cloud renderer records its fog profile (the same bit), lamp_shadows.hlsl traces their
 // shadow maps after ch_deferred_shadows, the clouds' merge lights that fog (graphics kOwnLightsBit).
 // The beams themselves: their patched shaders (patch_dxil.py patch_beam_own) leave out, light by light, what the mod
@@ -490,7 +491,11 @@ struct GraphicsShader
 // as all of them were until 28 Nov: no beam, never two.
 constexpr const char *kBeamEntries[] = {"ph_deferred_omni_volumetric_spot", "ph_deferred_omni_volumetric_disk",
                                         "ph_deferred_omni_volumetric_point"};
-std::atomic<bool> g_own_lights{false};
+std::atomic<bool> g_own_lights{false};  // C39 > 0 and Mod Clouds on (C0 > 0): own_lights_bits
+// C39 as set: the app shows it and sends it. Presets leave it out (known_tunable): whether it can run depends on the
+// PC (Raytraced Shadows), not on a look.
+constexpr unsigned kOwnLightsKey = 39;  // C39
+std::atomic<float> g_own_lights_setting{0.0f};
 // ... their beams narrowed in the fog (patch_dxil.py LAMP_BEAM_FLOAT): C41, each spot's angles divided by it (1 = the
 // aircraft's own cone; the sim's cones are broad, for lighting the ground). Its square goes to CloudParams float
 // kLampBeamFloat, a spare one after the cloud constants; the lamps' copy reads it.
@@ -571,6 +576,15 @@ uint32_t shader_index_locked(uint32_t crc)
 std::atomic<uint64_t> g_tlas_va{0};
 std::atomic<uint64_t> g_tlas_frame{0};
 constexpr uint64_t kTlasFreshFrames = 2;
+// ... and when, on the steady clock (ms): the app's state says whether MSFS builds one (rayTracing, the switch
+// "Aircraft lights in cloud" greyed out without), by time, so a hitch doesn't flicker it.
+std::atomic<int64_t> g_tlas_time_ms{0};
+constexpr int64_t kRayTracingShownMs = 3000;
+int64_t steady_ms()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 struct Retired
 {
     device *dev;
@@ -635,6 +649,11 @@ uint32_t cloud_fill_bits(float c46, float c0)
 {
     const int v = c46 > 0.0f ? int(c46 + 0.5f) : 0;
     return (v & 1 && c0 > 0.0f ? kCloudFillBit : 0) | (g_developer && (v & 4) ? kCloudFillViewBit : 0);
+}
+// C39 as the lights' switch: on with Mod Clouds on (Mod Clouds off is the sim's clouds, exactly).
+bool own_lights_bits(float c39, float c0)
+{
+    return c39 > 0.0f && c0 > 0.0f;
 }
 hotkeys::Keys g_hotkeys = hotkeys::defaults();
 hotkeys::Learner g_hotkey_learner;
@@ -1024,7 +1043,8 @@ fs::path hotkeys_path()
 }
 
 // The tunables presets keep: T0..T16 (T14..T16 the add-on's own), R0..R13, C0..C37 (C36, C37 its own), C45 (soft
-// cloud edges) and C46 (the clouds' fill-in, the app's switch).
+// cloud edges) and C46 (the clouds' fill-in, the app's switch). Not C39 (Aircraft lights in cloud): it needs
+// Raytraced Shadows, so a preset shared or loaded on another PC mustn't switch it.
 bool known_tunable(char prefix, unsigned index)
 {
     return (prefix == 'T' && index < kTunableCount + 3) || (prefix == 'R' && index < kTunableCount) ||
@@ -1481,7 +1501,9 @@ void reload(device *dev)
     g_cloud_tilt_view.store(load_tunable('T', 17, 0.0f) > 0.0f, std::memory_order_relaxed);
     g_cloud_plane_light.store(std::clamp(load_tunable('C', 36, 0.0f), 0.0f, 1.0f), std::memory_order_relaxed);
     g_cloud_tops.store(std::clamp(int(load_tunable('C', 37, 2.0f)), 0, 2), std::memory_order_relaxed);
-    g_own_lights.store(load_tunable('C', 39, 0.0f) > 0.0f, std::memory_order_relaxed);  // (aircraft lights in cloud)
+    g_own_lights_setting.store(load_tunable('C', kOwnLightsKey, 0.0f), std::memory_order_relaxed);  // (lights in cloud)
+    g_own_lights.store(own_lights_bits(load_tunable('C', kOwnLightsKey, 0.0f), load_tunable('C', 0, 1.0f)),
+                       std::memory_order_relaxed);
     g_lamp_beam.store(std::clamp(load_tunable('C', 41, 4.0f), 1.0f, 20.0f), std::memory_order_relaxed);  // (their beams)
     g_lamp_glow.store(std::clamp(load_tunable('C', 42, 1.0f), 0.0f, 100.0f), std::memory_order_relaxed);  // (their glow)
     g_lamp_tex.store(std::clamp(load_tunable('C', 44, 0.7f), 0.0f, 2.0f), std::memory_order_relaxed);  // (the wisps)
@@ -3955,6 +3977,7 @@ bool on_build_acceleration_structure(command_list *cmd_list, acceleration_struct
     {
         g_tlas_va = dest.handle;
         g_tlas_frame = g_frame.load(std::memory_order_relaxed);
+        g_tlas_time_ms.store(steady_ms(), std::memory_order_relaxed);
     }
     if (fresh)
         event(reshade::log::level::info, std::string("ray tracing: ") + line + ", flags 0x" +
@@ -4364,8 +4387,8 @@ std::string settings_state(bool pending)
     }
     missing += "}";
     std::array<float, kTunableCount> ini, effective;
-    // (+ C36, the plane-cloud light, for its slider; C45, soft edges, for the app's reset; C46, the fill-in's
-    // switch; null between: not the app's)
+    // (+ C36, the plane-cloud light, for its slider; C39, the aircraft lights' switch; C45, soft edges, for the app's
+    // reset; C46, the fill-in's switch; null between: not the app's)
     std::array<float, kCloudFillKey + 1> cloud;
     cloud.fill(std::numeric_limits<float>::quiet_NaN());
     float ozone_setting;
@@ -4379,6 +4402,10 @@ std::string settings_state(bool pending)
     cloud[kCloudTunableCount] = g_cloud_plane_light.load(std::memory_order_relaxed);
     cloud[kSolidEdgeKey] = g_solid_edge.load(std::memory_order_relaxed);
     cloud[kCloudFillKey] = g_cloud_fill_setting.load(std::memory_order_relaxed);
+    cloud[kOwnLightsKey] = g_own_lights_setting.load(std::memory_order_relaxed);
+    // (MSFS builds its ray-tracing scene: Raytraced Shadows on; the aircraft lights' switch needs it)
+    const bool ray_tracing = g_tlas_va.load(std::memory_order_relaxed) != 0 &&
+                             steady_ms() - g_tlas_time_ms.load(std::memory_order_relaxed) <= kRayTracingShownMs;
     // (by index: T14, the ozone column, and T15, the haze field, which the app doesn't set but its performance
     // report lists when they differ from the defaults; T16, the haze strength)
     std::array<float, kTunableCount + 3> shown = {};
@@ -4416,6 +4443,7 @@ std::string settings_state(bool pending)
            (g_hotkey_learner.action() >= 0 ? hotkeys::kNames[g_hotkey_learner.action()] : "") +
            "\",\"hotkeyNote\":\"" + json_text(g_hotkey_learner.note()) + "\",\"cloudFogOff\":" +
            (g_cloud_fog_off.load(std::memory_order_relaxed) ? "true" : "false") +
+           ",\"rayTracing\":" + (ray_tracing ? "true" : "false") +
            ",\"otherHotkeys\":" + hotkeys::json(g_other_hotkeys) + "}";
 }
 
@@ -4612,12 +4640,16 @@ bool sync_settings(bool reload_key, void *window, bool now_changed = false)
                 g_solid_edge.store(std::clamp(c.value, 0.0f, 4000.0f), std::memory_order_relaxed);
             else if (c.prefix == 'C' && c.index == kCloudFillKey)  // (the clouds' fill-in, Fix pixelated clouds issue)
                 g_cloud_fill_setting.store(c.value, std::memory_order_relaxed);
+            else if (c.prefix == 'C' && c.index == kOwnLightsKey)  // (Aircraft lights in cloud)
+                g_own_lights_setting.store(c.value, std::memory_order_relaxed);
             else
                 continue;
             unsaved.push_back(c);
         }
-        // (the fill-in's flags: C46, and C0 as Mod Clouds)
+        // (the fill-in's flags: C46, and C0 as Mod Clouds; the lights' switch: C39, and C0)
         g_cloud_fill.store(cloud_fill_bits(g_cloud_fill_setting.load(std::memory_order_relaxed), g_cloud_tunables[0]),
+                           std::memory_order_relaxed);
+        g_own_lights.store(own_lights_bits(g_own_lights_setting.load(std::memory_order_relaxed), g_cloud_tunables[0]),
                            std::memory_order_relaxed);
         last_change = now;
     }
@@ -5032,7 +5064,9 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
     g_cloud_tilt_view.store(load_tunable('T', 17, 0.0f) > 0.0f, std::memory_order_relaxed);
     g_cloud_plane_light.store(std::clamp(load_tunable('C', 36, 0.0f), 0.0f, 1.0f), std::memory_order_relaxed);
     g_cloud_tops.store(std::clamp(int(load_tunable('C', 37, 2.0f)), 0, 2), std::memory_order_relaxed);
-    g_own_lights.store(load_tunable('C', 39, 0.0f) > 0.0f, std::memory_order_relaxed);  // (aircraft lights in cloud)
+    g_own_lights_setting.store(load_tunable('C', kOwnLightsKey, 0.0f), std::memory_order_relaxed);  // (lights in cloud)
+    g_own_lights.store(own_lights_bits(load_tunable('C', kOwnLightsKey, 0.0f), load_tunable('C', 0, 1.0f)),
+                       std::memory_order_relaxed);
     g_lamp_beam.store(std::clamp(load_tunable('C', 41, 4.0f), 1.0f, 20.0f), std::memory_order_relaxed);  // (their beams)
     g_lamp_glow.store(std::clamp(load_tunable('C', 42, 1.0f), 0.0f, 100.0f), std::memory_order_relaxed);  // (their glow)
     g_lamp_tex.store(std::clamp(load_tunable('C', 44, 0.7f), 0.0f, 2.0f), std::memory_order_relaxed);  // (the wisps)

@@ -373,10 +373,11 @@ export function fogNotice(scope: Scope, store: Store): HTMLElement {
 }
 
 /** The Sky & Haze page's groups (Mod Atmosphere, Haze, Manual Haze, Colours) and the Clouds page's (Mod clouds,
- * Sunlight, Shape, Weather). */
+ * Sunlight, Shape, Aircraft Lights, Weather). */
 /** Each group's mark. */
 const SECTION_ICON: Record<string, string> = {
-  "Haze": "haze", "Manual Haze": "sliders", "Colours": "palette", "Sunlight": "sun", "Shape": "clouds", "Weather": "rain",
+  "Haze": "haze", "Manual Haze": "sliders", "Colours": "palette", "Sunlight": "sun", "Shape": "clouds",
+  "Aircraft Lights": "beam", "Weather": "rain",
 };
 
 /** A page's main switch (Mod Atmosphere, Mod Clouds) as a tile in the page's colour: on or off in large, what that

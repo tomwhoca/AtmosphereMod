@@ -7,6 +7,9 @@ export interface SliderSpec {
   label: string;
   /** Its description, in paragraphs split at line breaks: what happens in reality, then what the setting does. */
   tip: string;
+  /** false: the description has no "In reality" part, only what the setting does: a setting for how the sim draws
+   * or uses its data, not modelled on the real world. */
+  reality?: boolean;
   /** In display units. */
   min: number;
   max: number;
@@ -34,9 +37,16 @@ export interface SwitchSpec {
   needs?: string;
   /** Its description, in paragraphs split at line breaks: what happens in reality, then what the setting does. */
   tip: string;
+  /** As SliderSpec's. */
+  reality?: boolean;
   experimental?: boolean;
   /** Live weather only: greyed out while a weather engine injects its own (AddonState.metarSource). */
   liveWeather?: boolean;
+  /** Needs the sim's ray-tracing scene (Raytraced Shadows): greyed out while the add-on finds none
+   * (AddonState.rayTracing). */
+  rayTracing?: boolean;
+  /** Kept out of presets, the PC's own and shared ones (NOT_IN_PRESETS): it depends on the PC, not on a look. */
+  notInPresets?: boolean;
 }
 
 export type Spec = SliderSpec | SwitchSpec;
@@ -111,10 +121,11 @@ export const TABS: TabSpec[] = [
       {
         kind: "slider", key: "T16", label: "Haze strength", min: 0, max: 200, step: 5, metarOnly: true,
         needs: "T0",
-        tip: "A report's visibility is measured at one spot near the ground, so the haze drawn from it can look a "
-          + "little stronger or weaker than the view you know from that place.\nScales the reported haze: 100 % "
-          + "is as reported, 50 % about doubles the visibility, 200 % about halves it. The sim's own fog and mist "
-          + "stay as they are.",
+        reality: false,
+        tip: "Scales the reported haze: 100 % is as reported, 50 % about doubles the visibility, 200 % about halves "
+          + "it. A report's visibility is measured at one spot near the ground, so the haze drawn from it can look a "
+          + "little stronger or weaker than the view you know from that place. The sim's own fog and mist stay as "
+          + "they are.",
         toDisplay: (raw) => raw * 100,
         toRaw: (d) => d / 100,
         format: (d) => `${Math.round(d)} %`,
@@ -326,12 +337,11 @@ export const TABS: TabSpec[] = [
             + "so only values above 1 make a difference.",
             0, 4, 0.25, 2, { needs: "C0" }),
       {
-        kind: "switch", key: "C46", label: "Fix pixelated clouds issue", needs: "C0",
-        tip: "A cloud that comes into view in the distance is there all at once.\nThe sim works out one pixel in 16 "
-          + "of its clouds each frame and fills in the rest from earlier frames, which beyond a few kilometres it "
-          + "doesn't check against the fresh ones. So a distant cloud that appears from behind a nearer one, or as "
-          + "you leave a cloud, looks pixelated for a second or two. This checks them, as the sim does for nearer "
-          + "clouds. Off, the sim's own way.",
+        kind: "switch", key: "C46", label: "Fix pixelated clouds issue", needs: "C0", reality: false,
+        tip: "The sim works out one pixel in 16 of its clouds each frame and fills in the rest from earlier frames, "
+          + "which beyond a few kilometres it doesn't check against the fresh ones. So a distant cloud that appears "
+          + "from behind a nearer one, or as you leave a cloud, looks pixelated for a second or two. This checks "
+          + "them, as the sim does for nearer clouds. Off, the sim's own way.",
       },
       percent("C23", "Cloud types",
               "Clouds come in kinds: dense, crisp cumulus heaps; lumpy stratocumulus decks; flat, grey stratus; "
@@ -365,6 +375,20 @@ export const TABS: TabSpec[] = [
     ],
   },
   {
+    name: "Aircraft Lights",
+    settings: [
+      {
+        kind: "switch", key: "C39", label: "Aircraft lights in cloud", needs: "C0", rayTracing: true,
+        notInPresets: true,
+        tip: "In cloud or fog, an aircraft's lights shine into the droplets around it: each beam shows as a soft "
+          + "column, a faint glow fills the cloud all around, and the airframe is lit softly through it. In clear "
+          + "air there is no beam at all.\nLights the cloud and fog around your aircraft with its own exterior "
+          + "lights, in their own colours, with the airframe's shadow in their beams, in place of the sim's light "
+          + "cones. It needs the sim's Raytraced Shadows and costs some performance. Off, the sim's own light cones.",
+      },
+    ],
+  },
+  {
     name: "Weather",
     settings: [
       percent("C20", "Clouds follow the METARs",
@@ -376,10 +400,9 @@ export const TABS: TabSpec[] = [
               + "own clouds.",
               1, { liveWeather: true }),
       plain("C21", "Station radius",
-            "A weather report describes the sky around its station, and the farther you are from it, the less it "
-            + "tells you.\nEach station's clouds apply fully within this distance and fade out over the same "
-            + "distance beyond, so the sim's own weather takes over at about twice the radius.",
-            10, 100, 5, 0, { format: (d) => `${Math.round(d)} km`, liveWeather: true }),
+            "How far each station's report reaches: its clouds apply fully within this distance and fade out over "
+            + "the same distance beyond, so the sim's own weather takes over at about twice the radius.",
+            10, 100, 5, 0, { format: (d) => `${Math.round(d)} km`, liveWeather: true, reality: false }),
       {
         kind: "switch", key: "C32", label: "Thunderstorms", experimental: true, liveWeather: true,
         tip: "A thunderstorm grows from a cumulus into a towering cumulonimbus that reaches the top of the weather "
@@ -392,3 +415,7 @@ export const TABS: TabSpec[] = [
     ],
   },
 ];
+
+/** The settings presets leave out (notInPresets): the add-on's known_tunable doesn't take them either. */
+export const NOT_IN_PRESETS: readonly string[] = TABS.reduce<string[]>(
+  (all, t) => all.concat(t.settings.filter((s) => s.kind === "switch" && s.notInPresets).map((s) => s.key)), []);

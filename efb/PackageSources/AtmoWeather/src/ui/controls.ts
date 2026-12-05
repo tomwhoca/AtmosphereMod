@@ -346,7 +346,8 @@ TABS.forEach((t) => t.settings.forEach((s) => SPECS.set(s.key, s)));
 
 /** Why a setting has no effect now, in words, or "" if it has: a manual haze setting while the haze comes from the
  * METAR (T13); a setting whose `needs` is at 0, along the chain (Cloud bases needs Solid clouds, which needs Mod
- * clouds); a live-weather setting while a weather engine injects its own (metarSource). */
+ * clouds); a live-weather setting while a weather engine injects its own (metarSource); a ray-tracing one while the
+ * sim builds no ray-tracing scene (rayTracing: Raytraced Shadows off, or an add-on without the switch). */
 export function blocked(store: Store, spec: Spec): string {
   // (the chain first: with Mod Atmosphere off, that's the reason, not Haze from METAR)
   const need = spec.needs;
@@ -366,6 +367,9 @@ export function blocked(store: Store, spec: Spec): string {
   const engine = spec.liveWeather && (store.state.get() || {}).metarSource;
   if (engine) {
     return `Has no effect while ${engine} injects the weather`;
+  }
+  if (spec.kind === "switch" && spec.rayTracing && !(store.state.get() || {}).rayTracing) {
+    return "Has no effect without the sim's Raytraced Shadows";
   }
   if (spec.kind === "slider" && spec.manualHaze && store.raw("T13") > 0) {
     return "Set by the METAR while “Haze from METAR” is on";
@@ -430,19 +434,21 @@ export function toggleTip(row: HTMLElement): void {
 }
 
 /** A description as a panel: its paragraphs headed, when it's a setting's (what happens in reality, then what the
- * setting does: every setting's tip is written so; an experimental one's third, what that means). */
-export function tipPanel(text: string, experimental = false): HTMLElement {
+ * setting does: every setting's tip is written so, but one not modelled on the real world (reality false), which
+ * has only the second; an experimental one's last, what that means). Other text (a hotkey's): no headings. */
+export function tipPanel(text: string, experimental = false, reality = true, setting = true): HTMLElement {
   const paras = text.split("\n");
-  const heads = paras.length === 2 || (experimental && paras.length === 3)
-    ? ["In reality", "This setting", "Experimental"] : [];
+  const names = [...(reality ? ["In reality"] : []), "This setting", ...(experimental ? ["Experimental"] : [])];
+  const heads = setting && paras.length === names.length ? names : [];
   return h("div", { class: "tip" }, ...paras.map((para, i) => h("div", { class: "tpart" },
-    heads[i] ? h("div", { class: `tk${i === 2 ? " tk-exp" : ""}`, text: heads[i] }) : null, h("p", { text: para }))));
+    heads[i] ? h("div", { class: `tk${heads[i] === "Experimental" ? " tk-exp" : ""}`, text: heads[i] }) : null,
+    h("p", { text: para }))));
 }
 
 /** A setting's row: its name with the info and reset icons, its control at the right, its description (on
  * request) below the whole row. Watches its setting (and those it depends on), sends its changes. */
 export function settingRow(scope: Scope, store: Store, spec: Spec): HTMLElement {
-  const tip = tipPanel(spec.tip, !!spec.experimental);
+  const tip = tipPanel(spec.tip, !!spec.experimental, spec.reality !== false);
   const info = h("div", { class: "icon-btn info", title: "What it does" }, icon("info"));
   const reset = h("div", { class: "icon-btn reset", title: "Back to the default" }, icon("reset"));
   const why = h("div", { class: "why" });
