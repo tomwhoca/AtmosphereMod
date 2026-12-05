@@ -5,28 +5,51 @@
 /** The release the popup is for, and what it says: change it with every release that has news for the
  * tablet (a release without news leaves it, so nothing shows again). */
 export const WHATS_NEW = {
-  release: "0.8.0",
-  title: "New in AtmosphereMod 0.8.0",
+  release: "0.9.0",
+  title: "New in AtmosphereMod 0.9.0",
   items: [
-    ["A new app",
-      "As the mod grew, the first app became crowded and hard to find your way around in, so I redesigned it "
-      + "from scratch: a page each for the sky and haze, the clouds, presets, keys and tools, and a Home page "
-      + "that shows the weather as the mod draws it. The i next to a setting tells you what it does."],
-    ["Community Presets",
-      "Sharing presets is now much easier. You can share yours with other pilots straight from the app, and add "
-      + "theirs to yours: you'll find the new section at the end of the Presets page."],
-    ["Performance",
-      "Careful adjustments to the cloud rendering, some of them for AMD graphics cards in particular. I've "
-      + "measured them on my PC; now they need testing on yours. The performance report on the Tools page "
-      + "measures what the mod costs and, if you like, sends me the result. Reports from AMD users help most."],
-    ["Under the hood",
-      "Many changes that prepare the mod for features to come."],
+    ["Aircraft lights in cloud",
+      "Your aircraft's lights now light up the cloud and fog around you, with beams shaded by the airframe. "
+      + "Switch it on under Aircraft Lights on the Clouds page. It needs the sim's Raytraced Shadows and costs "
+      + "nothing while it's off."],
+    ["Clouds at night",
+      "City lights no longer shine through clouds the mod adds or makes denser, and the moon lights the clouds' "
+      + "sides and edges as the sun does by day."],
+    ["Softer cloud edges",
+      "Clouds get solid over their outer 150 m (Soft cloud edges), and distant ones no longer look pixelated as "
+      + "they come into view (Fix pixelated clouds issue)."],
+    ["Active Sky",
+      "While Active Sky feeds the sim, the mod follows the METARs Active Sky depicts. Thanks to Alex Smart for "
+      + "the contribution."],
+    ["Performance Guide",
+      "New on Home: how the mod affects your sim's performance, with an analysis of the performance reports "
+      + "you've sent. Thank you for every one of them."],
+    ["Faster installer",
+      "Installing is several times faster on PCs with four or more cores."],
   ] as [string, string][],
 };
 
 /** Earlier releases' changes, newest first, folded away under "Changes in previous versions", for those who
  * skipped a release or two. When WHATS_NEW gets a new release, its items so far go on top here. */
 export const PREVIOUS: { release: string; items: [string, string][] }[] = [
+  {
+    release: "0.8.0",
+    items: [
+      ["A new app",
+        "As the mod grew, the first app became crowded and hard to find your way around in, so I redesigned it "
+        + "from scratch: a page each for the sky and haze, the clouds, presets, keys and tools, and a Home page "
+        + "that shows the weather as the mod draws it. The i next to a setting tells you what it does."],
+      ["Community Presets",
+        "Sharing presets is now much easier. You can share yours with other pilots straight from the app, and add "
+        + "theirs to yours: you'll find the new section at the end of the Presets page."],
+      ["Performance",
+        "Careful adjustments to the cloud rendering, some of them for AMD graphics cards in particular. I've "
+        + "measured them on my PC; now they need testing on yours. The performance report on the Tools page "
+        + "measures what the mod costs and, if you like, sends me the result. Reports from AMD users help most."],
+      ["Under the hood",
+        "Many changes that prepare the mod for features to come."],
+    ],
+  },
   {
     release: "0.7.3",
     items: [

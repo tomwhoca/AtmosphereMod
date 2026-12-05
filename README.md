@@ -410,6 +410,18 @@ What it can do, inside MSFS's own cloud renderer:
   - with Raytraced Shadows off, it is taken from the sun's shadow map;
   - with them on, it is traced from the sim's ray-tracing scene;
   - its edges soften with distance, as the sun's disc blurs them.
+- **Moonlit clouds.** At night the moon lights the clouds as the sun does by
+  day: their sides, their shading and their bright edges. MSFS lights them by
+  the moon only through the open sky above, so they look flat.
+- **Aircraft lights in cloud** (`C39`, off by default):
+  - in cloud or fog, your aircraft's exterior lights shine into the droplets
+    around it, in their own colours: each beam shows as a soft column, a faint
+    glow fills the cloud around you, and the airframe is lit softly through
+    it;
+  - the wings, engines and gear shade the beams, traced against the sim's
+    ray-tracing scene, so it needs the sim's Raytraced Shadows;
+  - it takes the place of the sim's light cones. Off, or without Raytraced
+    Shadows, the sim's own light cones show and it costs nothing.
 - **Crisper cloud edges** (`C8`, off by default).
 - **Fix pixelated clouds issue** (`C46`, on by default):
   - MSFS works out one pixel in 16 of its clouds each frame and fills in the
@@ -441,6 +453,8 @@ What it can do:
     making them darker.
   - A cloud gets solid over its outer 150 m (`C45`), so its edges stay soft
     instead of grainy.
+  - City lights and other lights behind the clouds stay hidden by the denser
+    clouds, as by the sim's own.
 - **Fly-through clouds** (`C33`, `C34`):
   - MSFS's clouds are so thin inside that you can see for hundreds of metres
     in them, and the wings never fade into the cloud. In real clouds you see
@@ -841,6 +855,10 @@ drawn and to change the mod's settings. Its pages are **Home**,
   ([With Active Sky](#metar-passing)).
 - **Presets**: tap one to load it. **Manage presets** and
   **Community Presets** open the Presets page.
+- **Performance**: the [Performance Guide](docs/performance.md), how the mod
+  affects your sim's performance, with an analysis of the performance reports
+  you've sent. **Read the guide** opens it on the tablet, **Open in browser**
+  on GitHub.
 - **About This Mod**, with **Buy me a coffee** and **PayPal**.
 
 ### Settings
@@ -891,6 +909,7 @@ ones you're most likely to touch:
 | `C45` | soft cloud edges: the depth (m) over which a cloud gets solid, 0 = solid to the edge |
 | `C46` | fix pixelated clouds issue: distant clouds as they come into view (1 = on, 0 = the sim's) |
 | `C33`, `C34` | visibility inside clouds, around your aircraft (m; 0 = the sim's), and its structure |
+| `C39` | aircraft lights in cloud: 1 = the mod's (needs Raytraced Shadows), 0 = the sim's light cones |
 | `C19` | thickness of high, icy clouds (cirrus) |
 | `C20`, `C21` | METAR anchoring: strength (0 = off) and each station's radius (km) |
 | `C23` | cloud types: 0 = every cloud like cumulus, 1 = softer stratiform decks |
@@ -1023,6 +1042,9 @@ it runs well on and which it doesn't:
    for you and, if you like, your username on GitHub or flightsim.to (if I
    asked you for a report, that's how I find yours), and tap **Send**.
    Nothing is sent before.
+
+What the reports show so far, and how the mod affects your sim's performance:
+the [Performance Guide](docs/performance.md), also on Home in the app.
 
 What's sent, and where: [Privacy](#privacy).
 
@@ -1160,9 +1182,14 @@ with the mod's versions filled in. Or open one on the
   drawn like cumulus.
 - After a sim update, parts of the mod fall back to stock until it is
   re-patched.
-- DirectX 12 only. The performance cost hasn't been measured on many other
-  systems yet: the EFB app's [performance report](#performance-report) measures it on
-  yours.
+- DirectX 12 only. What the mod costs on other PCs: the
+  [Performance Guide](docs/performance.md); the EFB app's
+  [performance report](#performance-report) measures it on yours.
+- On some Radeon cards with 8 GB (the RX 6600 series most of all), the
+  picture stutters about once a second with the mod: see
+  [The Once-a-Second Hitch on 8 GB Radeon Cards](docs/performance.md#the-once-a-second-hitch-on-8-gb-radeon-cards).
+- Aircraft lights in cloud need the sim's Raytraced Shadows. Without them,
+  the sim's own light cones show.
 - A shared Community Preset can be updated or unshared only from the PC it
   was shared from.
 - Inside a dense cloud, the aircraft's outline (a wing's edge against the
@@ -1224,6 +1251,8 @@ Third-party components keep their own licences (`THIRD-PARTY-NOTICES.txt`).
   Atmospheric Scattering" (2008), and Sébastien Hillaire, "A Scalable and
   Production Ready Sky and Atmosphere Rendering Technique" (2020).
 - The Microsoft Flight Simulator 2024 SDK: SimConnect and the EFB framework.
+- Alex Smart contributed the use of the METARs Active Sky depicts
+  ([#41](https://github.com/tomwhoca/AtmosphereMod/pull/41)).
 - Bundled with the installer, unchanged and under their own licences: Python
   (Python Software Foundation) and Microsoft's DirectX Shader Compiler (LLVM
   licence).

@@ -321,7 +321,7 @@ check(spec("C39").kind === "switch" && spec("C39").needs === "C0" && spec("C39")
   {
     const v = (r) => r.split(".").map(Number).reduce((a, n) => a * 1000 + n, 0);
     const order = [WHATS_NEW.release, ...PREVIOUS.map((p) => p.release)];
-    check(PREVIOUS.length > 0 && PREVIOUS[0].release === "0.7.3"
+    check(PREVIOUS.length > 0 && PREVIOUS[0].release === "0.8.0"
           && order.every((r, i) => /^\d+\.\d+\.\d+$/.test(r) && (i === 0 || v(r) < v(order[i - 1])))
           && PREVIOUS[PREVIOUS.length - 1].release === "0.1.0",
           `what's new: the previous versions, newest first, ${PREVIOUS[0].release} down to 0.1.0`);
@@ -329,7 +329,8 @@ check(spec("C39").kind === "switch" && spec("C39").needs === "C0" && spec("C39")
           "what's new: each previous version with its items, each a heading and a sentence");
   }
   const labels = TABS.flatMap((t) => t.settings.map((s) => s.label));
-  for (const name of ["Haze strength", "Sun-facing cloud sides", "Haze from METAR", "Powder effect"]) {
+  for (const name of ["Haze strength", "Sun-facing cloud sides", "Haze from METAR", "Powder effect",
+                      "Aircraft lights in cloud", "Soft cloud edges", "Fix pixelated clouds issue"]) {
     check(labels.some((l) => l.startsWith(name)), `what's new: "${name}" is a setting's name in the app`);
   }
 

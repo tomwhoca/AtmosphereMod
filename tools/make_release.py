@@ -130,9 +130,10 @@ def addon_version() -> str:
 
 def release_readme() -> str:
     """README.md without the cover image and with its Screenshots section replaced by a link (the
-    images stay on GitHub)."""
+    images stay on GitHub). Links to files the release doesn't ship (docs/, tools/) point to GitHub."""
     text = (ROOT / "README.md").read_text(encoding="utf-8")
     text = re.sub(r"^!\[[^\]]*\]\(Screenshots/cover\.png\)\n\n", "", text, flags=re.M)
+    text = re.sub(r"\]\(((?:docs|tools)/[^)\s]+)\)", lambda m: f"]({REPO}/blob/main/{m[1]})", text)
     start = text.index("## Screenshots\n")
     end = text.index("\n## ", start) + 1
     return (text[:start] + "## Screenshots\n\nComparison screenshots, with the mod off and on, are on the GitHub page:\n"
