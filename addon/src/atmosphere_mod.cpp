@@ -641,8 +641,8 @@ std::atomic<bool> g_fog_tint{false};  // C35 > 0: DebugCapture bit 13 on graphic
 std::atomic<bool> g_forward_fog_off{false};  // C35 < 0: no fog on the forward pass (bits 10-12 left 0)
 // The hotkeys (hotkeys.h): <DataPath>/hotkeys.ini, changed from the EFB app's Hotkeys tab. Present thread.
 // A developer's install (ReShade.ini [ATMOSPHEREMOD] Developer=1, set by tools/deploy.py, never by the
-// installer): the development hotkeys (hotkeys.h kDeveloperOnly), and the weather holding in a pause
-// (weather_feed.h), for measuring.
+// installer): the development hotkeys (hotkeys.h kDeveloperOnly), the weather holding in a pause
+// (weather_feed.h), for measuring, and the automatic capture at the start (g_auto_capture).
 bool g_developer = false;
 // C46's bits as the fill-in's graphics flags: 1 the fix (with Mod Clouds on, C0 > 0); 4 the view, developers' only.
 uint32_t cloud_fill_bits(float c46, float c0)
@@ -718,8 +718,8 @@ uint32_t g_anchor_uploads = 0;
 std::atomic<Capture> g_capture{Capture::idle};
 std::atomic<uint32_t> g_capture_stamp{0};      // capture id, stamped into ModParams.frame
 std::atomic<uint32_t> g_capture_dispatches{0}; // replaced dispatches issued while armed
-std::atomic<bool> g_auto_capture{true};        // first replaced dispatch triggers a capture
-std::atomic<bool> g_auto_capture_radar{true};  // so does the first replaced radar draw
+std::atomic<bool> g_auto_capture{false};       // first replaced dispatch triggers a capture (Developer=1 only)
+std::atomic<bool> g_auto_capture_radar{false}; // so does the first replaced radar draw (Developer=1 only)
 std::atomic<bool> g_capture_radar_due{false};  // ... and that capture waits for the radar region
 std::atomic<bool> g_auto_capture_due{false};
 std::atomic<uint32_t> g_capture_radar_draws{0}; // replaced radar draws issued while armed
@@ -5044,10 +5044,13 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
     reshade::get_config_value(nullptr, "ATMOSPHEREMOD", "InjectGraphicsRootSignature", g_inject_graphics);
     reshade::get_config_value(nullptr, "ATMOSPHEREMOD", "RegisterSpace", g_mod_space);
     reshade::get_config_value(nullptr, "ATMOSPHEREMOD", "Developer", g_developer);
+    // (the automatic captures only for developers: each is ~13.5 MB, one per sim start, and nothing removes them)
+    g_auto_capture = g_developer;
+    g_auto_capture_radar = g_developer;
     open_logs();
     if (g_developer)
-        event(reshade::log::level::info, "developer install (ReShade.ini Developer=1): the pause hotkey, and the weather "
-                                         "holds in any pause");
+        event(reshade::log::level::info, "developer install (ReShade.ini Developer=1): the pause hotkey, the weather "
+                                         "holds in any pause, and a capture at the first replaced dispatch");
     if (g_mod_space != 50)
         event(reshade::log::level::info, "root parameters in register space " + std::to_string(g_mod_space) + " (installed with --renodx)");
     load_names();
