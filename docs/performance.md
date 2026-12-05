@@ -94,9 +94,11 @@ Once-a-Second Hitch on 8 GB Radeon Cards.
 The sim's cloud renderer comes in 140 variants, for its own settings and
 situations. The installer patches each of them four times:
 
-- **Plain:** without the two features below. This runs most of the time.
+- **Plain:** without the two features below. This runs whenever neither
+  is on.
 - **Sides:** with Sun-facing cloud sides.
-- **Lights:** with Aircraft lights in cloud.
+- **Lights:** with Aircraft lights in cloud, on by default while the sim's
+  Raytraced Shadows are.
 - **Full:** with both.
 
 Why not one shader with switches? A GPU reserves room for a shader's
@@ -305,7 +307,8 @@ worth a few per cent of the clouds' time each. Here's how each works.
 
 - **Sun-facing cloud sides:** the Sides set, and its light on every step
   that finds cloud. About 6 % of the clouds' time on my PC while it's on.
-- **Aircraft lights in cloud:** see above.
+- **Aircraft lights in cloud** (on by default, and only with the sim's
+  Raytraced Shadows): see above.
 - **Thunderstorms** (off by default): the storms in the weather rebuild,
   and their anvils in the clouds. About 3.5 % of the clouds' time on my PC
   while they're on.

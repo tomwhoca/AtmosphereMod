@@ -413,7 +413,7 @@ What it can do, inside MSFS's own cloud renderer:
 - **Moonlit clouds.** At night the moon lights the clouds as the sun does by
   day: their sides, their shading and their bright edges. MSFS lights them by
   the moon only through the open sky above, so they look flat.
-- **Aircraft lights in cloud** (`C39`, off by default):
+- **Aircraft lights in cloud** (`C39`, on by default):
   - in cloud or fog, your aircraft's exterior lights shine into the droplets
     around it, in their own colours: each beam shows as a soft column, a faint
     glow fills the cloud around you, and the airframe is lit softly through

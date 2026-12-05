@@ -10,8 +10,8 @@ export const WHATS_NEW = {
   items: [
     ["Aircraft lights in cloud",
       "Your aircraft's lights now light up the cloud and fog around you, with beams shaded by the airframe. "
-      + "Switch it on under Aircraft Lights on the Clouds page. It needs the sim's Raytraced Shadows and costs "
-      + "nothing while it's off."],
+      + "It's on whenever the sim's Raytraced Shadows are, and you can switch it off under Aircraft Lights on the "
+      + "Clouds page."],
     ["Clouds at night",
       "City lights no longer shine through clouds the mod adds or makes denser, and the moon lights the clouds' "
       + "sides and edges as the sun does by day."],

@@ -97,7 +97,7 @@ check(["C46", "T16", "C21"].every((k) => spec(k).reality === false)
       && TABS.flatMap((t) => t.settings).filter((s) => s.reality === false).length === 3,
       "no \"In reality\" for Fix pixelated clouds issue, Haze strength and Station radius only");
 check(spec("C39").kind === "switch" && spec("C39").needs === "C0" && spec("C39").rayTracing && spec("C39").notInPresets
-      && DEFAULTS.C39 === 0 && app.specs.NOT_IN_PRESETS.join() === "C39",
+      && DEFAULTS.C39 === 1 && app.specs.NOT_IN_PRESETS.join() === "C39",
       "Aircraft lights in cloud: off by default, needs Mod Clouds and the sim's ray tracing, kept out of presets");
 
 (async () => {

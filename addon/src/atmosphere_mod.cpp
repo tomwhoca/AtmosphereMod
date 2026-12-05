@@ -1501,8 +1501,8 @@ void reload(device *dev)
     g_cloud_tilt_view.store(load_tunable('T', 17, 0.0f) > 0.0f, std::memory_order_relaxed);
     g_cloud_plane_light.store(std::clamp(load_tunable('C', 36, 0.0f), 0.0f, 1.0f), std::memory_order_relaxed);
     g_cloud_tops.store(std::clamp(int(load_tunable('C', 37, 2.0f)), 0, 2), std::memory_order_relaxed);
-    g_own_lights_setting.store(load_tunable('C', kOwnLightsKey, 0.0f), std::memory_order_relaxed);  // (lights in cloud)
-    g_own_lights.store(own_lights_bits(load_tunable('C', kOwnLightsKey, 0.0f), load_tunable('C', 0, 1.0f)),
+    g_own_lights_setting.store(load_tunable('C', kOwnLightsKey, 1.0f), std::memory_order_relaxed);  // (lights in cloud)
+    g_own_lights.store(own_lights_bits(load_tunable('C', kOwnLightsKey, 1.0f), load_tunable('C', 0, 1.0f)),
                        std::memory_order_relaxed);
     g_lamp_beam.store(std::clamp(load_tunable('C', 41, 4.0f), 1.0f, 20.0f), std::memory_order_relaxed);  // (their beams)
     g_lamp_glow.store(std::clamp(load_tunable('C', 42, 1.0f), 0.0f, 100.0f), std::memory_order_relaxed);  // (their glow)
@@ -5064,8 +5064,8 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
     g_cloud_tilt_view.store(load_tunable('T', 17, 0.0f) > 0.0f, std::memory_order_relaxed);
     g_cloud_plane_light.store(std::clamp(load_tunable('C', 36, 0.0f), 0.0f, 1.0f), std::memory_order_relaxed);
     g_cloud_tops.store(std::clamp(int(load_tunable('C', 37, 2.0f)), 0, 2), std::memory_order_relaxed);
-    g_own_lights_setting.store(load_tunable('C', kOwnLightsKey, 0.0f), std::memory_order_relaxed);  // (lights in cloud)
-    g_own_lights.store(own_lights_bits(load_tunable('C', kOwnLightsKey, 0.0f), load_tunable('C', 0, 1.0f)),
+    g_own_lights_setting.store(load_tunable('C', kOwnLightsKey, 1.0f), std::memory_order_relaxed);  // (lights in cloud)
+    g_own_lights.store(own_lights_bits(load_tunable('C', kOwnLightsKey, 1.0f), load_tunable('C', 0, 1.0f)),
                        std::memory_order_relaxed);
     g_lamp_beam.store(std::clamp(load_tunable('C', 41, 4.0f), 1.0f, 20.0f), std::memory_order_relaxed);  // (their beams)
     g_lamp_glow.store(std::clamp(load_tunable('C', 42, 1.0f), 0.0f, 100.0f), std::memory_order_relaxed);  // (their glow)

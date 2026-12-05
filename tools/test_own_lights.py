@@ -1425,7 +1425,9 @@ def check_addon() -> None:
     check("the add-on squares the narrowing", "const float beam_n = beam * beam;" in cpp)
     check("a changed setting rewrites the cloud settings", "beam == g_cloud_settings_beam && glow == g_cloud_settings_glow && "
           "tex == g_cloud_settings_tex" in cpp and "g_cloud_settings_tex = tex;" in cpp)
-    check("the add-on's switch, C39", "g_own_lights.store(load_tunable('C', 39, 0.0f) > 0.0f" in cpp)
+    check("the add-on's switch, C39 (on by default), with Mod Clouds",
+          cpp.count("g_own_lights.store(own_lights_bits(load_tunable('C', kOwnLightsKey, 1.0f), load_tunable('C', 0, "
+                    "1.0f))") == 2 and "kOwnLightsKey = 39;" in cpp)
     # the sim's beams: the patched shaders', every draw skipped only for a beam pipeline without one
     m = re.search(r"kBeamEntries\[\] = \{([^}]+)\};", cpp)
     check("the add-on's beam shaders", bool(m) and tuple(re.findall(r'"(\w+)"', m[1])) == P.BEAM_ENTRIES)
