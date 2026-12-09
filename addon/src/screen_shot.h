@@ -53,4 +53,8 @@ std::vector<uint8_t> to_bgr(const uint8_t *src, uint32_t row, uint32_t width, ui
 // the first), then done(ok, what happened). join() waits for it (the add-on's unload).
 void save_jpeg_async(Image image, std::filesystem::path path, std::function<void(bool, const std::string &)> done);
 void join();
+
+// Writes image to path as a PNG (Windows Imaging Component) on the caller's thread: true, or false and what failed
+// (recorder.h's frames: lossless, so the analysis sees the sim's pixels, not JPEG blocks).
+bool write_png(const Image &image, const std::filesystem::path &path, std::string &what);
 }

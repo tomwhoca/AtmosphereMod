@@ -43,6 +43,11 @@ export const HOTKEY_ACTIONS: HotkeyAction[] = [
       + "wait until the sim runs again.",
   },
   {
+    name: "record", label: "Record frames", default: "", developer: true,
+    tip: "Development: the screen at every frame for up to 3 seconds, saved as PNGs in logs\\recordings with "
+      + "the capture numbers, for flicker and what else shows only in motion. The key again ends it sooner.",
+  },
+  {
     name: "reload", label: "Reload tunables.ini", default: "Ctrl+Shift+F10",
     tip: "Reads tunables.ini and the mod's shaders again, as the button on each tab: after editing the "
       + "file by hand.",

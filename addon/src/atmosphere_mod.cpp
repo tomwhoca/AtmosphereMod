@@ -43,6 +43,7 @@
 #include "hotkeys.h"
 #include "ozone_climatology.h"
 #include "perf_report.h"
+#include "recorder.h"
 #include "screen_shot.h"
 #include "settings_bridge.h"
 #include "weather_feed.h"
@@ -657,6 +658,11 @@ bool own_lights_bits(float c39, float c0)
 }
 hotkeys::Keys g_hotkeys = hotkeys::defaults();
 hotkeys::Learner g_hotkey_learner;
+// The frame recorder (recorder.h; developers: the hotkey "record"). Present thread.
+recorder::Recorder g_recorder;
+// The sim's rendered frames so far (ch_volumetric_clouds_render's dispatches: one a rendered frame, 0.33 a present
+// with frame generation): a recording tells the rendered presents from the generated ones by them.
+std::atomic<uint64_t> g_rendered_frames{0};
 hotkeys::GlassFix g_glass_fix;
 std::vector<hotkeys::Other> g_other_hotkeys;  // Glass Cockpit DLSS Fix's, while it's loaded
 // The in-cloud fog off for now (its hotkey, or the app): C33 reaches the shaders as 0 (off). Not saved: on at
@@ -2730,6 +2736,10 @@ uint32_t next_capture_id()
             if (name.ends_with("_sky_atmosphere.txt") || name.ends_with("_draws.tsv") || name.ends_with("_ab.tsv"))
                 g_capture_id = std::max(g_capture_id, uint32_t(std::strtoul(name.c_str(), nullptr, 10)));
         }
+        for (const auto &f : fs::directory_iterator(g_data_dir / "logs" / "recordings", ec))  // (recorder.h)
+            if (f.is_directory())
+                g_capture_id = std::max(g_capture_id,
+                                        uint32_t(std::strtoul(f.path().filename().string().c_str(), nullptr, 10)));
     }
     return ++g_capture_id;
 }
@@ -3288,6 +3298,7 @@ void create_debug_resources(device *dev)
 void on_destroy_device(device *dev)
 {
     join_set_thread();  // (it may be making pipelines on this device)
+    g_recorder.release(dev);
     std::vector<pipeline> pipes;
     {
         const std::unique_lock lock(g_mutex);
@@ -3882,6 +3893,8 @@ void before_dispatch(command_list *cmd_list, const std::string &size)
         unsigned gx = 0, gy = 0;
         if (sscanf_s(size.c_str(), "%u\t%u", &gx, &gy) == 2)
             g_dispatch_groups[info.entry] = (uint64_t(gy) << 32) | gx;
+        if (info.entry == "ch_volumetric_clouds_render")
+            g_rendered_frames.fetch_add(1, std::memory_order_relaxed);
     }
     if (info.replacement.handle != 0 && info.mod_param != UINT32_MAX && g_enabled.load(std::memory_order_relaxed))
     {
@@ -4917,6 +4930,37 @@ void measure_performance(effect_runtime *runtime)
     }
 }
 
+// The record key (developers): a recording starts, into logs/recordings/<id>, or the one running ends.
+void toggle_recording(const std::string &key)
+{
+    if (g_recorder.recording())
+    {
+        g_recorder.stop("the key again (" + key + ")");
+        return;
+    }
+    const uint32_t id = next_capture_id();
+    const fs::path dir = g_data_dir / "logs" / "recordings" / std::to_string(id);
+    const float c46 = g_cloud_fill_setting.load(std::memory_order_relaxed);
+    const uint32_t fill = g_cloud_fill.load(std::memory_order_relaxed);
+    char c46_text[32];
+    snprintf(c46_text, sizeof(c46_text), "%g", c46);
+    const std::string context = std::string("mod = ") + (g_enabled.load() ? "on" : "off (stock shaders)") +
+                                "\nC46 = " + c46_text + " (the fill-in: " +
+                                (fill & kCloudFillBit ? "on" : "off") + (fill & kCloudFillViewBit ? ", the view" : "") +
+                                ")\nkey = " + key + '\n';
+    std::string why;
+    const recorder::Log log = [](bool warning, const std::string &message) {
+        event(warning ? reshade::log::level::warning : reshade::log::level::info, message);
+    };
+    if (g_recorder.start(dir, id, context, log, why))
+        event(reshade::log::level::info,
+              "recording " + std::to_string(id) + " started (" + key + "): up to " +
+                  std::to_string(recorder::kMaxFrames) + " presents or " +
+                  std::to_string(int(recorder::kSeconds)) + " s, the key again ends it sooner");
+    else
+        event(reshade::log::level::warning, "recording " + std::to_string(id) + " not started: " + why);
+}
+
 // The mod's hotkeys this frame: which actions' keys were pressed, exactly with their modifiers. While the app
 // learns a key, none fire, and the keys pressed go to the learner (hotkeys.h).
 std::array<bool, hotkeys::kActions> poll_hotkeys(effect_runtime *runtime)
@@ -5000,6 +5044,9 @@ void on_present(effect_runtime *runtime)
         request_capture(frame);
     if (keys[hotkeys::kGpuTimes])
         request_gpu_times(frame);
+    if (keys[hotkeys::kRecord])
+        toggle_recording(key_name(hotkeys::kRecord));
+    g_recorder.present(runtime, frame, g_rendered_frames.load(std::memory_order_relaxed));
     advance_capture(runtime, frame);
     if (frame % kDispatchRateFrames == 0)
         log_dispatch_rates(frame);
@@ -5139,5 +5186,6 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon_module, HMODULE 
     weather::stop();
     join_set_thread();
     screen_shot::join();
+    g_recorder.join();
     reshade::unregister_addon(addon_module, reshade_module);
 }

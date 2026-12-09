@@ -27,12 +27,13 @@ enum Action
     kGpuTimes,  // the draws' GPU times (developers)
     kCloudFog,  // the in-cloud fog off for now, and on again (not saved: on at every start)
     kPause,     // the sim's full pause on and off, for measuring (weather_feed.h toggle_pause)
+    kRecord,    // the frame recorder: a few seconds of presents as PNGs (recorder.h)
     kActions,
 };
-constexpr const char *kNames[kActions] = {"toggle", "reload", "capture", "gpuTimes", "cloudFog", "pause"};
+constexpr const char *kNames[kActions] = {"toggle", "reload", "capture", "gpuTimes", "cloudFog", "pause", "record"};
 // Actions for development: they fire, and the app lists them, only on a developer's install (ReShade.ini
 // [ATMOSPHEREMOD] Developer=1, which tools/deploy.py sets and the installer never does).
-constexpr bool kDeveloperOnly[kActions] = {false, false, false, false, false, true};
+constexpr bool kDeveloperOnly[kActions] = {false, false, false, false, false, true, true};
 
 // The action of that name, or -1.
 int action(const std::string &name);
@@ -49,8 +50,8 @@ struct Key
 };
 using Keys = std::array<Key, kActions>;
 
-// Ctrl+Shift+F9 .. F12 as before; the in-cloud fog's and the pause's none (so they can't take a key anything
-// else has).
+// Ctrl+Shift+F9 .. F12 as before; the in-cloud fog's, the pause's and the recorder's none (so they can't take a
+// key anything else has).
 Keys defaults();
 
 // The keys a hotkey can be: F1-F12, A-Z, 0-9 (virtual-key codes).

@@ -4,7 +4,7 @@ project(AtmosphereMod VERSION 0.9.0 LANGUAGES CXX RC)
 
 configure_file(src/version.rc.in ${CMAKE_CURRENT_BINARY_DIR}/version.rc @ONLY)
 add_library(AtmosphereMod SHARED src/atmosphere_mod.cpp src/weather_feed.cpp src/settings_bridge.cpp src/hotkeys.cpp
-            src/file_dialog.cpp src/perf_report.cpp src/ab_test.cpp src/screen_shot.cpp src/activesky.cpp
+            src/file_dialog.cpp src/perf_report.cpp src/ab_test.cpp src/screen_shot.cpp src/recorder.cpp src/activesky.cpp
             ${CMAKE_CURRENT_BINARY_DIR}/version.rc)
 
 # The weather feed is an in-process SimConnect client; the SDK's static library

@@ -41,8 +41,8 @@ uint8_t ten_to_eight(uint32_t v)
     return static_cast<uint8_t>((v * 255 + 511) / 1023);
 }
 
-// The JPEG through WIC: true, or false and what failed.
-bool write_jpeg(const Image &image, const std::filesystem::path &path, std::string &what)
+// The image through WIC as a JPEG or a PNG: true, or false and what failed.
+bool write_image(const Image &image, const std::filesystem::path &path, bool png, std::string &what)
 {
     const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     IWICImagingFactory *factory = nullptr;
@@ -62,13 +62,13 @@ bool write_jpeg(const Image &image, const std::filesystem::path &path, std::stri
     if (SUCCEEDED(hr))
     {
         what = "the encoder";
-        hr = factory->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &encoder);
+        hr = factory->CreateEncoder(png ? GUID_ContainerFormatPng : GUID_ContainerFormatJpeg, nullptr, &encoder);
         if (SUCCEEDED(hr))
             hr = encoder->Initialize(stream, WICBitmapEncoderNoCache);
         if (SUCCEEDED(hr))
             hr = encoder->CreateNewFrame(&frame, &props);
     }
-    if (SUCCEEDED(hr))
+    if (SUCCEEDED(hr) && !png)
     {
         PROPBAG2 option = {};
         option.pstrName = const_cast<LPOLESTR>(L"ImageQuality");
@@ -77,8 +77,9 @@ bool write_jpeg(const Image &image, const std::filesystem::path &path, std::stri
         quality.vt = VT_R4;
         quality.fltVal = 0.92f;
         props->Write(1, &option, &quality);  // (the default quality if it isn't taken)
-        hr = frame->Initialize(props);
     }
+    if (SUCCEEDED(hr))
+        hr = frame->Initialize(props);
     if (SUCCEEDED(hr))
     {
         what = "the image";
@@ -225,9 +226,14 @@ void save_jpeg_async(Image image, std::filesystem::path path, std::function<void
         g_thread.join();
     g_thread = std::thread([image = std::move(image), path = std::move(path), done = std::move(done)]() {
         std::string what;
-        const bool ok = write_jpeg(image, path, what);
+        const bool ok = write_image(image, path, false, what);
         done(ok, ok ? path.string() : what);
     });
+}
+
+bool write_png(const Image &image, const std::filesystem::path &path, std::string &what)
+{
+    return write_image(image, path, true, what);
 }
 
 void join()

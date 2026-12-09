@@ -59,7 +59,7 @@ void text_checks()
     check(!parse("Ctrl+Ctrl+F8") && !parse("Ctrl+") && !parse("Ctrl+F13") && !parse("Win+F8") && !parse("Ctrl+Num 5"),
           "parse: nonsense is nothing");
     check(action("cloudFog") == kCloudFog && action("gpuTimes") == kGpuTimes && action("pause") == kPause &&
-              action("x") == -1,
+              action("record") == kRecord && action("x") == -1,
           "action names");
 }
 
@@ -100,8 +100,8 @@ void file_checks()
           "json: the app's state, no development actions");
     check(json(defaults(), true) == R"({"toggle":"Ctrl+Shift+F9","reload":"Ctrl+Shift+F10",)"
                                     R"("capture":"Ctrl+Shift+F11","gpuTimes":"Ctrl+Shift+F12","cloudFog":"",)"
-                                    R"("pause":""})",
-          "json: a developer's, with the pause");
+                                    R"("pause":"","record":""})",
+          "json: a developer's, with the pause and the recorder");
     std::filesystem::remove_all(dir);
 }
 
