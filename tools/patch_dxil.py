@@ -636,6 +636,9 @@ def finish(ir: Ir, cloud: bool = False, debug_uav: bool = False) -> str:
     if "@dx.op.textureLoad.f32(" in text and "dx.op.textureLoad.f32" not in attrs:
         extra.append("declare %dx.types.ResRet.f32 @dx.op.textureLoad.f32(i32, %dx.types.Handle, i32, i32, i32, i32, "
                      f"i32, i32, i32) {readonly}")
+    if "@dx.op.textureGather.f32(" in text and "dx.op.textureGather.f32" not in attrs:
+        extra.append("declare %dx.types.ResRet.f32 @dx.op.textureGather.f32(i32, %dx.types.Handle, %dx.types.Handle, "
+                     f"float, float, float, float, i32, i32, i32) {readonly}")
     wave_ops = "@dx.op.waveReadLaneFirst.f32(" in text and "dx.op.waveReadLaneFirst.f32" not in attrs
     if wave_ops:  # (Emitter.uniform)
         check_uniform_reads(text)
@@ -643,6 +646,10 @@ def finish(ir: Ir, cloud: bool = False, debug_uav: bool = False) -> str:
             groups["nounwind"] = f"#{max(int(g[1:]) for g in groups.values()) + 1}"
             text += f"\nattributes {groups['nounwind']} = {{ nounwind }}\n"
         extra.append(f"declare float @dx.op.waveReadLaneFirst.f32(i32, float) {groups['nounwind']}")
+    for op, decl in (("legacyF32ToF16", "i32 @dx.op.legacyF32ToF16(i32, float)"),
+                     ("legacyF16ToF32", "float @dx.op.legacyF16ToF32(i32, i32)")):
+        if f"@dx.op.{op}(" in text and f"dx.op.{op}" not in attrs:
+            extra.append(f"declare {decl} {attrs['dx.op.unary.f32']}")
     if "@dx.op.getDimensions(" in text and "dx.op.getDimensions" not in attrs:
         extra.append(f"declare %dx.types.Dimensions @dx.op.getDimensions(i32, %dx.types.Handle, i32) {readonly}")
     if "@dx.op.rawBufferLoad.f32(" in text and "dx.op.rawBufferLoad.f32" not in attrs:
@@ -9095,11 +9102,50 @@ def patch_cloud_frustum(text: str) -> tuple[str, str]:
 # tap's colour / alpha and its alpha, the history's likewise, then alpha times colour), and where thin bright edges
 # meet dense darker parts that lands on (brightest colour, highest alpha), brighter than any sample; premultiplied,
 # the history stays within the samples' own range (no visible change on its own).
-CLOUD_FILL_BIT = 1 << 8  # graphics DebugCapture: the far release held off, the clamp premultiplied (the add-on's C46)
+# The release held off everywhere (2-8 Dec) made far clouds flicker (the user, 8 Dec: "with it on the clouds' pixels
+# flicker and change constantly; off, they stay exactly the same as they move by"): 4 fresh taps a block can't hold
+# detail smaller than a block, so each frame's taps (at a new offset) clamp it differently; what the release keeps is
+# that detail. Colour alone can't tell such detail from stale history (both lie outside the box). What tells them
+# apart is the history's age against the cloud's: since 8 Dec the bit keeps MSFS's release and holds it off only
+# where the history is younger than a change, by two signals:
+# - the change: at each of the 4 taps, its fresh sample against the history's 4 texels around that tap's own
+#   reprojected place (the pixel's motion, the tap's offset; a gather of alpha and of green, FILL_GATHER), counted
+#   only where all 4 are untouched copies (mark bit 0 clear) and on the history. An untouched copy is the sample it
+#   came from, detail or not, so a fresh sample of an unchanged cloud lies within the range of the texels around its
+#   place, wherever between them motion puts it; where a cloud has come into view, gone, or changed, it lies outside.
+#   D, the mean over the taps counted (0 if none) of max(how far the alpha lies outside the texels' range, the same
+#   for green relative to the brightest green of the 4 taps' fresh samples and texels), scales the release by
+#   1 - sat((D - FILL_CHANGE[0]) / FILL_CHANGE[1]);
+# - the age: where that hold reaches FILL_STALE_SET the pixel is marked young (bit 1), which holds the release off
+#   until the pixel's own fresh sample clears it (16 frames at most).
+# The marks are the two lowest bits of output 0's fp16 alpha (read back exactly by MSFS's own point read of the
+# history at the reprojected pixel; the value moved by at most 4 fp16 steps, kept within 0..1): bit 0 "not an
+# untouched copy", clear only for the fresh sample and for MSFS's raw history fully released (weight 1) from a pixel
+# whose bit 0 is clear; bit 1 young. The other ways (the upsample, the fallback, the raw history's) set bit 0 alone.
+# Why bit 0 (8 Dec evening, captures 1340-1345): the first version compared the taps with any history, and its own
+# clamp changes a held pixel by the sub-block detail, so that pixel looked changed when it next was a tap and held
+# its neighbours: the hold kept itself going (at rest the deck's shaded, detailed parts still changed frame to frame).
+# Why the range (8 Dec night, the user: "the bright speckles in the mid-distance clouds still oscillating"; captures
+# 1366-1367 in the view: far clouds blue, green 4 x 4 cells on the mid-distance clouds' edges and small bright bits):
+# the first version compared each fresh sample with the history read bilinear at its place, and in motion that place
+# falls between texels, so detail of a pixel or two (an edge, a bright bit) read blurred and looked changed: those
+# cells were held, clamped to the 4 sparse taps, and their detail blinked as the taps' offset turned.
+# The 4 x 2 gathers only run where MSFS releases at all (its weight above 0: far, slow).
+# The developers' view tints the colour it writes, which is next frame's history: under the view D is the alpha's.
+FILL_CHANGE = (0.08, 0.12)
+FILL_STALE_SET = 0.5
+FILL_MARK_COPY, FILL_MARK_YOUNG = 1, 2  # the alpha's bits: not an untouched copy; young
+# The horizon's line (the user, 8 Dec, "for a long time"; MSFS's own, there with C46 at 0; capture 1344's view: one
+# red row): MSFS rejects the history where its scene depths (a gather where the history lands) are nearer than the
+# pixel's, with no tolerance where the pixel sees sky (depth 0). The sky row just above the horizon has ground in that
+# gather, so its history is rejected every frame and the row filled from the sparse taps: a line through moving
+# clouds. With CLOUD_FILL_BIT that rejection is skipped where all those scene depths lie beyond the farthest of the 4
+# fresh taps' clouds (the scene changed only behind the clouds; hold_sky_reject).
+CLOUD_FILL_BIT = 1 << 8  # graphics DebugCapture: the far release held where the history is young, the clamp premultiplied, the horizon's rejection skipped (the add-on's C46)
 # Developers: which of MSFS's 5 ways filled each pixel, at the colour's last phi: the fresh sample (0); the 4 taps'
 # depth-aware upsample where the history is rejected (1: off screen, behind the camera, its depth unlike the
 # scene's); the history clamped to the taps' box (2), in the far slab released toward the raw history (3: half or
-# more, only without CLOUD_FILL_BIT); a fallback where neither holds (4: the sky's colour, a discard); where the
+# more, after CLOUD_FILL_BIT's hold); a fallback where neither holds (4: the sky's colour, a discard); where the
 # upsample has no tap at the scene's depth, the raw history (5; near: the upsample of the farthest taps).
 CLOUD_FILL_VIEW_BIT = 1 << 15   # graphics DebugCapture: each pixel tinted by the way it was filled (C46 & 4)
 FILL_VIEW_TINTS = {0: (1.0, 1.0, 1.0), 1: (1.0, 0.3, 0.3), 2: (0.3, 1.0, 0.3), 3: (0.3, 0.3, 1.0),
@@ -9227,6 +9273,10 @@ def fill_ways(ir: Ir, clamps: list):
     need(sorted(stores) == [0, 1, 2, 3] and all(len(s) == 1 for s in stores.values()),
          "output 0 isn't stored once per component")
     phis = [stores[k][0][1] for k in range(4)]
+    if phis[3].startswith("%mod.ry."):  # (mark_history's alpha: select on, coded, MSFS's)
+        m = re.match(rf"\s+{V} = select i1 {V}, float {V}, float ({V})$", ir.lines[ir.defs[phis[3]]])
+        need(m, f"{phis[3]}: not mark_history's select")
+        phis[3] = m[1]
     incoming = [phi_incoming(ir, q) for q in phis]
     need(all(len(x) == 5 for x in incoming), "the colour's last phis don't have 5 ways")
     blocks = [b for _, b in incoming[0]]
@@ -9251,14 +9301,236 @@ def fill_ways(ir: Ir, clamps: list):
     return phis, [stores[k][0][0] for k in range(3)], ways, clamp_block, values
 
 
+SAMPLE_LEVEL = re.compile(rf"^\s+({V}) = call %dx\.types\.ResRet\.f32 @dx\.op\.sampleLevel\.f32\(i32 62, "
+                          rf"%dx\.types\.Handle ({V}), %dx\.types\.Handle ({V}), float (\S+), float (\S+), float (\S+), "
+                          r"float undef, i32 (\S+), i32 (\S+), i32 (\S+), float (\S+)\)")
+TEXTURE_LOAD = re.compile(rf"^\s+({V}) = call %dx\.types\.ResRet\.f32 @dx\.op\.textureLoad\.f32\(i32 66, "
+                          rf"%dx\.types\.Handle ({V}), i32 0, i32 ({V}), i32 ({V}), i32 (\S+), ")
+
+
+def resret_of(ir: Ir, load: str, comp: int):
+    """The extractvalue of component comp of a ResRet, if the IR has one."""
+    return next((v for v, (src, c) in ir.resret.items() if src == load and c == comp), None)
+
+
+def find_reproject_taps(ir: Ir, clamps: list) -> dict:
+    """The 4 fresh taps, from the clamp's premultiplied tap colours: per tap its sample's (r, g, b, a) values (the
+    alpha None where the IR never extracts it) and its offset (i, j) in low-res texels; the pixel's low-res position
+    (x, y; before the floor) and that floor (fx, fy), and the full-res pixels per low-res texel."""
+    taps = []
+    for t in range(4):
+        loads = {ir.resret[c["values"][t]] for c in clamps if c["values"][t] in ir.resret}
+        need(len(loads) == 3 and sorted(k for _, k in loads) == [0, 1, 2], f"tap {t}'s colour isn't one sample's")
+        sample = next(iter(loads))[0]
+        need(len({s for s, _ in loads}) == 1, f"tap {t}'s channels come from different samples")
+        m = SAMPLE_LEVEL.match(ir.lines[ir.defs[sample]])
+        need(m and m[6] == "undef" and m[9] == "undef", f"tap {t} isn't a 2D sample with an offset")
+        taps.append({"values": [c["values"][t] for c in clamps] + [resret_of(ir, sample, 3)],
+                     "sample": sample, "offset": (int(m[7]), int(m[8])), "uv": (m[4], m[5])})
+    need(sorted(t["offset"] for t in taps) == [(0, 0), (0, 1), (1, 0), (1, 1)], "the taps' offsets")
+    need(len({t["uv"] for t in taps}) == 1, "the taps don't share one position")
+    pos, floors = [], []
+    for u in taps[0]["uv"]:  # u = texel * (floor(x) + 0.5)
+        b = ir.binops.get(u)
+        need(b and b[0] == "fmul", f"{u}: the taps' position isn't a product")
+        half = next((o for o in b[1:] if o in ir.binops and ir.binops[o][0] == "fadd"
+                     and ir.binops[o][2] == "5.000000e-01"), None)
+        need(half, f"{u}: no floor + 0.5")
+        fl = ir.binops[half][1]
+        need(fl in ir.unary and ir.unary[fl][0] == "27", f"{fl}: not a floor (Round_ni)")
+        x = ir.unary[fl][1]
+        bx = ir.binops.get(x)
+        need(bx and bx[0] == "fmul" and "2.500000e-01" in bx[1:], f"{x}: the low-res position isn't 0.25 x pixels")
+        pos.append(x)
+        floors.append(fl)
+    return {"taps": taps, "pos": pos, "floor": floors, "scale": 4.0}
+
+
+def find_history_reads(ir: Ir) -> dict:
+    """MSFS's history reads: its point read (textureLoad of the 4 x f32 history at the reprojected pixel, (x, y) =
+    the history's uv times its size) with its slice operand, the alpha that read gives, the uv and the size, and a
+    sampleLevel of the same history for its sampler and its third coordinate (a Texture2DArray's slice)."""
+    found = []
+    for i, line in enumerate(ir.lines):
+        if (m := TEXTURE_LOAD.match(line)) and re.search(r"ResourceProperties \{ i32 [27], i32 1033 \}",
+                                                         ir.lines[ir.defs[m[2]]]):
+            found.append(m)
+    need(len(found) == 1, f"{len(found)} point reads of a 4 x f32 history")
+    m = found[0]
+    uv, size = [], []
+    for c in (m[3], m[4]):
+        cm = re.match(rf"\s+{V} = fptoui float ({V}) to i32", ir.lines[ir.defs[c]])
+        need(cm, f"{c}: not fptoui")
+        b = ir.binops.get(cm[1])
+        need(b and b[0] == "fmul", f"{cm[1]}: not uv x size")
+        s = [o for o in b[1:] if o in ir.extracts]
+        need(len(s) == 1, f"{cm[1]}: no size from a cbuffer")
+        size.append(s[0])
+        uv.append(b[2] if b[1] == s[0] else b[1])
+    samples = [sm for line in ir.lines if (sm := SAMPLE_LEVEL.match(line)) and sm[2] == m[2]]
+    need(samples, "no sample of the history")
+    return {"load": m[1], "handle": m[2], "slice": m[5], "alpha": resret_of(ir, m[1], 3), "uv": uv, "size": size,
+            "sampler": samples[0][3], "third": samples[0][6]}
+
+
+FILL_GATHER = (3, 1)  # the history's channels gathered at each tap: alpha (with the marks), green (the colour's)
+
+
+def fill_change_lines(em: Emitter, ir: Ir, taps: dict, hist: dict, view: str | None = None) -> str:
+    """The change D at the 4 fresh taps (notes above FILL_CHANGE): each tap's fresh sample against the range of the
+    history's 4 texels around where that tap lands in it (a gather; the pixel's own motion carried to the tap), how
+    far outside that range it lies; counted where that place is on the history and all 4 texels are untouched copies
+    (their alphas' FILL_MARK_COPY bits clear); the colour's (green's) excess relative to the brightest green of the
+    4 taps' fresh samples and history texels. Returns sat((D - FILL_CHANGE[0]) / FILL_CHANGE[1]), D the mean over the
+    taps counted, 0 if none. view: the developers' view's flag (i1), under which D is the alpha's alone (the view's
+    tint is in the history's colour)."""
+    rr = "%dx.types.ResRet.f32"
+    texel = [em.div(1.0, s) for s in hist["size"]]
+    frac = [em.sub(p, f) for p, f in zip(taps["pos"], taps["floor"])]  # (the pixel's place in its low-res texel)
+
+    def spread(g):  # (the 4 texels' lowest and highest)
+        return em.min(em.min(g[0], g[1]), em.min(g[2], g[3])), em.max(em.max(g[0], g[1]), em.max(g[2], g[3]))
+
+    def outside(x, lo, hi):  # (how far x lies outside [lo, hi])
+        return em.max(em.max(em.sub(x, hi), em.sub(lo, x)), 0.0)
+
+    per = []
+    for n, t in enumerate(taps["taps"]):
+        uv = []
+        for axis in range(2):
+            # the tap's full-res pixel minus the pixel's: scale (i - frac); in the history, times its texel
+            d = em.mul(em.sub(float(t["offset"][axis]), frac[axis]), taps["scale"])
+            uv.append(em.mad(d, texel[axis], hist["uv"][axis]))
+        gathered = {}
+        for ch in FILL_GATHER:  # (a Texture2DArray's slice the third coordinate, as MSFS's own sample of it)
+            g = em.new(f"call {rr} @dx.op.textureGather.f32(i32 73, %dx.types.Handle {hist['handle']}, "
+                       f"%dx.types.Handle {hist['sampler']}, float {uv[0]}, float {uv[1]}, float {hist['third']}, "
+                       f"float undef, i32 0, i32 0, i32 {ch})")
+            gathered[ch] = [em.new(f"extractvalue {rr} {g}, {k}") for k in range(4)]
+        on_hist = None
+        for u in uv:
+            inside = em.new(f"and i1 {em.cmp('oge', u, 0.0)}, {em.cmp('olt', u, 1.0)}")
+            on_hist = inside if on_hist is None else em.new(f"and i1 {on_hist}, {inside}")
+        bits = [em.new(f"call i32 @dx.op.legacyF32ToF16(i32 130, float {a})") for a in gathered[3]]
+        marks = em.new(f"or i32 {em.new(f'or i32 {bits[0]}, {bits[1]}')}, {em.new(f'or i32 {bits[2]}, {bits[3]}')}")
+        copy = em.new(f"icmp eq i32 {em.new(f'and i32 {marks}, {FILL_MARK_COPY}')}, 0")
+        counted = em.select(em.new(f"and i1 {on_hist}, {copy}"), 1.0, 0.0)
+        alpha = t["values"][3] or em.new(f"extractvalue {rr} {t['sample']}, 3")
+        green = next(v for v in t["values"][:3] if ir.resret[v][1] == 1)  # (the clamps come in the IR's order)
+        per.append(((green, alpha), spread(gathered[3]), spread(gathered[1]), counted))
+    bright = None
+    for f, _, (glo, ghi), _ in per:
+        b = em.max(f[0], ghi)
+        bright = b if bright is None else em.max(bright, b)
+    bright = em.max(bright, 1e-6)
+    total, count = None, None
+    for f, (alo, ahi), (glo, ghi), counted in per:
+        da = outside(f[1], alo, ahi)
+        dt = em.max(da, em.min(em.div(outside(f[0], glo, ghi), bright), 1.0))
+        if view:
+            dt = em.select(view, da, dt)
+        dt = em.mul(dt, counted)
+        total = dt if total is None else em.add(total, dt)
+        count = counted if count is None else em.add(count, counted)
+    d = em.div(total, em.max(count, 1.0))
+    return em.sat(em.mul(em.sub(d, FILL_CHANGE[0]), 1.0 / FILL_CHANGE[1]))
+
+
+def find_sky_reject(ir: Ir) -> dict | None:
+    """MSFS's rejection of the history by the scene's depth: the 4 depths of a gather where the history lands, each
+    minus the pixel's (p) above a tolerance that is 0 where the pixel's scene depth d is 0 (sky), or'd together and
+    widened to i32. Returns {"any": that or, "zext": its line, "gather": the 4 depths, "d": d, "cz", "cw": the linear
+    depth's cw / (d - cz), "cloud": the 4 fresh taps' farthest cloud depth (FMin'd with that linear depth)}; None if
+    the shader has no such test."""
+    sels = []
+    for line in ir.lines:
+        m = re.match(rf"\s+({V}) = select i1 ({V}), float 0\.000000e\+00, float ({V})$", line)
+        if m and m[2] in ir.defs:
+            c = re.match(rf"\s+{V} = fcmp fast oeq float ({V}), 0\.000000e\+00$", ir.lines[ir.defs[m[2]]])
+            if c:
+                sels.append((m[1], c[1]))
+    if not sels:
+        return None
+    need(len(sels) == 1, f"{len(sels)} sky tolerances")
+    tol, d = sels[0]
+    tests = [m for i in ir.users(tol)
+             if (m := re.match(rf"\s+({V}) = fcmp fast ogt float ({V}), {re.escape(tol)}$", ir.lines[i]))]
+    need(len(tests) == 4, f"{len(tests)} depth tests against the sky tolerance")
+    gather = []
+    for m in tests:
+        b = ir.binops.get(m[2])
+        need(b and b[0] == "fsub" and b[1] in ir.resret, f"{m[2]}: not a gathered depth minus the pixel's")
+        gather.append(b[1])
+    need(len({ir.resret[g][0] for g in gather}) == 1 and sorted(ir.resret[g][1] for g in gather) == [0, 1, 2, 3],
+         "the depth tests aren't one gather's 4 values")
+    frontier, changed = {m[1] for m in tests}, True
+    while changed:
+        changed = False
+        for line in ir.lines:
+            m = re.match(rf"\s+({V}) = or i1 ({V}), ({V})$", line)
+            if m and m[2] in frontier and m[3] in frontier and m[1] not in frontier:
+                frontier -= {m[2], m[3]}
+                frontier.add(m[1])
+                changed = True
+    need(len(frontier) == 1, f"the depth tests aren't or'd into one: {frontier}")
+    any_ = frontier.pop()
+    users = ir.users(any_)
+    need(len(users) == 1 and re.match(rf"\s+{V} = zext i1 {re.escape(any_)} to i32$", ir.lines[users[0]]),
+         f"{any_}: not widened once")
+    subs = [n for n, b in ir.binops.items() if b[0] == "fsub" and b[1] == d]
+    divs = [(n, b) for n, b in ir.binops.items() if b[0] == "fdiv" and b[2] in subs]
+    need(len(divs) == 1, f"{len(divs)} linear depths of {d}")
+    lin, (_, cw, sub) = divs[0]
+    cz = ir.binops[sub][2]
+    clouds = []
+    for n in ir.defs:
+        b = dx_binary(ir, n)
+        if b and b[0] == 36 and lin in b[1:]:
+            k = b[2] if b[1] == lin else b[1]
+            leaves = binary_leaves(ir, k, 35)
+            if len(leaves) == 4 and all(x in ir.resret for x in leaves) and \
+                    len({ir.resret[x][0] for x in leaves}) == 1:
+                clouds.append(k)
+    need(len(set(clouds)) == 1, f"the taps' farthest cloud depth: {clouds}")
+    return {"any": any_, "zext": users[0], "gather": gather, "d": d, "cz": cz, "cw": cw, "cloud": clouds[0]}
+
+
+def hold_sky_reject(ir: Ir) -> str:
+    """With CLOUD_FILL_BIT, MSFS's rejection by the scene's depth (find_sky_reject) skipped where the history's scene
+    depths all lie beyond the 4 fresh taps' farthest cloud (notes above CLOUD_FILL_BIT: the horizon's line); exactly
+    stock without the bit. Returns its summary ('' if the shader has no such test)."""
+    s = find_sky_reject(ir)
+    if not s:
+        return ""
+    at = ir.defs[s["any"]]
+    for v in (s["cz"], s["cw"], s["cloud"], *s["gather"]):
+        need(not v.startswith("%") or ir.defs[v] < at, f"{v} comes after the rejection")
+    em = Emitter("sk.")
+    flags = em.new(f"bitcast float {em.ext(em.load('%mod.ah', 0), 0)} to i32")
+    on = em.new(f"icmp ne i32 {em.new(f'and i32 {flags}, {CLOUD_FILL_BIT}')}, 0")
+    g = s["gather"]
+    near = em.max(em.max(g[0], g[1]), em.max(g[2], g[3]))  # (the nearest: depth falls with distance)
+    lin = em.div(s["cw"], em.max(em.sub(near, s["cz"]), 1e-30))
+    behind = em.new(f"and i1 {on}, {em.cmp('ogt', lin, s['cloud'])}")
+    kept = em.new(f"and i1 {s['any']}, {em.new(f'xor i1 {behind}, true')}")
+    z = s["zext"]
+    ir.lines[z] = ir.lines[z].replace(f"zext i1 {s['any']} to", f"zext i1 {kept} to")
+    ir.lines[at + 1:at + 1] = em.lines
+    ir.reindex()
+    return "the history kept where its scene changed only behind the clouds (the horizon's line)"
+
+
 def patch_cloud_reproject(text: str, view: bool = False) -> tuple[str, str]:
     """ph_volumetric_clouds_reproject: with graphics DebugCapture CLOUD_FILL_BIT, the far slab's release to the raw
-    history held off (its weight 0: the clamped history, as in the near slab), and the history's colour clamped
+    history held where the history is younger than a change (its weight times 1 - the hold: the change at the 4 taps,
+    or the young mark in the history's alpha; mark_history writes the marks), and the history's colour clamped
     premultiplied, to the premultiplied colours of the box's taps (those MSFS leaves in: its NaN marks kept), the
-    alpha clamped as MSFS does; exactly stock without the bit. The fresh pixel's raw sample, the reprojection and the
-    rejection are MSFS's (notes above CLOUD_FILL_BIT). Developers' builds (view, the manifest's developer_args): with
-    CLOUD_FILL_VIEW_BIT each pixel's colour tinted by the way MSFS filled it (FILL_VIEW_TINTS)."""
+    alpha clamped as MSFS does; and MSFS's rejection by the scene's depth skipped where the scene changed only behind
+    the clouds (hold_sky_reject); exactly stock without the bit. The fresh pixel's raw sample and the reprojection are
+    MSFS's (notes above FILL_CHANGE and CLOUD_FILL_BIT). Developers' builds (view, the manifest's
+    developer_args): with CLOUD_FILL_VIEW_BIT each pixel's colour tinted by the way MSFS filled it (FILL_VIEW_TINTS)."""
     ir = Ir(text)
+    sky = hold_sky_reject(ir)
     clamps = find_reproject_clamps(ir)
     em = Emitter("rp.")
     flags = em.new(f"bitcast float {em.ext(em.load('%mod.ah', 0), 0)} to i32")
@@ -9284,7 +9556,8 @@ def patch_cloud_reproject(text: str, view: bool = False) -> tuple[str, str]:
         f"  {c['out']} = select i1 {on}, float {picks[k]}, float %mod.rp.stock{k}" for k, c in enumerate(clamps)]
     ir.reindex()
 
-    # the far slab's release, held off with CLOUD_FILL_BIT; the clamp's way 2, or 3 where released half or more
+    # the far slab's release, with CLOUD_FILL_BIT held where the history is younger than a change (notes above
+    # FILL_CHANGE); the clamp's way 2, or 3 where released half or more
     _, _, _, clamp_block, values = fill_ways(ir, clamps)
     weights = {release_weight(ir, v) for v in values}
     need(len(weights) == 1, f"the colours' releases differ: {weights}")
@@ -9293,24 +9566,97 @@ def patch_cloud_reproject(text: str, view: bool = False) -> tuple[str, str]:
     if w:
         j = ir.defs[w]
         need(block_of(ir, j) == clamp_block, "the release isn't in the clamp's last block")
+        taps = find_reproject_taps(ir, clamps)
+        hist = find_history_reads(ir)
+        need(hist["alpha"] and ir.defs[hist["alpha"]] < j, "MSFS's point read's alpha")
+        ir.lines[j] = ir.lines[j].replace(f"  {w} = ", "  %mod.rp.w0 = ", 1)
         eh = Emitter("rh.")
         hflags = eh.new(f"bitcast float {eh.ext(eh.load('%mod.ah', 0), 0)} to i32")
-        hold = eh.new(f"icmp ne i32 {eh.new(f'and i32 {hflags}, {CLOUD_FILL_BIT}')}, 0")
-        ir.lines[j] = ir.lines[j].replace(f"  {w} = ", "  %mod.rp.w0 = ", 1)
-        ir.lines[j + 1:j + 1] = eh.lines + [f"  {w} = select i1 {hold}, float 0.000000e+00, float %mod.rp.w0"] + (
-            [f"  %mod.rp.half = fcmp fast ogt float {w}, 5.000000e-01",
-             "  %mod.rp.way = select i1 %mod.rp.half, i32 3, i32 2"] if view else [])
-        way = "%mod.rp.way"
+        on = eh.new(f"icmp ne i32 {eh.new(f'and i32 {hflags}, {CLOUD_FILL_BIT}')}, 0")
+        go = eh.new(f"and i1 {on}, {eh.cmp('ogt', '%mod.rp.w0', 0.0)}")  # (only where MSFS releases at all)
+        vf = eh.new(f"icmp ne i32 {eh.new(f'and i32 {hflags}, {CLOUD_FILL_VIEW_BIT}')}, 0") if view else None
+        ec = Emitter("rd.")
+        change = fill_change_lines(ec, ir, taps, hist, vf)
+        guard, joined, edits = guard_block(ir, j + 1, go, ec.lines, {"c": (change, "0.000000e+00")}, "rdg")
+        et = Emitter("rt.")
+        bits = et.new(f"call i32 @dx.op.legacyF32ToF16(i32 130, float {hist['alpha']})")
+        touched = et.new(f"icmp ne i32 {et.new(f'and i32 {bits}, {FILL_MARK_COPY}')}, 0")
+        young = et.new(f"icmp ne i32 {et.new(f'and i32 {bits}, {FILL_MARK_YOUNG}')}, 0")
+        hold = et.max(joined["c"], et.select(young, 1.0, 0.0))
+        tail = et.lines + [
+            f"  %mod.rp.ws = fmul fast float %mod.rp.w0, {et.sub(1.0, hold)}",
+            f"  {w} = select i1 {on}, float %mod.rp.ws, float %mod.rp.w0",
+            # the marks the clamp's way passes on: young where the hold reached FILL_STALE_SET or the history was;
+            # not an untouched copy unless fully released from an untouched copy
+            f"  %mod.rp.set = fcmp fast oge float {joined['c']}, {f32(FILL_STALE_SET)}",
+            f"  %mod.rp.y1 = or i1 %mod.rp.set, {young}",
+            f"  %mod.rp.part = fcmp fast olt float {w}, 1.000000e+00",
+            f"  %mod.rp.c1 = or i1 %mod.rp.part, {touched}",
+            "  %mod.rp.cm = zext i1 %mod.rp.c1 to i32",
+            "  %mod.rp.ym = select i1 %mod.rp.y1, i32 " + str(FILL_MARK_YOUNG) + ", i32 0",
+            "  %mod.rp.mark = or i32 %mod.rp.cm, %mod.rp.ym"]
+        if view:
+            tail += [f"  %mod.rp.half = fcmp fast ogt float {w}, 5.000000e-01",
+                     "  %mod.rp.way = select i1 %mod.rp.half, i32 3, i32 2"]
+            way = "%mod.rp.way"
+        for i, new in edits:  # (the successors' phis, line for line: before the splice)
+            ir.lines[i:i + 1] = new
+        ir.lines[j + 1:j + 1] = eh.lines + guard + tail
         ir.reindex()
-    summary = "clouds' fill-in (CLOUD_FILL_BIT): " + ("the far slab's release held off, " if w else "") + \
-        "the history's colour clamped premultiplied"
-    if not view:
-        return finish(ir), summary
+    summary = "clouds' fill-in (CLOUD_FILL_BIT): " + (
+        "the far slab's release held where the history is younger than a change, " if w else "") + \
+        "the history's colour clamped premultiplied" + (f"; {sky}" if sky else "")
+    if w:
+        mark_history(ir, clamps)
+    if view:
+        summary += "; " + fill_view(ir, clamps, way)
+    return finish(ir), summary
 
+
+def mark_history(ir: Ir, clamps: list) -> None:
+    """With CLOUD_FILL_BIT, output 0's alpha carries the history's marks (notes above FILL_CHANGE) in its fp16's two
+    lowest bits: the clamp's way %mod.rp.mark, the fresh sample 0, the other ways FILL_MARK_COPY; the value moved by
+    at most 4 fp16 steps and kept within 0..1. Exactly stock without it."""
+    phis, _, ways, _, _ = fill_ways(ir, clamps)
+    young = {0: "0", 2: "%mod.rp.mark"}
+    top = min(ir.defs[q] for q in phis)
+    last = top
+    while " = phi " in ir.lines[last + 1]:
+        last += 1
+    ir.lines[last + 1:last + 1] = [
+        "  %mod.ry.y = phi i32 " + ", ".join(f"[ {young.get(v, str(FILL_MARK_COPY))}, {b} ]" for b, v in ways.items())]
+    ir.reindex()
+    stores = [i for i, line in enumerate(ir.lines)
+              if re.search(r"storeOutput\.f32\(i32 5, i32 0, i32 0, i8 3, float ", line)]
+    need(len(stores) == 1, "output 0's alpha isn't stored once")
+    i = stores[0]
+    alpha = re.search(rf"i8 3, float ({V})\)", ir.lines[i])[1]
+    need(alpha == phis[3] and block_of(ir, i) == block_of(ir, top), "output 0's alpha isn't its last phi")
+    em = Emitter("ry.")
+    flags = em.new(f"bitcast float {em.ext(em.load('%mod.ah', 0), 0)} to i32")
+    on = em.new(f"icmp ne i32 {em.new(f'and i32 {flags}, {CLOUD_FILL_BIT}')}, 0")
+    raw = em.new(f"call i32 @dx.op.legacyF32ToF16(i32 130, float {em.max(alpha, 0.0)})")  # (NaN, < 0: 0)
+    h = em.new(f"and i32 {raw}, 65535")
+    hc = em.new(f"select i1 {em.new(f'icmp ugt i32 {h}, 15360')}, i32 15360, i32 {h}")  # (at most 1.0)
+    base = em.new(f"and i32 {hc}, 65532")
+    top = em.new(f"and i1 {em.new(f'icmp eq i32 {base}, 15360')}, {em.new('icmp ne i32 %mod.ry.y, 0')}")
+    under = em.new(f"select i1 {top}, i32 15356, i32 {base}")  # (1.0 with a mark: just under it)
+    marked = em.new(f"or i32 {under}, %mod.ry.y")
+    coded = em.new(f"call float @dx.op.legacyF16ToF32(i32 131, i32 {marked})")
+    out = em.select(on, coded, alpha)
+    ir.lines[i] = ir.lines[i].replace(f"i8 3, float {alpha})", f"i8 3, float {out})")
+    ir.lines[i:i] = em.lines
+    ir.reindex()
+
+
+def fill_view(ir: Ir, clamps: list, way: str) -> str:
+    """Developers' builds: with CLOUD_FILL_VIEW_BIT each pixel's colour tinted by the way MSFS filled it
+    (FILL_VIEW_TINTS; way: the clamp's, 2 or %mod.rp.way)."""
     # the view: each pixel's colour tinted by its way (output 0's r, g, b; alpha and depth as they are)
     phis, store_lines, ways, _, _ = fill_ways(ir, clamps)
     last_phi = max(ir.defs[q] for q in phis)
-    need(" = phi " not in ir.lines[last_phi + 1], "the colour's last block has more phis after its colour")
+    while " = phi " in ir.lines[last_phi + 1]:  # (mark_history's)
+        last_phi += 1
     code = "%mod.rv.way"
     phi_line = f"  {code} = phi i32 " + ", ".join(f"[ {way if v == 2 else v}, {b} ]" for b, v in ways.items())
     ev = Emitter("rv.")
@@ -9334,7 +9680,7 @@ def patch_cloud_reproject(text: str, view: bool = False) -> tuple[str, str]:
     ir.lines[first:first] = ev.lines
     ir.lines[last_phi + 1:last_phi + 1] = [phi_line]
     ir.reindex()
-    return finish(ir), summary + "; a view of the ways (CLOUD_FILL_VIEW_BIT)"
+    return "a view of the ways (CLOUD_FILL_VIEW_BIT)"
 
 
 # ---- Moonlit clouds (2026-11-22). MSFS lights its clouds by the moon (Light c2 its direction, c3 its illuminance,

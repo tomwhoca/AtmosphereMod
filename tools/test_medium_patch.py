@@ -123,7 +123,7 @@ class Evaluator:
     """Evaluates values of an IR text on demand (memoised), float32 arrays."""
 
     def __init__(self, text: str, cbuffers: dict, seeds: dict, texture=None, buffer=None, sampler=None,
-                 dxil_minmax: bool = False):
+                 dxil_minmax: bool = False, gather=None):
         # dxil_minmax: FMin and FMax as DXIL has them, a NaN operand loses (else NaN wins, as numpy's)
         self.minmax = (np.fmax, np.fmin) if dxil_minmax else (np.maximum, np.minimum)
         self.rhs = {}
@@ -139,6 +139,7 @@ class Evaluator:
         self.texture = texture
         self.buffer = buffer
         self.sampler = sampler  # sampler(u, v) -> float4 rows (sampleLevel of 2D textures)
+        self.gather = gather  # gather(u, v, third or None, channel) -> the 4 texels' rows (textureGather)
 
     def pick(self, cond_tok, a_tok, b_tok, value):
         """select(cond, a, b). Where the condition is the same in every lane and the side not taken holds a value
@@ -195,6 +196,11 @@ class Evaluator:
                                0, 2 ** 32 - 1).astype(np.int64)
         if m := re.match(r"(?:uitofp|sitofp) i32 (\S+) to float", rhs):
             return np.asarray(iv(m[1])).astype(F)
+        if m := re.match(r"call i32 @dx\.op\.legacyF32ToF16\(i32 130, float (\S+)\)", rhs):
+            with np.errstate(all="ignore"):
+                return np.asarray(self.val(m[1]), F).astype(np.float16).view(np.uint16).astype(np.int64)
+        if m := re.match(r"call float @dx\.op\.legacyF16ToF32\(i32 131, i32 (\S+)\)", rhs):
+            return (np.asarray(iv(m[1]), np.int64) & 0xFFFF).astype(np.uint16).view(np.float16).astype(F)
         if re.match(r"call %dx\.types\.Handle @dx\.op\.annotateHandle\(i32 216, %dx\.types\.Handle \S+, "
                     r"%dx\.types\.ResourceProperties \{ i32 (7|4107),", rhs):
             return "resource"
@@ -214,6 +220,12 @@ class Evaluator:
         if m := re.match(r"call %dx\.types\.ResRet\.f32 @dx\.op\.sampleLevel\.f32\(i32 62, %dx\.types\.Handle \S+, "
                          r"%dx\.types\.Handle \S+, float (\S+), float (\S+), float (\S+), float undef,", rhs):
             return np.asarray(self.sampler(self.val(m[1]), self.val(m[2]), self.val(m[3])), F)
+        if self.gather is not None and (m := re.match(
+                r"call %dx\.types\.ResRet\.f32 @dx\.op\.textureGather\.f32\(i32 73, %dx\.types\.Handle \S+, "
+                r"%dx\.types\.Handle \S+, float (\S+), float (\S+), float (\S+), float undef, i32 \S+, i32 \S+, "
+                r"i32 (\d+)\)", rhs)):
+            third = None if m[3] == "undef" else self.val(m[3])
+            return np.asarray(self.gather(self.val(m[1]), self.val(m[2]), third, int(m[4])), F)
         if m := re.match(r"call float @dx\.op\.dot2\.f32\(i32 54, float (\S+), float (\S+), float (\S+), float (\S+)\)", rhs):
             return (self.val(m[1]) * self.val(m[3]) + self.val(m[2]) * self.val(m[4])).astype(F)
         if m := re.match(r"extractvalue %dx\.types\.ResRet\.f32 (\S+), (\d)", rhs):
