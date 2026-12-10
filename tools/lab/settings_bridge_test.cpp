@@ -4,6 +4,9 @@
 
 #include "settings_bridge.h"
 
+#include <windows.h>
+
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -446,6 +449,40 @@ int main()
     check(text.size() >= 2 && text.substr(text.size() - 2) == "\r\n" && text.find("C21 = 75\r\n") != std::string::npos,
           "appended with the file's CRLF line ends");
     check(!std::filesystem::exists(dir / "tunables.ini.efb-tmp"), "no temporary file left");
+
+    // a file another program holds: not read as empty, not replaced, and the changes are kept until it's free
+    {
+        using namespace std::chrono_literals;
+        const auto t0 = settings::Unsaved::Clock::now();
+        const auto hold = [&](DWORD share) {
+            return CreateFileW(file.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        };
+        const std::string before = read(file);
+        HANDLE h = hold(0);  // (no one else may open it)
+        check(h != INVALID_HANDLE_VALUE && !settings::save(file, { { 'T', 3, 1.0f } }), "held, unreadable: not saved");
+        CloseHandle(h);
+        check(read(file) == before, "... and the file is as it was, not just the new values");
+        h = hold(FILE_SHARE_READ);  // (readable, not replaceable)
+        settings::Unsaved u;
+        check(u.empty() && !u.due(t0 + 1h) && u.save(file, t0), "unsaved: nothing to save at first");
+        u.add({ 'T', 3, 2.0f }, t0);
+        u.add({ 'C', 9, 0.7f }, t0);
+        u.add({ 'T', 3, 3.0f }, t0 + 500ms);
+        check(u.changes().size() == 2 && u.changes()[0].value == 3.0f, "unsaved: one per setting, the last value");
+        check(!u.due(t0 + 1400ms) && u.due(t0 + 1500ms), "unsaved: due once they rested for a second");
+        check(!u.save(file, t0 + 2s) && u.changes().size() == 2 && u.failures() == 1, "unsaved: a failed save keeps them");
+        check(!u.due(t0 + 6s) && u.due(t0 + 7s), "unsaved: ... and they're due again in 5 s");
+        check(!u.save(file, t0 + 7s) && u.failures() == 2, "unsaved: still held");
+        check(!std::filesystem::exists(dir / "tunables.ini.efb-tmp"), "unsaved: a failed save leaves no temporary file");
+        CloseHandle(h);
+        check(read(file) == before, "unsaved: the file as it was so far");
+        check(u.save(file, t0 + 12s) && u.empty() && u.failures() == 0 && !u.due(t0 + 1h), "unsaved: saved once it's free");
+        const std::string after = read(file);
+        check(value_of(after, 'T', 3) == 3.0f && value_of(after, 'C', 9) == 0.7f && value_of(after, 'C', 21) == 75.0f,
+              "unsaved: both changes in the file, the rest kept");
+        check(settings::save(dir / "new.ini", { { 'T', 3, 1.0f } }) && read(dir / "new.ini") == "T3 = 1\n",
+              "a file that isn't there yet is made");
+    }
     std::filesystem::remove_all(dir);
 
     presets_checks();

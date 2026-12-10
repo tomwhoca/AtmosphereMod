@@ -4611,12 +4611,52 @@ bool apply_hotkey_requests(const settings::Requests &requests)
     return requests.learn_hotkey || !requests.set_hotkeys.empty() || requests.cloud_fog_off;
 }
 
-// `now`: publish the state at once (a hotkey changed something it shows).
-bool sync_settings(bool reload_key, void *window, bool now_changed = false)
+// The EFB app's settings are synced by one thread at a time: with a second window (its own ReShade runtime) two
+// threads come to on_present, and on 10 Dec 2026 both saved in the same millisecond: one save failed. The other
+// thread doesn't wait (on_present); what its hotkeys asked for is in the two flags until a sync takes it.
+std::mutex g_settings_mutex;
+settings::Unsaved g_unsaved;                                   // (guarded by g_settings_mutex)
+std::atomic<bool> g_reload_due{false}, g_publish_due{false};  // the reload hotkey; a hotkey changed what the app shows
+
+// The app's values into the live settings. Returns those that are settings it may change.
+std::vector<settings::Change> apply_changes(const std::vector<settings::Change> &changes)
+{
+    std::vector<settings::Change> applied;
+    const std::unique_lock lock(g_mutex);
+    for (const settings::Change &c : changes)
+    {
+        if (c.prefix == 'T' && c.index < kTunableCount)
+            g_tunables[c.index] = c.value;
+        else if (c.prefix == 'T' && c.index == 16)
+            weather::set_haze_strength(c.value);
+        else if (c.prefix == 'C' && c.index < kCloudTunableCount && (c.index < 13 || c.index > 15))  // (C13-C15: ours)
+            g_cloud_tunables[c.index] = c.value;
+        else if (c.prefix == 'C' && c.index == 36)  // (the plane-cloud light, Sun-facing cloud sides)
+            g_cloud_plane_light.store(std::clamp(c.value, 0.0f, 1.0f), std::memory_order_relaxed);
+        else if (c.prefix == 'C' && c.index == kSolidEdgeKey)  // (soft cloud edges: the app's reset)
+            g_solid_edge.store(std::clamp(c.value, 0.0f, 4000.0f), std::memory_order_relaxed);
+        else if (c.prefix == 'C' && c.index == kCloudFillKey)  // (the clouds' fill-in, Fix pixelated clouds issue)
+            g_cloud_fill_setting.store(c.value, std::memory_order_relaxed);
+        else if (c.prefix == 'C' && c.index == kOwnLightsKey)  // (Aircraft lights in cloud)
+            g_own_lights_setting.store(c.value, std::memory_order_relaxed);
+        else
+            continue;
+        applied.push_back(c);
+    }
+    // (the fill-in's flags: C46, and C0 as Mod Clouds; the lights' switch: C39, and C0)
+    g_cloud_fill.store(cloud_fill_bits(g_cloud_fill_setting.load(std::memory_order_relaxed), g_cloud_tunables[0]),
+                       std::memory_order_relaxed);
+    g_own_lights.store(own_lights_bits(g_own_lights_setting.load(std::memory_order_relaxed), g_cloud_tunables[0]),
+                       std::memory_order_relaxed);
+    return applied;
+}
+
+// `now_changed`: publish the state at once (a hotkey changed something it shows). The caller holds
+// g_settings_mutex.
+bool sync_settings(bool reload_key, void *window, bool now_changed)
 {
     using namespace std::chrono_literals;
-    static std::vector<settings::Change> unsaved;
-    static auto last_change = std::chrono::steady_clock::now(), last_publish = last_change;
+    static auto last_publish = std::chrono::steady_clock::now();
     const auto now = std::chrono::steady_clock::now();
     const settings::Requests requests = settings::take();
     const bool hotkey_requests = apply_hotkey_requests(requests);
@@ -4637,55 +4677,37 @@ bool sync_settings(bool reload_key, void *window, bool now_changed = false)
         event(reshade::log::level::info, g_enabled ? "replacements ON (EFB app)" : "replacements OFF (EFB app)");
     }
     if (!requests.set.empty())
-    {
-        const std::unique_lock lock(g_mutex);
-        for (const settings::Change &c : requests.set)
-        {
-            if (c.prefix == 'T' && c.index < kTunableCount)
-                g_tunables[c.index] = c.value;
-            else if (c.prefix == 'T' && c.index == 16)
-                weather::set_haze_strength(c.value);
-            else if (c.prefix == 'C' && c.index < kCloudTunableCount && (c.index < 13 || c.index > 15))  // (C13-C15: ours)
-                g_cloud_tunables[c.index] = c.value;
-            else if (c.prefix == 'C' && c.index == 36)  // (the plane-cloud light, Sun-facing cloud sides)
-                g_cloud_plane_light.store(std::clamp(c.value, 0.0f, 1.0f), std::memory_order_relaxed);
-            else if (c.prefix == 'C' && c.index == kSolidEdgeKey)  // (soft cloud edges: the app's reset)
-                g_solid_edge.store(std::clamp(c.value, 0.0f, 4000.0f), std::memory_order_relaxed);
-            else if (c.prefix == 'C' && c.index == kCloudFillKey)  // (the clouds' fill-in, Fix pixelated clouds issue)
-                g_cloud_fill_setting.store(c.value, std::memory_order_relaxed);
-            else if (c.prefix == 'C' && c.index == kOwnLightsKey)  // (Aircraft lights in cloud)
-                g_own_lights_setting.store(c.value, std::memory_order_relaxed);
-            else
-                continue;
-            unsaved.push_back(c);
-        }
-        // (the fill-in's flags: C46, and C0 as Mod Clouds; the lights' switch: C39, and C0)
-        g_cloud_fill.store(cloud_fill_bits(g_cloud_fill_setting.load(std::memory_order_relaxed), g_cloud_tunables[0]),
-                           std::memory_order_relaxed);
-        g_own_lights.store(own_lights_bits(g_own_lights_setting.load(std::memory_order_relaxed), g_cloud_tunables[0]),
-                           std::memory_order_relaxed);
-        last_change = now;
-    }
+        for (const settings::Change &c : apply_changes(requests.set))
+            g_unsaved.add(c, now);
     const bool preset = requests.save_preset || requests.load_preset || requests.delete_preset ||
                         requests.export_preset || requests.add_preset;
-    if (!unsaved.empty() && (flush || preset || now - last_change >= 1s))
+    if (!g_unsaved.empty() && (flush || preset || g_unsaved.due(now)))
     {
         const fs::path path = tunables_path();
-        if (settings::save(path, unsaved))
-            event(reshade::log::level::info, "saved " + std::to_string(unsaved.size()) +
+        const size_t count = g_unsaved.changes().size();
+        if (g_unsaved.save(path, now))
+            event(reshade::log::level::info, "saved " + std::to_string(count) +
                   " setting change(s) from the EFB app to " + path.string());
-        else
-            event(reshade::log::level::warning, "couldn't save the EFB app's settings to " + path.string());
-        unsaved.clear();
+        else if (g_unsaved.failures() == 1)
+            event(reshade::log::level::warning, "couldn't save " + std::to_string(count) +
+                  " setting change(s) from the EFB app to " + path.string() + ": kept, tried again every few seconds");
     }
-    const bool loaded = preset && apply_preset_requests(requests);
+    // (a preset request needs the settings the app shows in tunables.ini: a save copies it, a load replaces it)
+    bool loaded = false;
+    if (preset && !g_unsaved.empty())
+    {
+        g_preset_note = "Couldn't write tunables.ini: nothing done. Try again in a moment";
+        event(reshade::log::level::warning, "presets: " + g_preset_note);
+    }
+    else if (preset)
+        loaded = apply_preset_requests(requests);
     const bool imported = sync_import(requests.import_preset, window);
     if (!requests.set.empty() || requests.enabled || requests.measure || preset || imported || hotkey_requests ||
         now_changed || now - last_publish >= 500ms)
     {
         last_publish = now;
         refresh_other_hotkeys();
-        settings::publish(settings_state(!unsaved.empty()));
+        settings::publish(settings_state(!g_unsaved.empty()));
     }
     return flush || loaded;
 }
@@ -5037,8 +5059,21 @@ void on_present(effect_runtime *runtime)
     // when a hotkey changed what it shows)
     const bool shown = keys[hotkeys::kToggle] || keys[hotkeys::kCloudFog] ||
                        learning != g_hotkey_learner.action() || note != g_hotkey_learner.note();
-    if (sync_settings(keys[hotkeys::kReload], runtime->get_hwnd(), shown))
-        reload(runtime->get_device());
+    if (keys[hotkeys::kReload])
+        g_reload_due = true;
+    if (shown)
+        g_publish_due = true;
+    // (another window's thread is at it: not waited for, the next frame's sync takes the rest)
+    if (const std::unique_lock lock(g_settings_mutex, std::try_to_lock); lock.owns_lock())
+    {
+        const bool reload_key = g_reload_due.exchange(false), publish = g_publish_due.exchange(false);
+        if (sync_settings(reload_key, runtime->get_hwnd(), publish))
+        {
+            reload(runtime->get_device());
+            if (!g_unsaved.empty())  // (they couldn't be saved: the file the reload read lacks them)
+                apply_changes(g_unsaved.changes());
+        }
+    }
     measure_performance(runtime);
     if (keys[hotkeys::kCapture] || g_auto_capture_due.exchange(false))
         request_capture(frame);

@@ -34,6 +34,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -101,7 +102,34 @@ std::optional<std::string> to_send();
 // Writes the values into the tunables file in place: the value on each of
 // their lines is replaced, comments and order kept; keys the file lacks are
 // appended. Written to a temporary file first, then moved over the original.
+// False if it couldn't, with the file as it was: also if it's there but can't
+// be read (it would be left with these values alone).
 bool save(const std::filesystem::path &file, const std::vector<Change> &values);
+
+// The changes that are applied but not yet in tunables.ini: written once they
+// have rested for a second, kept and tried again when that fails. One thread at
+// a time (atmosphere_mod.cpp g_settings_mutex).
+class Unsaved
+{
+public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr std::chrono::seconds kRest{1}, kRetry{5};
+
+    // One per key, the last value asked for.
+    void add(const Change &change, Clock::time_point now);
+    bool due(Clock::time_point now) const { return !changes_.empty() && now >= due_; }
+    // Into the file, due or not. False if it failed: the changes stay.
+    bool save(const std::filesystem::path &file, Clock::time_point now);
+    bool empty() const { return changes_.empty(); }
+    const std::vector<Change> &changes() const { return changes_; }
+    // Failed saves since the last that worked (the log has the first alone).
+    unsigned failures() const { return failures_; }
+
+private:
+    std::vector<Change> changes_;
+    Clock::time_point due_{};
+    unsigned failures_ = 0;
+};
 
 // A value as the file and the app get it: the shortest text that reads back
 // as the same float.

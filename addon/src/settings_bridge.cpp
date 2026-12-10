@@ -184,7 +184,12 @@ bool save(const std::filesystem::path &file, const std::vector<Change> &values)
     std::string text;
     {
         std::ifstream in(file, std::ios::binary);
+        std::error_code ec;
+        if (!in && (std::filesystem::exists(file, ec) || ec))
+            return false;  // (there, but another program has it: not an empty file to fill)
         text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        if (in.bad())
+            return false;
     }
     const std::string newline = text.find("\r\n") != std::string::npos ? "\r\n" : "\n";
     // "<prefix><index> = <value>", as the add-on reads it (load_tunables)
@@ -224,13 +229,42 @@ bool save(const std::filesystem::path &file, const std::vector<Change> &values)
 
     std::filesystem::path temp = file;
     temp += L".efb-tmp";
+    bool ok;
     {
         std::ofstream o(temp, std::ios::binary | std::ios::trunc);
         o << out;
-        if (!o)
-            return false;
+        o.close();  // (a full disk may show only here)
+        ok = !o.fail();
     }
-    return MoveFileExW(temp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    ok = ok && MoveFileExW(temp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    if (!ok)
+        DeleteFileW(temp.c_str());
+    return ok;
+}
+
+void Unsaved::add(const Change &change, Clock::time_point now)
+{
+    const auto same = [&](const Change &c) { return c.prefix == change.prefix && c.index == change.index; };
+    if (const auto it = std::find_if(changes_.begin(), changes_.end(), same); it != changes_.end())
+        it->value = change.value;
+    else
+        changes_.push_back(change);
+    due_ = now + kRest;
+}
+
+bool Unsaved::save(const std::filesystem::path &file, Clock::time_point now)
+{
+    if (changes_.empty())
+        return true;
+    if (!settings::save(file, changes_))
+    {
+        ++failures_;
+        due_ = now + kRetry;
+        return false;
+    }
+    changes_.clear();
+    failures_ = 0;
+    return true;
 }
 
 namespace presets
