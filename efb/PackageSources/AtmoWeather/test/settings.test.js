@@ -81,9 +81,13 @@ check(Math.abs(spec("C10").toRaw(4.8) - 5) < 1e-9, "glory ring 4.8° is a 5 um d
 check(spec("C17").format(spec("C17").toDisplay(0)) === "the sim's", "bases: C17 = 0 (the sim's profile) shows as the sim's");
 check(spec("C5").format(spec("C5").toDisplay(0)) === "×1.0", "deep light: C5 = 0 (the sim's) shows as ×1.0");
 check(spec("T10").format(1.3) === "1.3 continental blue" && spec("T10").format(0.2) === "0.2 humid white", "haze colour names");
-check(spec("C9").format(0) === "off" && spec("C16").format(0) === "the sim's", "off and the sim's at 0");
+check(spec("C9").format(0) === "off" && spec("C47").format(0) === "0 %", "off at 0; cloud density 0 % (the softest)");
+check(spec("C47").format(spec("C47").toDisplay(1)) === "real" && spec("C47").format(spec("C47").toDisplay(1.5)) === "150 %"
+      && spec("C47").max === 300, "cloud density: 1 is real, in per cent up to 300");
 check(spec("T3").manualHaze && spec("T10").manualHaze && !spec("T9").manualHaze, "manual haze: T3..T10 but not the glare");
-check(spec("C19").needs === "C16", "high-cloud thickness needs solid clouds");
+check(["C17", "C19", "C34", "C45"].every((k) => spec(k).needs === "C0"),
+      "cloud bases, high-cloud thickness, structure and soft edges work at every cloud density (0 % too)");
+check(!spec("C16") && !spec("C33") && !spec("C24"), "Solid clouds, Visibility inside clouds and the types' thicknesses retired");
 check(spec("T16").metarOnly && !spec("T3").metarOnly && spec("T16").toDisplay(1) === 100 && spec("T16").toRaw(50) === 0.5 &&
       spec("T16").min === 0 && spec("T16").max === 200 && spec("T16").format(100) === "100 %",
       "haze strength: 100 % is as reported, 0-200 %, only with the METAR's haze");
@@ -201,28 +205,28 @@ check(spec("C39").kind === "switch" && spec("C39").needs === "C0" && spec("C39")
   check(store.hasCommunity, "community: presetExport null: the add-on has it");
   f.sent.length = 0;
   store.exportPreset("Summer");
-  store.addShared("Evening haze", { T3: 9, C16: 1.5 });
+  store.addShared("Evening haze", { T3: 9, C47: 1.5 });
   check(f.sent.map((m) => JSON.stringify(m)).join(" ")
-        === '{"exportPreset":"Summer"} {"addPreset":{"name":"Evening haze","values":{"T3":9,"C16":1.5}}}',
+        === '{"exportPreset":"Summer"} {"addPreset":{"name":"Evening haze","values":{"T3":9,"C47":1.5}}}',
         `community: export and add (${f.sent.map((m) => JSON.stringify(m)).join(" ")})`);
   store.dispose();
   {
     const { changesFromDefault } = app.community;
-    const same = changesFromDefault({ T3: DEFAULTS.T3, C16: DEFAULTS.C16 });
+    const same = changesFromDefault({ T3: DEFAULTS.T3, C47: DEFAULTS.C47 });
     check(same.lines.length === 0 && same.hidden === 0, "community: a preset like the defaults changes nothing");
-    const c = changesFromDefault({ T0: 0, T3: DEFAULTS.T3, C16: 1.5, C37: 0, T2: 0.3 });
-    check(c.lines.join(" | ") === "Mod Atmosphere: off | Solid clouds: 1.50" && c.hidden === 2,
+    const c = changesFromDefault({ T0: 0, T3: DEFAULTS.T3, C47: 1.5, C37: 0, T2: 0.3 });
+    check(c.lines.join(" | ") === "Mod Atmosphere: off | Cloud density: 150 %" && c.hidden === 2,
           `community: changes in the settings' words and units, in the pages' order (${c.lines.join(" | ")}; ${c.hidden})`);
     // what a shared preset would change in the settings as they are: the shown ones by their text (not a float's
     // last digit), the ones it lacks at the defaults, unknown ones left out
     const { changesFromCurrent, OWN_KEYS: own } = app.community;
-    const nowVals = { ...DEFAULTS, C16: 0.8, T0: 0, C2: 0.5000001 };
+    const nowVals = { ...DEFAULTS, C47: 0.8, T0: 0, C2: 0.5000001 };
     const shared = {};
     own.forEach((k) => { shared[k] = nowVals[k]; });
-    Object.assign(shared, { C16: 1.5, T0: 1, C40: 3 });
+    Object.assign(shared, { C47: 1.5, T0: 1, C40: 3 });
     delete shared.C9;  // (lacks Glory: at the default, as adding it fills it)
     const cc = changesFromCurrent(shared, (k) => (k === "C9" ? 2 : nowVals[k]));
-    check(cc.lines.join(" | ") === "Mod Atmosphere: on (now off) | Glory: 0.5 (now 2.0) | Solid clouds: 1.50 (now 0.80)"
+    check(cc.lines.join(" | ") === "Mod Atmosphere: on (now off) | Glory: 0.5 (now 2.0) | Cloud density: 150 % (now 80 %)"
           && cc.hidden === 0, `community: changes from the current settings (${cc.lines.join(" | ")}; ${cc.hidden})`);
     const unchanged = changesFromCurrent(shared, (k) => (k === "C9" ? DEFAULTS.C9 : shared[k]));
     const hid = changesFromCurrent({ ...shared, C37: 0, C9: DEFAULTS.C9 }, (k) => shared[k] !== undefined ? shared[k] : DEFAULTS[k], "default");
@@ -300,7 +304,7 @@ check(spec("C39").kind === "switch" && spec("C39").needs === "C0" && spec("C39")
     check(got === want, `missing in a line: ${got}`);
   };
   said(["C9"], '"Atmo" has no value for 1 setting: Glory.');
-  said(["C34", "C33", "T14", "C32"], '"Atmo" has no value for 4 settings: Visibility inside clouds, Structure inside '
+  said(["C34", "C47", "T14", "C32"], '"Atmo" has no value for 4 settings: Cloud density, Structure inside '
     + "clouds, Thunderstorms and 1 the app doesn't show.");
   said(["C2", "C1", "C9", "C12", "C3", "C5", "T14"], '"Atmo" has no value for 7 settings: Silver lining strength, '
     + "Silver lining size, Glory, Your aircraft's shadow on clouds and 3 more.");
@@ -354,7 +358,7 @@ check(spec("C39").kind === "switch" && spec("C39").needs === "C0" && spec("C39")
     gpuFramesOn: 950, gpuFramesOff: 470, modShaders: 41, modShaderRuns: 236.4 };
   const done = { phase: "done", progress: 1, result, system };
   const ctx = { version: "0.7.1", metar: "LIRF 090920Z 09005KT 9999 BKN040 15/12 Q1025 NOSIG", weather: "LIRF: haze",
-    altitudeFt: 5012.4, aglFt: 4890.2, changed: ["C16 = 2 (0.5)"], defaultPreset: false };
+    altitudeFt: 5012.4, aglFt: 4890.2, changed: ["C47 = 2 (1)"], defaultPreset: false };
   const answers = { vr: false, weather: "broken or overcast", impression: "noticeable but fine", stutters: "",
     limitedBy: "GPU", comment: "", contact: "" };
   const f = perf.reportFields(done, ctx, answers);
@@ -412,7 +416,7 @@ check(spec("C39").kind === "switch" && spec("C39").needs === "C0" && spec("C39")
         && f.reshadeAddons === "renodx-msfs2024.addon64, other.addon64" && f.registerSpace === 51
         && f.packages === "tritrisim-gfx", "report: ReShade, its add-ons, the Community packages");
   check(f.impression === "noticeable but fine" && f.limitedBy === "GPU" && f.stutters === "" && f.vr === false
-        && f.weather === "broken or overcast" && f.modSettings === "C16 = 2 (0.5)" && f.station === "LIRF"
+        && f.weather === "broken or overcast" && f.modSettings === "C47 = 2 (1)" && f.station === "LIRF"
         && f.altitudeFt === 5012 && f.aglFt === 4890, "report: the answers, the mod's settings, where");
   check(f.simSettings.includes("Video.AntiAliasing DLSS") && !/[A-Z]:\\|Users/.test(JSON.stringify(f)),
         "report: all the sim's settings, and no paths");
@@ -470,7 +474,7 @@ check(spec("C39").kind === "switch" && spec("C39").needs === "C0" && spec("C39")
   const head = gs.rows[0];
   const col = (label, n = 1) => gs.rows[n][head.indexOf(label)];
   check(col("FPS with the mod") === 61.2 && col("FPS without") === 80.5 && col("Change with the mod (%)") === -24
-        && col("GPU") === "NVIDIA GeForce RTX 5080" && col("VR") === "no" && col("Mod settings") === "C16 = 2 (0.5)"
+        && col("GPU") === "NVIDIA GeForce RTX 5080" && col("VR") === "no" && col("Mod settings") === "C47 = 2 (1)"
         && col("Received (UTC)") === "2026-11-09 12:00:00" && col("Render scaling (%)") === 100
         && col("MSFS store") === "Microsoft Store" && col("MSFS version") === "1.9.24.0"
         && col("GPU ms per frame, with") === 9.87 && col("GPU ms per frame, without") === 7.12
@@ -642,12 +646,12 @@ check(spec("C39").kind === "switch" && spec("C39").needs === "C0" && spec("C39")
           "hotkeys: the add-on's seven actions (hotkeys.h kNames)");
     check(hk.DEFAULT_HOTKEYS.toggle === "Ctrl+Shift+F9" && hk.DEFAULT_HOTKEYS.reload === "Ctrl+Shift+F10" &&
           hk.DEFAULT_HOTKEYS.capture === "Ctrl+Shift+F11" && hk.DEFAULT_HOTKEYS.gpuTimes === "Ctrl+Shift+F12" &&
-          hk.DEFAULT_HOTKEYS.cloudFog === "", "hotkeys: the shipping keys, the in-cloud fog's none (hotkeys.cpp defaults)");
+          hk.DEFAULT_HOTKEYS.cloudFog === "", "hotkeys: the shipping keys, Cloud density's none (hotkeys.cpp defaults)");
     check(hk.HOTKEY_ACTIONS.filter((a) => a.developer).map((a) => a.name).join() === "pause,record" &&
           !("pause" in hk.DEFAULT_HOTKEYS) && !("record" in hk.DEFAULT_HOTKEYS),
           "hotkeys: the pause and the recorder are for development, not among the shipping keys");
     const keys = { ...hk.DEFAULT_HOTKEYS, cloudFog: "Ctrl+Shift+F8" };
-    check(hk.hotkeyNoteText("set:cloudFog", keys) === "In-cloud fog on/off: Ctrl+Shift+F8.", "note: set");
+    check(hk.hotkeyNoteText("set:cloudFog", keys) === "Cloud density on/off: Ctrl+Shift+F8.", "note: set");
     check(hk.hotkeyNoteText("cleared:capture", keys) === "Capture: no key now.", "note: cleared");
     check(hk.hotkeyNoteText("taken:reload", keys).includes("already belong to Reload tunables.ini"), "note: taken");
     check(hk.hotkeyNoteText("unusable:Shift+G", keys).startsWith("Shift+G can't be a hotkey"), "note: unusable");
@@ -679,7 +683,7 @@ check(spec("C39").kind === "switch" && spec("C39").needs === "C0" && spec("C39")
     check(JSON.stringify(g.sent.pop()) === '{"setHotkey":{"toggle":"Ctrl+Shift+F9"}}', "store: a key set (Default)");
     m.setCloudFogOff(false);
     check(m.state.get().cloudFogOff === false && JSON.stringify(g.sent.pop()) === '{"cloudFogOff":false}',
-          "store: the in-cloud fog on again");
+          "store: Cloud density on again");
     m.dispose();
   }
 

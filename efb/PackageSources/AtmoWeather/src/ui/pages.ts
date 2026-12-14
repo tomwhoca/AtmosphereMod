@@ -369,13 +369,13 @@ export function settingsPage(scope: Scope, store: Store, tabs: TabSpec[], fog = 
   return page;
 }
 
-/** While the in-cloud fog is off for now (its hotkey, or here): says so, with a button to switch it on again. */
+/** While Cloud density is off for now (its hotkey, or here): says so, with a button to switch it on again. */
 export function fogNotice(scope: Scope, store: Store): HTMLElement {
   const text = h("span");
   const el = h("div", { class: "notice" }, text, button(scope, "Switch it on", "small", () => store.setCloudFogOff(false)));
   scope.add(store.state.watch((s) => {
     const key = s && s.hotkeys ? s.hotkeys.cloudFog : "";
-    text.textContent = `The fog inside clouds is off for now${key ? ` (${key})` : ""}.`;
+    text.textContent = `Cloud density is off for now${key ? ` (${key})` : ""}: the sim's clouds.`;
     el.style.display = s && s.cloudFogOff ? "" : "none";
   }));
   return el;

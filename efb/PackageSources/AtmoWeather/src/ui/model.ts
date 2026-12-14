@@ -96,7 +96,7 @@ export class Store {
     return this.state.get() !== undefined;
   }
 
-  /** A setting's raw value (T3, C16, ...): the one just set here, else the add-on's, else its default. */
+  /** A setting's raw value (T3, C47, ...): the one just set here, else the add-on's, else its default. */
   public raw(key: string): number {
     const p = this.pending.get(key);
     if (p) {
@@ -120,7 +120,7 @@ export class Store {
     return typeof v === "number" ? v : undefined;
   }
 
-  /** The settings that differ from the shipping defaults, as "C16 = 2 (0.5)" (the default in brackets). */
+  /** The settings that differ from the shipping defaults, as "C47 = 2 (1)" (the default in brackets). */
   public changedFromDefaults(): string[] {
     return Object.keys(DEFAULTS).filter((k) => Math.abs(this.raw(k) - DEFAULTS[k]) > 1e-6)
       .map((k) => `${k} = ${+this.raw(k).toPrecision(6)} (${DEFAULTS[k]})`);
@@ -223,7 +223,7 @@ export class Store {
     this.host.send({ setHotkey: { [name]: keys } });
   }
 
-  /** The in-cloud fog off for now, or on again (as its hotkey). */
+  /** Cloud density off for now (the sim's clouds), or on again (as its hotkey). */
   public setCloudFogOff(off: boolean): void {
     const s = this.state.get();
     if (s) {

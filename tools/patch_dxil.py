@@ -287,8 +287,8 @@ def cloud_prologue_lines() -> list[str]:
 def cloud_constant_lines() -> list[str]:
     """The forward lobe's constants (weight = C0 * C2 in 0..0.5, g = C1 in 0..0.99), the multiple-scattering ones
     (C3-C5, apply_cloud_ms), the shape, glory and aircraft-shadow ones (C6-C15, apply_cloud_shape; the shadow's
-    capsule radii, shadow_pixel_lines), the optical thickness and in-cloud fog (C16-C19, C33, C34), the surface
-    detail (C28-C31) and the cloud types' (C23-C27, apply_cloud_types)."""
+    capsule radii, shadow_pixel_lines), the clouds' density and its structure near the camera (C16-C19, C33, C34), the surface
+    detail (C28-C31) and the cloud types' (C23, apply_cloud_types)."""
     lines = [
         "  %mod.cmix = call float @dx.op.unary.f32(i32 7, float %mod.C0)",
         "  %mod.cw0 = call float @dx.op.binary.f32(i32 35, float %mod.C2, float 0.000000e+00)",
@@ -377,11 +377,25 @@ def cloud_constant_lines() -> list[str]:
         "  %mod.cshsd = call float @dx.op.unary.f32(i32 13, float %mod.C13)",
         "  %mod.cshcb = call float @dx.op.unary.f32(i32 12, float %mod.C14)",
         "  %mod.cshsb = call float @dx.op.unary.f32(i32 13, float %mod.C14)",
-        # optical thickness (apply_cloud_optical): C16 at a cumulus core (0..20, off if <= 0), profile
-        # exponent C17 (0.2..1, 1 if <= 0), ice altitude C18 (m, 6000 if <= 0), ice factor C19 (0..20, 1 if <= 0)
+        # the clouds' density (apply_cloud_optical): C16's slot the setting S (C47: 0..DENSITY_MAX; off if <= 0,
+        # which the add-on sends only for its hotkey: the setting's 0 comes as 1e-4, the thickest shell):
+        # below 1 the thickness of each cloud's outer shell at the sim's density (RIM_SHELL_MAX (1 - S) depth units,
+        # %mod.csh), the cloud real inside it; above 1 the inside denser than real (S); times the temperature factor
+        # in C33's slot (the add-on's; DENSITY_TEMP_RANGE, 1 if <= 0), times a cumulus's K (CLOUD_DENSITY_K);
+        # profile exponent C17 (0.2..1, 1 if <= 0), ice altitude C18 (m, 6000 if <= 0), ice factor C19 (0..20, 1 if
+        # <= 0)
         "  %mod.cok0 = call float @dx.op.binary.f32(i32 35, float %mod.C16, float 0.000000e+00)",
-        "  %mod.cok1 = call float @dx.op.binary.f32(i32 36, float %mod.cok0, float 2.000000e+01)",
-        f"  %mod.cok = fmul fast float %mod.cok1, {f32(OPTICAL_REF)}",
+        f"  %mod.cok1 = call float @dx.op.binary.f32(i32 36, float %mod.cok0, float {f32(DENSITY_MAX)})",
+        f"  %mod.cot0 = call float @dx.op.binary.f32(i32 35, float %mod.C33, float {f32(DENSITY_TEMP_RANGE[0])})",
+        f"  %mod.cot1 = call float @dx.op.binary.f32(i32 36, float %mod.cot0, float {f32(DENSITY_TEMP_RANGE[1])})",
+        "  %mod.cotz = fcmp fast ole float %mod.C33, 0.000000e+00",
+        "  %mod.cot = select i1 %mod.cotz, float 1.000000e+00, float %mod.cot1",
+        "  %mod.cocs = call float @dx.op.binary.f32(i32 35, float %mod.cok1, float 1.000000e+00)",
+        "  %mod.cok2 = fmul fast float %mod.cocs, %mod.cot",
+        f"  %mod.cok = fmul fast float %mod.cok2, {f32(CLOUD_DENSITY_K)}",
+        f"  %mod.csh0 = call float @dx.op.tertiary.f32(i32 46, float %mod.cok1, float {f32(-RIM_SHELL_MAX)}, "
+        f"float {f32(RIM_SHELL_MAX)})",
+        "  %mod.csh = call float @dx.op.binary.f32(i32 35, float %mod.csh0, float 0.000000e+00)",
         "  %mod.cooff0 = fcmp fast ole float %mod.C16, 0.000000e+00",
         "  %mod.cooff1 = fcmp fast ole float %mod.cmix, 0.000000e+00",
         "  %mod.cooff = or i1 %mod.cooff0, %mod.cooff1",
@@ -395,14 +409,12 @@ def cloud_constant_lines() -> list[str]:
         "  %mod.coki1 = call float @dx.op.binary.f32(i32 36, float %mod.coki0, float 2.000000e+01)",
         "  %mod.cokiz = fcmp fast ole float %mod.C19, 0.000000e+00",
         "  %mod.coki = select i1 %mod.cokiz, float 1.000000e+00, float %mod.coki1",
-        # in-cloud fog around the camera (apply_cloud_optical): visibility C33 (m, 10..1000, off if <= 0)
-        # at a cumulus core, as extinction 3 / C33
-        f"  %mod.cnv0 = call float @dx.op.binary.f32(i32 35, float %mod.C33, float {f32(NEAR_FOG_VIS_M[0])})",
-        f"  %mod.cnv = call float @dx.op.binary.f32(i32 36, float %mod.cnv0, float {f32(NEAR_FOG_VIS_M[1])})",
-        "  %mod.cnk = fdiv fast float 3.000000e+00, %mod.cnv",
-        "  %mod.cnoff0 = fcmp fast ole float %mod.C33, 0.000000e+00",
+        # the density near the camera (apply_cloud_optical, apply_near_steps): with the density on; the first
+        # near step's extinction a dense cloud's
+        f"  %mod.cnk = fmul fast float %mod.cok, {f32(NEAR_FIRST_DENSITY)}",
+        "  %mod.cnoff0 = fcmp fast ole float %mod.C16, 0.000000e+00",
         "  %mod.cnoff = or i1 %mod.cnoff0, %mod.cooff1",
-        # structure inside clouds (apply_cloud_inside): strength C34 (0..2, off if <= 0 or without C33)
+        # structure inside clouds (apply_cloud_inside): strength C34 (0..2, off if <= 0 or without the density)
         "  %mod.cis0 = call float @dx.op.binary.f32(i32 35, float %mod.C34, float 0.000000e+00)",
         "  %mod.cis = call float @dx.op.binary.f32(i32 36, float %mod.cis0, float 2.000000e+00)",
         f"  %mod.cikd = fmul fast float %mod.cis, {f32(INSIDE_DENSITY_GAIN)}",
@@ -434,7 +446,8 @@ def cloud_constant_lines() -> list[str]:
         lines.append(f"  %mod.cshr{i} = fmul fast float {'%mod.cshlf' if unit == 'L' else '%mod.cshspan'}, {f32(r)}")
     # the cloud types (apply_cloud_types): their strength S = C0 C23, the view ramp's sharpening without them
     # (ce0) and with them for cumulus (ce1), the optical profile's exponent to blend toward (gk), and per type
-    # (stratocumulus, stratus, altocumulus, altostratus: C24-C27) the thinning (k{c}na) and the base (k{c}b)
+    # (stratocumulus, stratus, altocumulus, altostratus) the density against cumulus's (k{c}na: TYPES_DENSITY, from
+    # their water; C24-C27 until 12 Dec) and the base (k{c}b)
     lines += [
         "  %mod.ty.s0 = call float @dx.op.unary.f32(i32 7, float %mod.C23)",
         "  %mod.ty.S = fmul fast float %mod.cmix, %mod.ty.s0",
@@ -449,10 +462,7 @@ def cloud_constant_lines() -> list[str]:
     for c in range(4):
         p = f"%mod.ty.k{c}"
         lines += [
-            f"  {p}t = call float @dx.op.unary.f32(i32 7, float %mod.C{24 + c})",
-            f"  {p}n = fsub fast float 1.000000e+00, {p}t",
-            f"  {p}a = fmul fast float %mod.ty.S, {p}n",
-            f"  {p}na = fmul fast float {p}a, {f32(-TYPES_SCALE[c])}",  # thickness
+            f"  {p}na = fmul fast float %mod.ty.S, {f32((TYPES_DENSITY[c] - 1.0) * TYPES_SCALE[c])}",  # density
             f"  {p}b = fmul fast float %mod.ty.S, {f32(TYPES_BASE_MIX[c] * TYPES_SCALE[c])}",  # base
         ]
     return lines
@@ -2148,6 +2158,15 @@ AMBIENT_FLOAT = 160
 # capture 1254 reach 220 at the median, 470 at the 90th percentile), at least a march step as MSFS's own ramp. The
 # add-on writes C45 into CloudParams float SOLID_EDGE_FLOAT; 0 (off, or an add-on without it): solid to the edge.
 SOLID_EDGE_FLOAT = 162
+# The shell (13 Dec, the user, recordings 1440-1443): at Cloud density 20 % (until then a factor on the whole cloud)
+# clouds looked most natural from outside, but inside one the wing didn't fade (at 100 % it did); a cloud has one
+# density, the same seen from outside and flown through (memory one-cloud-density). Real clouds are diluted near
+# their rim by the dry air they mix with and dense deep inside; and the user's test, 100 % with C45 300, looked fine
+# from outside with some fog inside (500: barely any). So below 1 the setting S is the thickness of each cloud's
+# outer shell at the sim's density, RIM_SHELL_MAX (1 - S) depth units; inside it the density rises to real over C45
+# (smoothstep). A small or thin cloud is all shell: see-through from outside and inside; a big one soft from outside,
+# real deep inside. MSFS's depth is a field value times 8 km, not a distance (measured 14 Dec with a probe: about 1 unit a metre along a ray).
+RIM_SHELL_MAX = 200.0
 FOUR_THIRDS = "0x3FF5555560000000"
 AMBIENT_MUL = re.compile(rf"^\s+({V}) = fmul fast float ({V}), {FOUR_THIRDS}(\s+;.*)?$")
 
@@ -2296,7 +2315,8 @@ EDGE_SLOPE = "0xBFF2B28400000000"  # the boundary ramp's slope (used to find it)
 # seen from inside the fringe. The view march's ramp: its input over 1 + (NEAR_EDGE_SOFT - 1) w and C8's sharpening
 # faded out by w, w = C0 (1 - smoothstep from NEAR_EDGE_M[0] to [1] of the sample's distance): a surface stays where
 # it is, it fades in over up to NEAR_EDGE_SOFT times the depth near the aircraft; farther clouds, the sun's march and
-# the shadows as before.
+# the shadows as before. Only with the clouds' density off (%mod.cooff, the sim's clouds): with it on, a cloud's edges
+# are the same near and far (13 Dec; the user: clouds changed as the camera moved).
 NEAR_EDGE_SOFT = 4.0
 NEAR_EDGE_M = (300.0, 800.0)
 
@@ -2351,44 +2371,43 @@ OPTICAL_ICE_BLEND_M = 3000.0  # the ice blend: from C18 - 3 km (liquid) to C18 (
 # was, a noise the temporal reprojection can't hide where a second cloud
 # layer shows behind (notes/cloud-shapes.md 4k). Near, short steps: no effect.
 OPTICAL_STEP_TAU = 2.0
-# The in-cloud fog around the camera (C33, apply_cloud_optical): the visibility
-# range the setting is clamped to (m), and the profile it follows below a
-# cumulus core's extinction (1/3: (sigma / 0.01)^(1/3), as C17's adiabatic).
-# It starts NEAR_FOG_INNER_M from the camera, over as much again (the cockpit
-# stays clear), is full to NEAR_FOG_FULL_M and fades out by NEAR_FOG_OUT_M
-# (smoothstep): from inside a cloud nothing shows beyond it anyway, and clouds
-# seen from farther keep their look.
-NEAR_FOG_VIS_M = (10.0, 1000.0)
-NEAR_FOG_PROFILE = 1.0 / 3.0
+# The clouds' density (12 Dec 2026, notes/cloud-density.md; the user: the in-cloud fog showed the visibility set,
+# whatever the cloud, and thin clouds turned solid as the camera came near). One density for a liquid cloud, near and
+# far, from its water: a real cloud's extinction is beta = 1.5 L / (rho_w r_e), r_e from the water L and the droplets'
+# number N (r_v^3 = k r_e^3), so beta = A L^(2/3), A = 1.5 (4 pi N k / 3)^(1/3) / rho_w^(2/3); and L grows with the
+# height D above the base, f Gamma D (Gamma the adiabatic rate, f the share mixing leaves: cumulus about half,
+# stratiform decks most). MSFS's live profile is sigma = 0.1 c(h) q(D) (q = 1 - exp(-(D / 3 km)^2), about (D / 3 km)^2
+# low in a cloud; c(h) = 2 exp(-h / 1622.2 m), notes/cloud-density-decode.md 4), so the real extinction is
+# K (sigma / 0.01)^(1/3), K = A (f Gamma 3 km)^(2/3) / (10 c(h))^(1/3): c's fall with altitude, through the cube
+# root, follows Gamma's with the standard atmosphere's cooling (K within 0.18-0.20 from 0.5 to 6 km, D 300 m; up to
+# 0.24 at D 2 km). K for cumulus at the reference below; a warmer or colder day than the standard atmosphere scales
+# it by (Gamma(T) / Gamma(T_std))^(2/3) (the add-on, from the METAR: C33's slot, 0.7 at -15 C).
+CLOUD_DROPLETS = 150e6          # N, 1/m^3 (maritime 50-100 per cm^3, continental 200-500)
+CLOUD_DROPLET_K = 0.8           # r_v^3 / r_e^3
+CLOUD_GAMMA = 1.80e-6           # the adiabatic water's rate (kg/m^3 per m) at the reference (ISA, 1.5 km base: 5 C)
+CLOUD_REF_H_M = 1650.0          # the reference altitude: a base at 1.5 km, D 300 m
+CLOUD_ADIABATIC = {"Cu": 0.5, "Sc": 0.75, "St": 0.8, "Ac": 0.6, "As": 0.4}  # f: the share of the adiabatic water
+CLOUD_A = 1.5 * (4 * math.pi * CLOUD_DROPLETS * CLOUD_DROPLET_K / 3) ** (1 / 3) / 1000.0 ** (2 / 3)
+CLOUD_DENSITY_K = (CLOUD_A * (CLOUD_ADIABATIC["Cu"] * CLOUD_GAMMA * 3000.0) ** (2 / 3)
+                   / (10 * 2 * math.exp(-CLOUD_REF_H_M / 1622.2)) ** (1 / 3))  # 1/m, about 0.12: 25 m in a core
+# the setting (C47, in C16's slot): 1 = real clouds; and the temperature factor's range
+DENSITY_MAX = 3.0
+DENSITY_TEMP_RANGE = (0.5, 1.6)
+# The view march's first step near the camera (apply_near_steps) as if in a dense stratiform core
+NEAR_FIRST_DENSITY = 1.4
+# Near the camera the same density as farther away (apply_cloud_optical), only the steps are finer (apply_near_steps).
+# The cockpit keeps the sim's own: from NEAR_FOG_INNER_M from the camera, over as much again; and at every distance
+# only above the reported cloud base (the floor below).
 # (30 Nov, the user in the PMDG 737: fog in the cockpit, its far side 2-3 m from the eye; 1.5 m until then)
 NEAR_FOG_INNER_M = 3.0
-NEAR_FOG_FULL_M, NEAR_FOG_OUT_M = 100.0, 300.0
-# How the fog fades in at a cloud's edge (24 Nov; the user: around thin
-# clouds the fog's hard edges show, and the aircraft's lights made them
-# plain): smoothstep over the depth into the cloud from NEAR_FOG_FADE_M[0] (its
-# surface, where MSFS's own edge ramp is half) to NEAR_FOG_FADE_M[1] (about
-# where MSFS's unsharpened ramp is full; C8 sharpens the cloud's own edge, 66 m
-# wide at C8 = 2, too narrow for the fog), the cloud's extinction at least that
-# times the fog's; and below NEAR_FOG_KNEE of the sim's own extinction the fog
-# follows it linearly (thin cloud, a deck's top and base thin out as the sim's
-# do). Before, the fog switched on over 50 m of depth (25-75 m inside) and
-# between extinctions 1e-4 and 5e-4 (the sim's visibility there 30 and 6 km):
-# a fog of 110 m visibility where the sim's is 6 km, 40 m (C33) in a core 20x
-# denser, so nearly even inside a cloud, its surface a wall in the cloud's
-# thin fringe. That was to keep the surface hidden in the fringe (MSFS's
-# renderer, at a reduced resolution, each pixel every few frames, 10-20 m
-# steps near the camera, broke a dense fog's surface into bands and blocks);
-# at night with the lamps on, it showed anyway. The earlier fog stays for
-# comparison with compute DebugCapture NEAR_FOG_OLD_BIT (C40 > 0, developers).
-NEAR_FOG_KNEE = 1e-3
-NEAR_FOG_FADE_M = (0.0, 150.0)
-# How far the fog reaches (24 Nov; the user: on the clouds' fringes the fog was a tube around the aircraft, fading out
-# in coarse steps): not by distance (full to 100 m, gone by 300 m: in thin cloud you see past that, a shell around
-# the camera, and the march's 10-20 m steps cut it into bands) but by the view's optical depth in front of the sample,
-# -ln T: the extra fog fades out from NEAR_FOG_TAU[0] to [1] (smoothstep; T 5 % to 0.7 %), where what's behind
-# hardly shows; and, so that clouds farther away keep their look, from NEAR_FOG_CAP_M[0] to [1] of distance.
-NEAR_FOG_TAU = (3.0, 5.0)
-NEAR_FOG_CAP_M = (600.0, 1500.0)
+# Structure inside clouds (apply_cloud_inside) reaches this far from the camera
+NEAR_FOG_OUT_M = 300.0
+# (Until 13 Dec the density near the camera had edges of its own: faded in from a cloud's surface over the fog
+# field's metres (FOG_FIELD_*) or 0-150 m of MSFS's depth, uncapped, blended in by the view's optical depth in front
+# (3-5) and the field's reach or 0.6-1.5 km. The user, captures 1420-1425: nearing clouds their outer shape
+# disappeared, only the core remained (the field's 80 m ball: 53-70 % of the cloud near the camera had no fade, the
+# sim's own), and they changed as the camera moved. Until 12 Dec it was the in-cloud fog, C33: a density of its own.
+# The earlier fog of 24 Nov, for comparison, went with it: NEAR_FOG_OLD_BIT, C40 > 0.)
 # The march's steps near the camera (25 Nov; the user, just above a cloud: the fog began at a radius around the
 # camera in steps): MSFS steps 10 m + 0.6 % near the camera, sampling at each step's end without jitter (blended in
 # over the first kilometre); its own thin cloud averages many steps along a view, but in the in-cloud fog (up to 0.75
@@ -2397,16 +2416,17 @@ NEAR_FOG_CAP_M = (600.0, 1500.0)
 # the rings into noise the renderer's frame blending can't smooth near the camera (the blue noise's 64-pixel tile,
 # moving: the user saw it by day and more at night). Instead, with the fog on (not the earlier one), each step's
 # optical depth is at most NEAR_STEP_TAU[0] + NEAR_STEP_TAU[1] t (t its start, m) by the step before's extinction
-# (carried through the march), the first by C33's (3 / C33): more, finer steps only in dense fog near the camera.
+# (carried through the march), the first by a dense cloud's (NEAR_FIRST_DENSITY K): more, finer steps only in dense
+# cloud near the camera. (With the clouds' density on.)
 NEAR_STEP_TAU = (0.25, 0.25 / 50.0)
 # ... but no shorter than NEAR_STEP_MIN_M: the fog record for see-through surfaces takes a first sample nearer than
-# FOG_COCKPIT_M for the cockpit (left out); at C33 = 40 the first step is 3.3 m, at 30 it would be 2.5 m
+# FOG_COCKPIT_M for the cockpit (left out); at 40 m visibility the first step is 3.3 m, at 30 it would be 2.5 m
 NEAR_STEP_MIN_M = 4.0
-NEAR_FOG_DEPTH_M = (25.0, 75.0)  # (the earlier fog's)
-NEAR_FOG_SIGMA = (1e-4, 5e-4)  # (the earlier fog's)
-NEAR_FOG_OLD_BIT = 1 << 11
-# ... and only above the reported cloud base (FOG_FLOOR, below): from it over this far up (m, linear)
+# The density only above the reported cloud base (FOG_FLOOR, below), at every distance: from it over this far up
+# (m, linear)
 NEAR_FOG_FLOOR_FADE_M = 30.0
+# (Out of the cloud renderer since 13 Dec, apply_fog_field not in patch_clouds: one density at every distance. The add-on
+# still sets FOG_FIELD_BIT, which also marks the 24 MB buffer for the lamps' cache.)
 # The fog field (28 Nov; the user: at a cloud's edge the in-cloud fog made harsh, coarse, fast-moving edges with
 # steps, and tube-like gradient steps around the camera, by day and at night). The fade above runs over MSFS's "depth
 # into the cloud", its shape value times 8000, which isn't metres: the weather volume's shape rises 3-35 of them per
@@ -2681,7 +2701,9 @@ def fog_field_point(c) -> tuple:
 
 
 def apply_fog_field(ir: Ir, site: dict, frame: dict, prod: str) -> str:
-    """ch_volumetric_clouds_render, the fog field (FOG_FIELD_*; last in patch_clouds): its reader at the in-cloud
+    """(Not in patch_clouds since 13 Dec: one density at every distance has no use for it. It needs the near form's
+    names (%mod.nf.g0, %mod.nf.w as they were) and %mod.fg.on: kept until the new look is confirmed.)
+    ch_volumetric_clouds_render, the fog field (FOG_FIELD_*; last in patch_clouds): its reader at the in-cloud
     fog (apply_cloud_optical's %mod.ff.F, in real turns of the march where the fog has any weight), and its probes:
     the march's loop runs some turns first (none with the field off) whose sample is a lattice point's ball
     point (the position and its distance from the camera, the values MSFS's density code starts from); at the
@@ -2721,13 +2743,14 @@ def apply_fog_field(ir: Ir, site: dict, frame: dict, prod: str) -> str:
     at = ir.defs["%mod.nf.g0"]
     need(ir.defs["%mod.nf.w"] in dominating_lines(ir, at) and all(ir.defs[p] in dominating_lines(ir, at) for p in pos),
          "the fog's weight or the sample's position doesn't reach its fade")
-    need(ir.defs["%mod.nf.v"] in dominating_lines(ir, at), "the fog's extinction doesn't reach its fade")
+    sigma = re.match(r"  %mod\.op\.r = fmul fast float (\S+), ", ir.lines[ir.defs["%mod.op.r"]])[1]  # (the sim's)
+    need(ir.defs[sigma] in dominating_lines(ir, at), "the sim's extinction doesn't reach the fog's fade")
     rd = Emitter("ffr.")
     rd.lines += capture_uav_lines("ffu")
     fval = emit_fog_field_read(rd, pos, glob, "%mod.ffu.u")
     before = ["  %mod.ff.c0 = and i1 %mod.fg.on, %mod.fg.real",
               "  %mod.ff.c1 = fcmp fast ogt float %mod.nf.w, 0.000000e+00",
-              "  %mod.ff.c2 = fcmp fast ogt float %mod.nf.v, 0.000000e+00",  # (no cloud of the sim's: no fog)
+              f"  %mod.ff.c2 = fcmp fast ogt float {sigma}, 0.000000e+00",  # (no cloud of the sim's: no fog)
               "  %mod.ff.c3 = and i1 %mod.ff.c0, %mod.ff.c1",
               "  %mod.ff.c = and i1 %mod.ff.c3, %mod.ff.c2"]
     lines, names, edits = guard_block(ir, at, "%mod.ff.c", rd.lines, {"F": (fval, "0.000000e+00")}, "ff")
@@ -3076,16 +3099,17 @@ def apply_fog_field(ir: Ir, site: dict, frame: dict, prod: str) -> str:
             f"values held by a select, {len(early)} of them at the loop's top)")
 
 
-def apply_cloud_optical(ir: Ir, front: str | None = None, frame: dict | None = None) -> str:
-    """ch_volumetric_clouds_render: the clouds' optical thickness (C16-C19),
-    exactly stock while C16 <= 0.
+def apply_cloud_optical(ir: Ir) -> str:
+    """ch_volumetric_clouds_render: the clouds' density (C47 in C16's slot,
+    C17-C19), exactly stock while C16's slot <= 0.
 
     MSFS's cloud extinction is about 0.005-0.013/m in cumulus cores and much
     lower near bases, where real water clouds have 0.02-0.1/m, so bases and
     edges are see-through and an overcast lets the sun glow through. For liquid clouds the view march uses instead
-        sigma' = C16 * 0.01 * (sigma / 0.01)^C17
-    (C16: optical thickness at a cumulus core, 1 = stock there; C17: the
-    profile exponent, 1 if <= 0 = stock profile, 1/3 ~ adiabatic: extinction
+        sigma' = S T K (sigma / 0.01)^C17
+    (S: the setting, at least 1 (below, the shell: Solid edges); T: the temperature factor, C33's slot;
+    K: a cumulus's, CLOUD_DENSITY_K, from the cloud's water; C17: the
+    profile exponent, 1 if <= 0 = stock profile, 1/3 = real: extinction
     growing as (height above base)^(2/3)). Toward the ice altitude C18 (m,
     6000 if <= 0), blended over the 3 km below it, clouds return to MSFS's
     profile scaled by C19 (1 if <= 0): cirrus stays thin, and thin mid-level
@@ -3095,73 +3119,35 @@ def apply_cloud_optical(ir: Ir, front: str | None = None, frame: dict | None = N
     visible surface gets more solid without darkening the cloud. At most
     OPTICAL_STEP_TAU per march step (sigma' <= tau / step).
 
-    Solid edges (SOLID_EDGE_FLOAT, C45 > 0): sigma' only inside, from the sim's sigma at the cloud's surface
-    to it at C45 depth units in (the depth: MSFS's, which its own edge ramp uses), or a march step where that's
-    longer: sigma + smoothstep(0, max(C45, step), depth) (sigma' - sigma).
+    Solid edges (SOLID_EDGE_FLOAT, C45 > 0, or the shell): sigma' only inside, from the sim's sigma through the
+    outer shell, a = RIM_SHELL_MAX (1 - S) depth units (the setting below 1, since 13 Dec; 0 from 1), to it at C45
+    depth units further in (the depth: MSFS's, which its own edge ramp uses), or a march step where that's
+    longer: sigma + smoothstep(0, max(C45, step), depth - a) (sigma' - sigma).
 
-    In-cloud fog (C33, independent of C16). MSFS's clouds are so thin inside
-    (hundreds of metres to kilometres of visibility, real ones 20-150 m) that
-    the aircraft never fades into them, although the march does include the
-    cloud between the camera and its wings. Around the camera, liquid clouds
-    get at least
-        sigma_n = 3 / C33 * (sigma / 0.01)^(1/3)
-    (C33: the visibility at a cumulus core), weighted by the sample's
-    distance t: sat((t - 1.5) / 1.5) (1 - smoothstep(100, 300, t)), and by
-    the liquid share 1 - the ice blend above (the distance weight instead:
-    1 - smoothstep over the view's optical depth in front of the sample, -ln T
-    with T the march's transmittance (front: find_cloud_step's T),
-    NEAR_FOG_TAU, times 1 - smoothstep(NEAR_FOG_CAP_M, t); the window of
-    100-300 m only for the earlier fog); sigma_n times min(sigma /
-    NEAR_FOG_KNEE, 1). It fades in from the cloud's surface, f smoothstep over
-    the sample's depth into the cloud (NEAR_FOG_FADE_M): the extinction is
-    r sigma' + w max(f sigma_n - r sigma', 0), r the view ramp. (With NEAR_FOG_OLD_BIT, the
-    earlier fog: r sigma' + e c w max(sigma_n - sigma', 0) without the knee, e
-    smoothstep over the sample's depth into the cloud, NEAR_FOG_DEPTH_M, c the
-    share of a cloud's extinction, NEAR_FOG_SIGMA.) And only above the reported cloud base:
-    w also times sat((h - floor) / NEAR_FOG_FLOOR_FADE_M), the floor from the
-    debug buffer: the generator's from its layers while fresh (LAYER_FLOOR:
-    presets, injected weather), else the nearest METAR's (FOG_FLOOR: live
-    weather), else none. The weather volume's slices are
-    80-110 m thick near the ground, so a low deck can start well below its
-    reported base (OVC004 at EDDF: ~30 m above the field), and the fog took a
-    camera there for the inside of the cloud. The sample is at the end of
-    its step near the camera (MSFS jitters it only beyond 40 m), so a pixel
-    on the wing integrates exactly the cloud in front of it.
-
-    With the fog field (%mod.fg.on: FOG_FIELD_BIT, the fog on and not the earlier one; frame: find_march_frame's)
-    the fade f is the field's at the sample (%mod.ff.F, apply_fog_field's reader) instead of the smoothstep over
-    MSFS's depth, and the reach by distance the field's (emit_fog_field_box) instead of NEAR_FOG_CAP_M."""
-    frame = frame or find_march_frame(ir, find_cloud_step(ir))
+    One density at every distance: near the camera only the steps are finer (apply_near_steps). The extinction is
+        r (sigma + i l m (sigma' - sigma))
+    r the view ramp, i = sat((t - NEAR_FOG_INNER_M) / NEAR_FOG_INNER_M) (the cockpit keeps the sim's own), l the
+    floor: only above the reported cloud base, sat((h - floor) / NEAR_FOG_FLOOR_FADE_M), at every distance, the
+    floor from the debug buffer: the generator's from its layers while fresh (LAYER_FLOOR: presets, injected
+    weather), else the nearest METAR's (FOG_FLOOR: live weather), else none (the weather volume's slices are 80-110 m
+    thick near the ground, so a low deck can start well below its reported base: OVC004 at EDDF ~30 m above the
+    field), and m the structure (C34, apply_cloud_inside: 1 beyond its reach). The sample is at the end of its step
+    near the camera (MSFS jitters it only beyond 40 m), so a pixel on the wing integrates exactly the cloud in front
+    of it. (Until 13 Dec near the camera the density had edges of its own, faded in from a cloud's surface over the
+    fog field's metres and blended in by distance: a cloud's thinner parts went see-through as the camera came near;
+    until 12 Dec it was the in-cloud fog, C33, a density of its own.)"""
     v = find_view_extinction(ir)
     prod, sigma, h = v["prod"], v["sigma"], v["height"]
-    front = front or find_cloud_step(ir)["T"]
-    need(ir.defs[front] in dominating_lines(ir, ir.defs[prod]), f"{front}: the transmittance doesn't reach the extinction")
     edges = find_cloud_edges(ir)
     _, step = view_march_step(ir, edges["ramps"][0][0])
     need(ir.defs[step] < ir.defs[prod], f"{step}: the march step comes after the extinction")
-    depth = edges["depth"]  # (m into the cloud)
+    depth = edges["depth"]  # (MSFS's depth into the cloud)
     need(ir.defs[depth] < ir.defs[prod], f"{depth}: the depth into the cloud comes after the extinction")
     t = find_ap_depth(ir)  # the sample's distance along the view ray (m)
     need(ir.defs[t] < ir.defs[prod], f"{t}: the sample's distance comes after the extinction")
     i = ir.defs[prod]
     _, a, b = ir.binops[prod]
     ramp = a if b == sigma else b
-    fade_m = NEAR_FOG_OUT_M - NEAR_FOG_FULL_M
-    span = NEAR_FOG_SIGMA[1] - NEAR_FOG_SIGMA[0]
-    d0, d1 = NEAR_FOG_DEPTH_M
-    f0, f1 = NEAR_FOG_FADE_M
-    u0, u1 = NEAR_FOG_TAU
-    k0, k1 = NEAR_FOG_CAP_M
-    need(all(ir.defs[p] in dominating_lines(ir, i) for p in frame["pos"]),
-         "the sample's position doesn't reach the extinction")
-    # (the camera's position worked out here again, cbuffer reads and a sum: held from before the march it would be
-    # a vector register through it on AMD)
-    box = Emitter("fb.")
-    memo, eye_lines = {}, []
-    eye = [clone_chain(ir, o, {}, "fbo.", eye_lines, memo) for o in frame["origin"]]
-    need(len(eye_lines) <= 24, f"the camera's position takes {len(eye_lines)} instructions")
-    reach = emit_fog_field_box(box, frame["pos"], eye)
-    box.lines[0:0] = eye_lines
     lines = [
         f"  %mod.op.r = fmul fast float {sigma}, {f32(1.0 / OPTICAL_REF)}",
         "  %mod.op.l = call float @dx.op.unary.f32(i32 23, float %mod.op.r)",
@@ -3177,112 +3163,46 @@ def apply_cloud_optical(ir: Ir, front: str | None = None, frame: dict | None = N
         "  %mod.op.m = call float @dx.op.tertiary.f32(i32 46, float %mod.op.d, float %mod.op.iw, float %mod.op.w)",
         f"  %mod.op.cap = fdiv fast float {f32(OPTICAL_STEP_TAU)}, {step}",
         "  %mod.op.mc = call float @dx.op.binary.f32(i32 36, float %mod.op.m, float %mod.op.cap)",
-        # solid edges (SOLID_EDGE_FLOAT, C45): from the sim's extinction at the surface to the solid one at the width
-        # in, at least a march step; the whole cloud solid without it (0)
+        # solid edges (SOLID_EDGE_FLOAT, C45): from the sim's extinction through the shell (%mod.csh: RIM_SHELL_MAX
+        # (1 - S) depth units) to the solid one at the width further in, at least a march step; without either the
+        # whole cloud solid
         f"  %mod.se.f = extractvalue %dx.types.CBufRet.f32 %mod.cr{SOLID_EDGE_FLOAT // 4}, {SOLID_EDGE_FLOAT % 4}",
         f"  %mod.se.wd = call float @dx.op.binary.f32(i32 35, float %mod.se.f, float {step})",
-        f"  %mod.se.x0 = fdiv fast float {depth}, %mod.se.wd",
+        f"  %mod.se.xs = fsub fast float {depth}, %mod.csh",
+        "  %mod.se.x0 = fdiv fast float %mod.se.xs, %mod.se.wd",
         "  %mod.se.x = call float @dx.op.unary.f32(i32 7, float %mod.se.x0)",
         "  %mod.se.x3 = call float @dx.op.tertiary.f32(i32 46, float %mod.se.x, float -2.000000e+00, "
         "float 3.000000e+00)",
         "  %mod.se.xx = fmul fast float %mod.se.x, %mod.se.x",
         "  %mod.se.ss = fmul fast float %mod.se.xx, %mod.se.x3",
-        "  %mod.se.on = fcmp fast ogt float %mod.se.f, 0.000000e+00",
+        "  %mod.se.on0 = fcmp fast ogt float %mod.se.f, 0.000000e+00",
+        "  %mod.se.on1 = fcmp fast ogt float %mod.csh, 0.000000e+00",
+        "  %mod.se.on = or i1 %mod.se.on0, %mod.se.on1",
         "  %mod.se.w = select i1 %mod.se.on, float %mod.se.ss, float 1.000000e+00",
         f"  %mod.se.d = fsub fast float %mod.op.mc, {sigma}",
         f"  %mod.se.b = call float @dx.op.tertiary.f32(i32 46, float %mod.se.d, float %mod.se.w, float {sigma})",
         f"  %mod.op.s = select i1 %mod.cooff, float {sigma}, float %mod.se.b",
-        # the in-cloud fog around the camera (C33)
-        f"  %mod.nf.r = fmul fast float {sigma}, {f32(1.0 / OPTICAL_REF)}",
-        "  %mod.nf.l = call float @dx.op.unary.f32(i32 23, float %mod.nf.r)",
-        f"  %mod.nf.e = fmul fast float %mod.nf.l, {f32(NEAR_FOG_PROFILE)}",
-        "  %mod.nf.p0 = call float @dx.op.unary.f32(i32 21, float %mod.nf.e)",
-        # ... below NEAR_FOG_KNEE linear in the sim's extinction (not with the earlier fog)
-        f"  %mod.nf.kn0 = fmul fast float {sigma}, {f32(1.0 / NEAR_FOG_KNEE)}",
-        "  %mod.nf.kn = call float @dx.op.binary.f32(i32 36, float %mod.nf.kn0, float 1.000000e+00)",
-        "  %mod.nf.kns = select i1 %mod.nfc.old, float 1.000000e+00, float %mod.nf.kn",
-        "  %mod.nf.p = fmul fast float %mod.nf.p0, %mod.nf.kns",
-        "  %mod.nf.v = fmul fast float %mod.nf.p, %mod.cnk",
+        # the cockpit keeps the sim's own (i); and only above the reported cloud base (l, FOG_FLOOR; -1e30 without
+        # one), at every distance
         f"  %mod.nf.i0 = fadd fast float {t}, {f32(-NEAR_FOG_INNER_M)}",
         f"  %mod.nf.i1 = fmul fast float %mod.nf.i0, {f32(1.0 / NEAR_FOG_INNER_M)}",
         "  %mod.nf.wi = call float @dx.op.unary.f32(i32 7, float %mod.nf.i1)",
-        f"  %mod.nf.o0 = fadd fast float {t}, {f32(-NEAR_FOG_FULL_M)}",
-        f"  %mod.nf.o1 = fmul fast float %mod.nf.o0, {f32(1.0 / fade_m)}",
-        "  %mod.nf.x = call float @dx.op.unary.f32(i32 7, float %mod.nf.o1)",
-        "  %mod.nf.x3 = call float @dx.op.tertiary.f32(i32 46, float %mod.nf.x, float -2.000000e+00, "
-        "float 3.000000e+00)",
-        "  %mod.nf.xx = fmul fast float %mod.nf.x, %mod.nf.x",
-        "  %mod.nf.ss = fmul fast float %mod.nf.xx, %mod.nf.x3",
-        "  %mod.nf.wo0 = fsub fast float 1.000000e+00, %mod.nf.ss",
-        # (the new fog: by the view's optical depth in front, -ln T, and the distance cap)
-        f"  %mod.nf.ta0 = call float @dx.op.binary.f32(i32 35, float {front}, float {f32(1e-30)})",
-        "  %mod.nf.ta1 = call float @dx.op.unary.f32(i32 23, float %mod.nf.ta0)",
-        f"  %mod.nf.ta2 = call float @dx.op.tertiary.f32(i32 46, float %mod.nf.ta1, float {f32(-math.log(2.0) / (u1 - u0))}, "
-        f"float {f32(-u0 / (u1 - u0))})",
-        "  %mod.nf.ta3 = call float @dx.op.unary.f32(i32 7, float %mod.nf.ta2)",
-        "  %mod.nf.ta4 = call float @dx.op.tertiary.f32(i32 46, float %mod.nf.ta3, float -2.000000e+00, "
-        "float 3.000000e+00)",
-        "  %mod.nf.ta5 = fmul fast float %mod.nf.ta3, %mod.nf.ta3",
-        "  %mod.nf.ta6 = fmul fast float %mod.nf.ta5, %mod.nf.ta4",
-        "  %mod.nf.ta = fsub fast float 1.000000e+00, %mod.nf.ta6",
-        f"  %mod.nf.cp0 = call float @dx.op.tertiary.f32(i32 46, float {t}, float {f32(1.0 / (k1 - k0))}, "
-        f"float {f32(-k0 / (k1 - k0))})",
-        "  %mod.nf.cp1 = call float @dx.op.unary.f32(i32 7, float %mod.nf.cp0)",
-        "  %mod.nf.cp2 = call float @dx.op.tertiary.f32(i32 46, float %mod.nf.cp1, float -2.000000e+00, "
-        "float 3.000000e+00)",
-        "  %mod.nf.cp3 = fmul fast float %mod.nf.cp1, %mod.nf.cp1",
-        "  %mod.nf.cp4 = fmul fast float %mod.nf.cp3, %mod.nf.cp2",
-        "  %mod.nf.cp = fsub fast float 1.000000e+00, %mod.nf.cp4",
-        *box.lines,
-        f"  %mod.nf.cq = select i1 %mod.fg.on, float {reach}, float %mod.nf.cp",
-        "  %mod.nf.wn = fmul fast float %mod.nf.ta, %mod.nf.cq",
-        "  %mod.nf.wo = select i1 %mod.nfc.old, float %mod.nf.wo0, float %mod.nf.wn",
         "  %mod.nf.lq0 = fsub fast float 1.000000e+00, %mod.op.iw",
-        # ... above the reported cloud base only (FOG_FLOOR; -1e30 without one)
         f"  %mod.nf.fl0 = fsub fast float {h}, %mod.nfc.h",
         f"  %mod.nf.fl1 = fmul fast float %mod.nf.fl0, {f32(1.0 / NEAR_FOG_FLOOR_FADE_M)}",
         "  %mod.nf.fl = call float @dx.op.unary.f32(i32 7, float %mod.nf.fl1)",
         "  %mod.nf.lq = fmul fast float %mod.nf.lq0, %mod.nf.fl",
-        "  %mod.nf.w0 = fmul fast float %mod.nf.wi, %mod.nf.wo",
-        "  %mod.nf.w = fmul fast float %mod.nf.w0, %mod.nf.lq",
-        "  %mod.nf.d0 = fsub fast float %mod.nf.v, %mod.op.s",
-        "  %mod.nf.d = call float @dx.op.binary.f32(i32 35, float %mod.nf.d0, float 0.000000e+00)",
-        "  %mod.nf.x0 = fmul fast float %mod.nf.d, %mod.nf.w",
-        f"  %mod.nf.r0 = call float @dx.op.tertiary.f32(i32 46, float {depth}, float {f32(1.0 / (d1 - d0))}, "
-        f"float {f32(-d0 / (d1 - d0))})",
-        "  %mod.nf.r1 = call float @dx.op.unary.f32(i32 7, float %mod.nf.r0)",
-        "  %mod.nf.r2 = call float @dx.op.tertiary.f32(i32 46, float %mod.nf.r1, float -2.000000e+00, "
-        "float 3.000000e+00)",
-        "  %mod.nf.r3 = fmul fast float %mod.nf.r1, %mod.nf.r1",
-        "  %mod.nf.rs = fmul fast float %mod.nf.r3, %mod.nf.r2",
-        f"  %mod.nf.c0 = call float @dx.op.tertiary.f32(i32 46, float {sigma}, float {f32(1.0 / span)}, "
-        f"float {f32(-NEAR_FOG_SIGMA[0] / span)})",
-        "  %mod.nf.cs = call float @dx.op.unary.f32(i32 7, float %mod.nf.c0)",
-        "  %mod.nf.x1 = fmul fast float %mod.nf.x0, %mod.nf.rs",
-        "  %mod.nf.xo = fmul fast float %mod.nf.x1, %mod.nf.cs",
-        # the fog fading in from the cloud's surface: w max(f sigma_n - r sigma', 0), f smoothstep over the depth
-        f"  %mod.nf.g0 = call float @dx.op.tertiary.f32(i32 46, float {depth}, float {f32(1.0 / (f1 - f0))}, "
-        f"float {f32(-f0 / (f1 - f0))})",
-        "  %mod.nf.g = call float @dx.op.unary.f32(i32 7, float %mod.nf.g0)",
-        "  %mod.nf.g2 = call float @dx.op.tertiary.f32(i32 46, float %mod.nf.g, float -2.000000e+00, "
-        "float 3.000000e+00)",
-        "  %mod.nf.g1 = fmul fast float %mod.nf.g, %mod.nf.g",
-        "  %mod.nf.gs = fmul fast float %mod.nf.g1, %mod.nf.g2",
-        "  %mod.nf.gf = select i1 %mod.fg.on, float %mod.ff.F, float %mod.nf.gs",  # (the field's fade)
-        "  %mod.nf.tn = fmul fast float %mod.nf.gf, %mod.nf.v",
-        f"  %mod.nf.bn = fmul fast float {ramp}, %mod.op.s",
-        "  %mod.nf.dn0 = fsub fast float %mod.nf.tn, %mod.nf.bn",
-        "  %mod.nf.dn = call float @dx.op.binary.f32(i32 35, float %mod.nf.dn0, float 0.000000e+00)",
-        "  %mod.nf.xn = fmul fast float %mod.nf.dn, %mod.nf.w",
-        "  %mod.nf.x2 = select i1 %mod.nfc.old, float %mod.nf.xo, float %mod.nf.xn",
-        "  %mod.nf.xe = select i1 %mod.cnoff, float 0.000000e+00, float %mod.nf.x2",
+        "  %mod.nf.w = fmul fast float %mod.nf.wi, %mod.nf.lq",  # (the structure's light: liquid clouds)
+        "  %mod.nf.il = fmul fast float %mod.nf.wi, %mod.nf.fl",
+        # the density's part beyond the sim's own (apply_cloud_inside multiplies it by the structure)
+        f"  %mod.nf.a = fsub fast float %mod.op.s, {sigma}",
+        "  %mod.nf.v = fmul fast float %mod.nf.a, %mod.nf.il",
+        f"  %mod.nf.xr = fmul fast float {ramp}, %mod.nf.v",
+        "  %mod.nf.xe = select i1 %mod.cnoff, float 0.000000e+00, float %mod.nf.xr",
     ]
-    new = ir.lines[i].replace(f", {sigma}", ", %mod.op.s", 1) if b == sigma else \
-        ir.lines[i].replace(f"float {sigma},", "float %mod.op.s,", 1)
-    need(new != ir.lines[i], f"{prod}: couldn't substitute the extinction")
-    base = new.replace(f"{prod} = ", "%mod.nf.pb = ", 1)
+    base = ir.lines[i].replace(f"{prod} = ", "%mod.nf.pb = ", 1)  # (the sim's own: ramp sigma)
     ir.lines[i:i + 1] = lines + [base, f"  {prod} = fadd fast float %mod.nf.pb, %mod.nf.xe"]
-    # the in-cloud fog's floor, read once at the entry (finish puts the prologue, with %mod.ah, before it): from
+    # the density's floor, read once at the entry (finish puts the prologue, with %mod.ah, before it): from
     # the debug buffer while it's bound (DebugCapture bit 6) and the add-on has written one, else -1e30 (none)
     rr = "%dx.types.ResRet.f32"
     entry = next(k for k, l in enumerate(ir.lines) if l.startswith("define void @"))
@@ -3292,9 +3212,6 @@ def apply_cloud_optical(ir: Ir, front: str | None = None, frame: dict | None = N
         "  %mod.nfc.flags = bitcast float %mod.nfc.f to i32",
         "  %mod.nfc.b = and i32 %mod.nfc.flags, 64",
         "  %mod.nfc.bound = icmp ne i32 %mod.nfc.b, 0",
-        # the earlier in-cloud fog, for comparison (developers: C40 > 0)
-        f"  %mod.nfc.ob = and i32 %mod.nfc.flags, {NEAR_FOG_OLD_BIT}",
-        "  %mod.nfc.old = icmp ne i32 %mod.nfc.ob, 0",
         f"  %mod.nfc.at = select i1 %mod.nfc.bound, i32 {FOG_FLOOR}, i32 0",
         "  %mod.nfc.uh = call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind "
         f"{{ i32 0, i32 0, i32 {MOD_SPACE}, i8 1 }}, i32 0, i1 false)",
@@ -3325,23 +3242,15 @@ def apply_cloud_optical(ir: Ir, front: str | None = None, frame: dict | None = N
         "  %mod.nfc.lok1 = and i1 %mod.nfc.lok0, %mod.nfc.fresh",
         "  %mod.nfc.lok = and i1 %mod.nfc.lok1, %mod.nfc.bound",
         "  %mod.nfc.h = select i1 %mod.nfc.lok, float %mod.nfc.lh, float %mod.nfc.hm",
-        # the fog field: the add-on's buffer holds it, with the fog on and not the earlier one
-        f"  %mod.fg.b0 = and i32 %mod.nfc.flags, {FOG_FIELD_BIT}",
-        "  %mod.fg.b1 = icmp ne i32 %mod.fg.b0, 0",
-        "  %mod.fg.b2 = and i1 %mod.fg.b1, %mod.nfc.bound",
-        "  %mod.fg.o0 = or i1 %mod.cnoff, %mod.nfc.old",
-        "  %mod.fg.o1 = xor i1 %mod.fg.o0, true",
-        "  %mod.fg.on = and i1 %mod.fg.b2, %mod.fg.o1",
     ]
-    return (f"cloud optical thickness: {prod} = ramp * {sigma}, altitude {h}; in-cloud fog at distance {t}, "
+    return (f"cloud optical thickness: {prod} = ramp * {sigma}, altitude {h}; the cockpit at distance {t}, "
             f"floor at {FOG_FLOOR:#x}")
 
 
 def apply_near_steps(ir: Ir, site: dict, prod: str) -> str:
-    """ch_volumetric_clouds_render, with the in-cloud fog on (not off, %mod.cnoff, nor the earlier fog,
-    %mod.nfc.old): the view march's step min(10 m + 0.006 t, ...) is at most (NEAR_STEP_TAU[0] + NEAR_STEP_TAU[1] t)
+    """ch_volumetric_clouds_render, with the clouds' density on (not off, %mod.cnoff): the view march's step min(10 m + 0.006 t, ...) is at most (NEAR_STEP_TAU[0] + NEAR_STEP_TAU[1] t)
     / sigma_prev (but at least NEAR_STEP_MIN_M), sigma_prev the extinction of the step before (prod, carried through
-    the march in a phi), at the first step C33's (%mod.cnk); exactly stock otherwise. site: find_cloud_step's (the stock names)."""
+    the march in a phi), at the first step a dense cloud's (%mod.cnk: NEAR_FIRST_DENSITY K); exactly stock otherwise. site: find_cloud_step's (the stock names)."""
     t, dt = site["t"], site["dt"]
     sel = re.match(rf"\s+{re.escape(dt)} = select i1 (\S+), float (\S+), float (\S+)$", ir.lines[ir.defs[dt]])
     need(sel, f"{dt}: the step isn't a select")
@@ -3373,13 +3282,12 @@ def apply_near_steps(ir: Ir, site: dict, prod: str) -> str:
         "  %mod.ns.l0 = fdiv fast float %mod.ns.a, %mod.ns.s",
         f"  %mod.ns.l = call float @dx.op.binary.f32(i32 35, float %mod.ns.l0, float {f32(NEAR_STEP_MIN_M)})",
         "  %mod.ns.m1 = call float @dx.op.binary.f32(i32 36, float %mod.ns.m0, float %mod.ns.l)",
-        f"  {m} = select i1 %mod.ns.keep, float %mod.ns.m0, float %mod.ns.m1",
+        f"  {m} = select i1 %mod.cnoff, float %mod.ns.m0, float %mod.ns.m1",
     ]
-    # ... the first step's: C33's extinction (read once at the entry, after the prologue)
-    after = next(k for k, l in enumerate(ir.lines) if l.startswith("  %mod.nfc.h = select "))  # (the fog's entry lines)
+    # ... the first step's: a dense cloud's extinction (read once at the entry, after the prologue)
+    after = next(k for k, l in enumerate(ir.lines) if l.startswith("  %mod.nfc.h = select "))  # (the density's entry lines)
     ir.lines[after + 1:after + 1] = [
-        "  %mod.ns.keep = or i1 %mod.cnoff, %mod.nfc.old",
-        "  %mod.ns.i = select i1 %mod.ns.keep, float 0.000000e+00, float %mod.cnk",
+        "  %mod.ns.i = select i1 %mod.cnoff, float 0.000000e+00, float %mod.cnk",
     ]
     ir.reindex()
     return f"near steps at most {a:g} + {b:g} t optical depth (the step before's extinction {prod})"
@@ -3518,23 +3426,24 @@ def find_inside_site(ir: Ir) -> dict:
 
 def apply_cloud_inside(ir: Ir, site: dict) -> str:
     """ch_volumetric_clouds_render: structure inside clouds (C34, with the
-    in-cloud fog C33), exactly as without it while C34 <= 0.
+    clouds' density near the camera), exactly as without it while C34 <= 0.
 
-    The sim's clouds are almost uniform inside, so the in-cloud fog is a
+    The sim's clouds are almost uniform inside, so a cloud flown through is a
     featureless veil. Within NEAR_FOG_OUT_M of the camera (in a guarded block,
     so farther samples cost nothing; faded out from INSIDE_FADE_M, so nothing
     jumps where it stops), the view march's erosion noise is looked up at the
     INSIDE_PERIODS_M, Earth-fixed through the noise frame:
-      - density: the fog's target extinction times
+      - density: the clouds' density beyond the sim's own times
         m = clamp(1 + C34 * INSIDE_DENSITY_GAIN * (n1 - n2), INSIDE_DENSITY_MIN,
                   INSIDE_DENSITY_MAX),
         patches and gaps that pass by as you fly;
-      - light: each step's radiance times 1 + w (f - 1), w the fog's weight and
+      - light: each step's radiance times 1 + w (f - 1), w the liquid share (above the cloud base, out of the
+        cockpit) and
         f = clamp(1 + C34 * INSIDE_LIGHT_GAIN * (n1 - n1'), INSIDE_LIGHT_RANGE),
         n1' the first octave INSIDE_SUN_M toward the sun: denser toward the
         sun is shaded, thinner brighter, which is what makes the patches show."""
-    at = next((i for i, l in enumerate(ir.lines) if l.startswith("  %mod.nf.r = ")), None)
-    need(at is not None, "no in-cloud fog (apply_cloud_optical) to structure")
+    at = next((i for i, l in enumerate(ir.lines) if l.startswith("  %mod.nf.v = ")), None)
+    need(at is not None, "no clouds' density (apply_cloud_optical) to structure")
     t = re.match(r"  %mod\.nf\.i0 = fadd fast float (\S+), ", next(l for l in ir.lines if l.startswith("  %mod.nf.i0 = ")))[1]
     pre = Emitter("in.c.")
     tt = chain_at(ir, t, at, "in.t", pre.lines, {})
@@ -3570,21 +3479,21 @@ def apply_cloud_inside(ir: Ir, site: dict) -> str:
     f = body.mad(body.sub(f, 1.0), keep, 1.0)
     lines, names, edits = guard_block(ir, at, cond, body.lines, {"m": (m, "1.000000e+00"), "f": (f, "1.000000e+00")},
                                       "in")
-    # the fog's target extinction times m; the light factor once the fog's weight is known
-    v = next(i for i, l in enumerate(ir.lines) if l == "  %mod.nf.v = fmul fast float %mod.nf.p, %mod.cnk")
-    edits.append((v, ["  %mod.nf.v0 = fmul fast float %mod.nf.p, %mod.cnk",
-                      f"  %mod.nf.v = fmul fast float %mod.nf.v0, {names['m']}"]))
-    k = next(i for i, l in enumerate(ir.lines) if l == "  %mod.nf.w = fmul fast float %mod.nf.w0, %mod.nf.lq")
-    edits.append((k, [ir.lines[k],
-                      f"  %mod.in.f1 = fadd fast float {names['f']}, -1.000000e+00",
-                      "  %mod.in.fe = call float @dx.op.tertiary.f32(i32 46, float %mod.in.f1, float %mod.nf.w, "
-                      "float 1.000000e+00)"]))
+    # the light factor 1 + w (f - 1) after the block's join (f's phi), with the
+    # liquid weight w from before it (the density times m: there too)
+    k = next(i for i, l in enumerate(ir.lines) if l == "  %mod.nf.w = fmul fast float %mod.nf.wi, %mod.nf.lq")
+    need(k < at, "the liquid weight comes after the clouds' density")
     for c, (x, a) in enumerate(site["radiance"]):
         j = ir.defs[x]
-        need(j > k, f"{x}: the step radiance comes before the fog's weight")
+        need(j > at, f"{x}: the step radiance comes before the clouds' density")
         new = re.sub(rf"{re.escape(a)}(?![\w.])", f"%mod.in.a{c}", ir.lines[j].split(" = ", 1)[1], count=1)
         edits.append((j, [f"  %mod.in.a{c} = fmul fast float {a}, %mod.in.fe", f"  {x} = {new}"]))
-    edits.append((at, [*pre.lines, *lines, ir.lines[at]]))
+    edits.append((at, [*pre.lines, *lines, ir.lines[at].replace("%mod.nf.v = ", "%mod.nf.v0 = ", 1),
+                       f"  %mod.nf.v = fmul fast float %mod.nf.v0, {names['m']}",
+                       f"  %mod.in.f1 = fadd fast float {names['f']}, -1.000000e+00",
+                       "  %mod.in.fe = call float @dx.op.tertiary.f32(i32 46, float %mod.in.f1, float %mod.nf.w, "
+                       "float 1.000000e+00)"]))
+    need(len({j for j, _ in edits}) == len(edits), "two edits of one line")
     for j, new_lines in sorted(edits, key=lambda e: -e[0]):
         ir.lines[j:j + 1] = new_lines
     return (f"inside clouds: noise frame {', '.join(site['w'])}, lod {site['lod']}, {len(site['radiance'])} radiance "
@@ -4530,13 +4439,14 @@ def apply_cloud_shape(ir: Ir) -> str:
         kq = f"{p}kq" if k == 0 else "%mod.cek"
         if k == 0:
             # ... and softer near the camera (NEAR_EDGE_*): the ramp's input over 1 + (NEAR_EDGE_SOFT - 1) w and the
-            # sharpening faded out by w, w = C0 (1 - smoothstep over the sample's distance, NEAR_EDGE_M); exactly
-            # as before where w is 0 (the lines the cloud types rewrite stay as they were: kq and the ceoff select)
+            # sharpening faded out by w, w = C0 (1 - smoothstep over the sample's distance, NEAR_EDGE_M), with the
+            # density off only; exactly as before where w is 0 (the lines the cloud types rewrite stay as they
+            # were: kq and the ceoff select)
             need(ir.defs[t] < j, f"{t}: the sample's distance comes after the view ramp")
             ne = Emitter("ne.")
             nx = ne.sat(ne.mul(ne.sub(t, NEAR_EDGE_M[0]), 1.0 / (NEAR_EDGE_M[1] - NEAR_EDGE_M[0])))
             far = ne.mul(ne.mul(nx, nx), ne.mad(nx, -2.0, 3.0))
-            w = ne.mul("%mod.cmix", ne.sub(1.0, far))
+            w = ne.select("%mod.cooff", ne.mul("%mod.cmix", ne.sub(1.0, far)), 0.0)
             inv = ne.div(1.0, ne.mad(w, NEAR_EDGE_SOFT - 1.0, 1.0))
             r2 = ne.sat(ne.sub(1.5, ne.exp2(ne.mul(ne.mul(x, inv), EDGE_SLOPE))))
             k2 = ne.mad(ne.sub(1.0, kq), w, kq)
@@ -4572,6 +4482,10 @@ def apply_cloud_shape(ir: Ir) -> str:
 # all of it is base, and 0.7 / 0.5 there left it nearly transparent (captures
 # 132, 134: optical depth 9.3 -> 1.9 and 1.9 -> 0.14; real decks 5-20).
 TYPES_BASE_MIX = (0.0, 0.0, 0.5, 1.0)
+# ... and each one's density against cumulus's, from their water (CLOUD_ADIABATIC: (f / f_cu)^(2/3)): mixing with
+# drier air leaves a cumulus about half its adiabatic water, a stratiform deck most of it. Its thinness comes from
+# MSFS's profile instead (a shallow deck's D is small). (Until 12 Dec C24-C27, a share of C16: 60, 50, 40, 30 %.)
+TYPES_DENSITY = tuple((CLOUD_ADIABATIC[k] / CLOUD_ADIABATIC["Cu"]) ** (2 / 3) for k in ("Sc", "St", "Ac", "As"))
 # (the grid's weights as the view march reads them, per channel: bytes 0..3 of a word, the last one shifted
 # down; a weight's scale to 0..1)
 TYPES_SCALE = (1.0 / 255.0, 1.0 / (255.0 * 256.0), 1.0 / (255.0 * 65536.0), 1.0 / 255.0)
@@ -4656,15 +4570,15 @@ def find_cirrus(ir: Ir, at: int) -> tuple | None:
 
 
 def apply_cloud_types(ir: Ir) -> str:
-    """ch_volumetric_clouds_render: the cloud types (C23-C27), in the view
+    """ch_volumetric_clouds_render: the cloud types (C23), in the view
     march; exactly as without them while C23 <= 0, without DebugCapture bit 7
     or without the generator's grid (TYPES_REGION).
 
     Per view sample, the weights w of stratocumulus, stratus, altocumulus and
     altostratus come bilinearly from the grid cell around the volume lookup
     (cumulus is the rest, w_cu). With S = C0 * C23 (0..1) and the types'
-    thicknesses T_x (C24-C27, 0..1, a share of C16):
-      - thickness: C16 times 1 - S sum w_x (1 - T_x);
+    densities T_x against cumulus's (TYPES_DENSITY, from their water):
+      - density: the cumulus's times 1 + S sum w_x (T_x - 1);
       - base: the profile exponent moves toward 1 (MSFS's) by S sum w_x b_x
         (TYPES_BASE_MIX);
     never thinner than MSFS's own extinction (or the untyped value, if lower);
@@ -5970,7 +5884,6 @@ def _cloud_near(b: _CloudBranch) -> None:
         s = b.sites
         # (late: the copies the steps before make of the march's chains, light_volume_at_camera's, keep MSFS's step)
         b.add("optical", apply_near_steps(b.ir, s["light"], s["view_ext"]))
-        b.add("optical", apply_fog_field(b.ir, s["light"], s["frame"], s["view_ext"]))  # (last: every value the loop carries)
 
 
 # patch_cloud_sets' steps in order: (the feature that decides it, or None, the step). The order matters: each step finds
@@ -5978,7 +5891,7 @@ def _cloud_near(b: _CloudBranch) -> None:
 _CLOUD_STEPS = (
     ("haze", lambda b: b.put("colour", b.step("haze", apply_cloud_ap))),
     # (before apply_cloud_shape renames the edge ramps)
-    ("optical", lambda b: b.put("optical", b.step("optical", apply_cloud_optical, b.sites["light"]["T"], b.sites["frame"]))),
+    ("optical", lambda b: b.put("optical", b.step("optical", apply_cloud_optical))),
     # (its offset coordinates keep their names; the finer octave inherits them)
     ("untile", lambda b: b.add("optical", b.step("untile", apply_cloud_untile))),
     ("detail", lambda b: b.put("detail", b.step("detail", apply_cloud_detail))),
@@ -7147,7 +7060,7 @@ DEBUG_HAZE_FIELD = 512
 assert HAZE_ROWS + HAZE_ROW_BYTES * ANCHOR_STATIONS <= CLOUD_GEN_REGION + CG_END
 # The in-cloud fog's floor (cloud_stations.h kFogFloorOffset), after the haze rows: float (m MSL), uint
 # FOG_FLOOR_MAGIC while the add-on has one: the nearest METAR station's lowest reported cloud base (or vertical
-# visibility; 5,000 ft with none reported) above its elevation. ch_volumetric_clouds_render's in-cloud fog (C33)
+# visibility; 5,000 ft with none reported) above its elevation. ch_volumetric_clouds_render's density near the camera
 # fades in over NEAR_FOG_FLOOR_FADE_M above it. The weather volume's slices are 80-110 m thick near the ground, so
 # a low deck can start a slice below its reported base, and its edge ramp fades it in below that: OVC004 at EDDF
 # (111 m) starts some 30 m above the field (slice 3, from 141 m MSL), and the fog took a camera there for the
@@ -9037,7 +8950,7 @@ def frustum_taps(ir: Ir) -> list[dict]:
 
 
 def patch_cloud_frustum(text: str) -> tuple[str, str]:
-    """ch_volumetric_clouds_frustrum_pass1: the cloud frustum volume with the clouds' optical thickness (C16-C19,
+    """ch_volumetric_clouds_frustrum_pass1: the cloud frustum volume with the clouds' density (C16's slot, C17-C19,
     apply_cloud_optical's), exactly stock while that's off (%mod.cooff: C16 <= 0 or Mod Clouds off), and the
     view march's untiled erosion noise (apply_cloud_untile), exactly stock while C0 <= 0.
 
@@ -9053,9 +8966,9 @@ def patch_cloud_frustum(text: str) -> tuple[str, str]:
     coordinates (UNTILE_WAVES), and with the stock coordinates here the volume held other clouds than the ones on
     screen: city lights shone through some clouds and were hidden in clear air, changing with the view (captures
     1266-1268). Both passes take the position from the camera (Global[2] here, Global[132] there, both 0), so the
-    same offsets land on the same places. Not in it, the view march's alone: the cloud types (C23-C27, their
+    same offsets land on the same places. Not in it, the view march's alone: the cloud types (C23, their
     smoother stratiform sheets), its 1 km octave and surface detail (C28-C31), crisper edges (C8), solid edges
-    (C45), the in-cloud fog (C33, C34)."""
+    (C45), the density's edges near the camera and its structure (C34)."""
     ir = Ir(text)
     untile = apply_cloud_untile(ir)
     ir.reindex()
@@ -9110,7 +9023,7 @@ def patch_cloud_frustum(text: str) -> tuple[str, str]:
 # where the history is younger than a change, by two signals:
 # - the change: at each of the 4 taps, its fresh sample against the history's 4 texels around that tap's own
 #   reprojected place (the pixel's motion, the tap's offset; a gather of alpha and of green, FILL_GATHER), counted
-#   only where all 4 are untouched copies (mark bit 0 clear) and on the history. An untouched copy is the sample it
+#   only where all 4 are untouched copies (mark bit 0 clear) or empty (since 13 Dec, below) and on the history. An untouched copy is the sample it
 #   came from, detail or not, so a fresh sample of an unchanged cloud lies within the range of the texels around its
 #   place, wherever between them motion puts it; where a cloud has come into view, gone, or changed, it lies outside.
 #   D, the mean over the taps counted (0 if none) of max(how far the alpha lies outside the texels' range, the same
@@ -9130,11 +9043,21 @@ def patch_cloud_frustum(text: str) -> tuple[str, str]:
 # the first version compared each fresh sample with the history read bilinear at its place, and in motion that place
 # falls between texels, so detail of a pixel or two (an edge, a bright bit) read blurred and looked changed: those
 # cells were held, clamped to the 4 sparse taps, and their detail blinked as the taps' offset turned.
+# Why an empty texel counts too (13 Dec, recordings 1433, 1435, 1438: the lattice back in the far band just after
+# leaving a cloud, fading over ~2 s): the slabs are separate images with separate histories (the march splits its
+# samples at 3 km, each slab with its own transmittance from 1: ch_volumetric_clouds_render's U0/U1 far, U2/U3
+# near), and the march stops once the total transmittance falls below 0.01. Inside a cloud, or behind a near cloud
+# gone opaque, the far slab gets no samples: its history there turns empty (alpha 0), by MSFS's clamp, so not an
+# untouched copy. Out of the cloud the far taps show clouds again, no texel counted, no hold, and the release kept
+# the empty history until each pixel's own fresh sample. An empty texel holds no detail for the motion to blur or
+# the clamp to change (what the copy mark guards against), so a texel counts where it is an untouched copy or empty
+# (its alpha below FILL_EMPTY_ALPHA): a cloud where the history had none is a change.
 # The 4 x 2 gathers only run where MSFS releases at all (its weight above 0: far, slow).
 # The developers' view tints the colour it writes, which is next frame's history: under the view D is the alpha's.
 FILL_CHANGE = (0.08, 0.12)
 FILL_STALE_SET = 0.5
 FILL_MARK_COPY, FILL_MARK_YOUNG = 1, 2  # the alpha's bits: not an untouched copy; young
+FILL_EMPTY_ALPHA = 2.0 ** -10  # a history texel this transparent counts as empty (fp16 0x1400; the marks below it)
 # The horizon's line (the user, 8 Dec, "for a long time"; MSFS's own, there with C46 at 0; capture 1344's view: one
 # red row): MSFS rejects the history where its scene depths (a gather where the history lands) are nearer than the
 # pixel's, with no tolerance where the pixel sees sky (depth 0). The sky row just above the horizon has ground in that
@@ -9379,8 +9302,8 @@ FILL_GATHER = (3, 1)  # the history's channels gathered at each tap: alpha (with
 def fill_change_lines(em: Emitter, ir: Ir, taps: dict, hist: dict, view: str | None = None) -> str:
     """The change D at the 4 fresh taps (notes above FILL_CHANGE): each tap's fresh sample against the range of the
     history's 4 texels around where that tap lands in it (a gather; the pixel's own motion carried to the tap), how
-    far outside that range it lies; counted where that place is on the history and all 4 texels are untouched copies
-    (their alphas' FILL_MARK_COPY bits clear); the colour's (green's) excess relative to the brightest green of the
+    far outside that range it lies; counted where that place is on the history and each of the 4 texels is an
+    untouched copy (its alpha's FILL_MARK_COPY bit clear) or empty (its alpha below FILL_EMPTY_ALPHA); the colour's (green's) excess relative to the brightest green of the
     4 taps' fresh samples and history texels. Returns sat((D - FILL_CHANGE[0]) / FILL_CHANGE[1]), D the mean over the
     taps counted, 0 if none. view: the developers' view's flag (i1), under which D is the alpha's alone (the view's
     tint is in the history's colour)."""
@@ -9412,8 +9335,15 @@ def fill_change_lines(em: Emitter, ir: Ir, taps: dict, hist: dict, view: str | N
             inside = em.new(f"and i1 {em.cmp('oge', u, 0.0)}, {em.cmp('olt', u, 1.0)}")
             on_hist = inside if on_hist is None else em.new(f"and i1 {on_hist}, {inside}")
         bits = [em.new(f"call i32 @dx.op.legacyF32ToF16(i32 130, float {a})") for a in gathered[3]]
-        marks = em.new(f"or i32 {em.new(f'or i32 {bits[0]}, {bits[1]}')}, {em.new(f'or i32 {bits[2]}, {bits[3]}')}")
-        copy = em.new(f"icmp eq i32 {em.new(f'and i32 {marks}, {FILL_MARK_COPY}')}, 0")
+        # (each texel an untouched copy, or empty: its fp16 below FILL_EMPTY_ALPHA's with the marks masked off; a
+        # negative or NaN alpha isn't)
+        empty_bits = struct.unpack("<H", struct.pack("<e", FILL_EMPTY_ALPHA))[0]
+        copy = None
+        for b in bits:
+            untouched = em.new(f"icmp eq i32 {em.new(f'and i32 {b}, {FILL_MARK_COPY}')}, 0")
+            empty = em.new(f"icmp ult i32 {em.new(f'and i32 {b}, 65532')}, {empty_bits}")
+            ok = em.new(f"or i1 {untouched}, {empty}")
+            copy = ok if copy is None else em.new(f"and i1 {copy}, {ok}")
         counted = em.select(em.new(f"and i1 {on_hist}, {copy}"), 1.0, 0.0)
         alpha = t["values"][3] or em.new(f"extractvalue {rr} {t['sample']}, 3")
         green = next(v for v in t["values"][:3] if ir.resret[v][1] == 1)  # (the clamps come in the IR's order)

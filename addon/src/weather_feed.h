@@ -60,6 +60,13 @@ AircraftShadow aircraft_shadow();
 // METAR with a temperature arrives. Any thread.
 float freezing_level_m();
 
+// The clouds' density by the day's temperature (cloud tunables C33's slot, notes/cloud-density.md): a cloud's water
+// grows with height at the moist-adiabatic rate, faster in warmer air, and its extinction goes as the water^(2/3).
+// That rate for the latest METAR's temperature (lapsed at 6.5 C/km) over the standard atmosphere's, to the 2/3, at
+// the report's lowest cloud base (else 1,500 m above the station): 1 on a standard day, about 0.7 15 C colder.
+// NAN until a METAR with a temperature arrives. Any thread.
+float cloud_water_factor();
+
 // Total ozone (Dobson units) over the aircraft, from the climatology
 // (ozone_climatology.h) at its latitude and the sim's date. NAN until the feed
 // has the aircraft. Any thread.

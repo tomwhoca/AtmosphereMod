@@ -357,7 +357,7 @@ function harnessCommunity(): CommunityApi {
   const day = 86400000;
   // (a share has every setting of the version it was made with: this one's, as if 0.7.3 lacked three, and a
   // made-up 0.9.0 with one this version doesn't know)
-  const OLDER = ["C33", "C34", "C36"];
+  const OLDER = ["C34", "C36", "C47"];
   const full = (version: string, own: Record<string, number>): Record<string, number> => {
     const values: Record<string, number> = {};
     OWN_KEYS.forEach((k) => {
@@ -374,10 +374,10 @@ function harnessCommunity(): CommunityApi {
     { id: "sample00001", name: "Hazy summer afternoon", author: "skyfarer", version: "0.8.0", downloads: 12,
       description: "Thick lowland haze and solid cumulus for a hot afternoon.",
       created: Date.now() - day,
-      values: { T0: 1, T13: 0, T3: 10, T1: 2.4, T6: 0.12, T10: 1, C0: 1, C16: 1.5, C17: 0.33, C23: 1, C2: 0.5 } },
+      values: { T0: 1, T13: 0, T3: 10, T1: 2.4, T6: 0.12, T10: 1, C0: 1, C47: 1.5, C17: 0.33, C23: 1, C2: 0.5 } },
     { id: "sample00002", name: "Crisp winter light", author: "contrail_cat", version: "0.7.3", downloads: 3,
       description: "", created: Date.now() - 3 * day,
-      values: { T0: 1, T3: 2, T4: 0.3, C0: 1, C8: 2, C9: 1.2, C12: 0.8, C16: 0.5 } },
+      values: { T0: 1, T3: 2, T4: 0.3, C0: 1, C8: 2, C9: 1.2, C12: 0.8, C47: 0.5 } },
   ];
   // (more, so the list has pages)
   // (made-up authors and texts, fit for the README's screenshots: tools/app_shots.mjs)
@@ -396,7 +396,7 @@ function harnessCommunity(): CommunityApi {
     id: `sample1${String(i).padStart(4, "0")}`, name, author: AUTHORS[i % AUTHORS.length],
     version: i % 4 ? "0.8.0" : "0.7.3", downloads: (i * 7) % 11,
     description: ABOUT[i] || "",
-    created: Date.now() - (5 + i) * day, values: { T0: 1, T3: 3 + i, C0: 1, C16: 0.8 + i / 10 } }));
+    created: Date.now() - (5 + i) * day, values: { T0: 1, T3: 3 + i, C0: 1, C47: 0.8 + i / 10 } }));
   presets.forEach((p) => { p.values = full(p.version, p.values); });
   const wait = <T>(v: T) => new Promise<T>((resolve) => setTimeout(() => resolve(v), 400));
   const keys = new Map<string, string>();

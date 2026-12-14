@@ -204,8 +204,9 @@ With the mod only: MSFS has neither a glory nor its strong silver lining.
 ### Fly-through clouds
 
 With the mod only: in MSFS's own cloud the wing stays almost clear. Taken on 3
-November 2026 with visibility inside clouds 40 m and structure 50 % (the
-shipping values are now 10 m and 10 %), solid clouds 0.5.
+November 2026 with visibility inside clouds 40 m and structure 50 % (structure
+ships at 10 %), solid clouds 0.5; Cloud density has since replaced both
+visibility inside clouds and solid clouds.
 
 <table>
   <tr>
@@ -466,70 +467,88 @@ What it can't do:
 ### Cloud forming (very experimental)
 
 What it can do:
-- **Solid clouds** (`C16`, `C17`):
-  - MSFS's clouds are far thinner than real ones, so their bases and edges
-    are see-through and the sun glows through an overcast.
-  - The mod makes low clouds and cumulus solid from the base up, without
-    making them darker.
+- **Cloud density** (`C47`, with `C17`):
+  - MSFS's clouds are far thinner than real ones: their bases and edges are
+    see-through, the sun glows through an overcast, and inside them you can
+    see for hundreds of metres, so the wings never fade into the cloud. In
+    real clouds you see about 20–150 m.
+  - The mod gives each liquid cloud the density its water would give it. A
+    cloud's water grows with height above its base; layered clouds keep more
+    of it than cumulus, which mix with the dry air around them; and warm air
+    gives more than cold, so on a cold day clouds are thinner (the
+    temperature is the nearest METAR's).
+  - `C47` sets how much of a cloud's outside stays as thin as the sim draws
+    it. At 1 (the default) clouds are real right to their edges. Lower
+    values leave a thicker outer layer at the sim's density, with the real
+    density inside it: clouds look softer and small ones stay see-through,
+    while a large cloud is still dense inside, so the wings fade there. At 0
+    the layer is thickest, roughly 100–200 m: clouds look close to the sim's
+    from outside, and only the middle of a large one is dense. Up to 3,
+    clouds are denser than real.
+  - A cloud has the same density and the same edges whether you see it
+    from afar or fly through it: it keeps its shape as you come near, a thin
+    cloud you can see through stays see-through, and in a dense one the
+    wingtips fade away. Only what you see changes, not the light, so clouds
+    get more solid without getting darker, and inside a bright cloud the
+    mist is white, in a dark one grey.
   - A cloud gets solid over its outer 150 m (`C45`), so its edges stay soft
-    instead of grainy.
+    instead of grainy. Near your aircraft the mod draws the clouds in finer
+    steps, so skimming a cloud top doesn't break it into bands (MSFS draws
+    its clouds at a reduced resolution, and in steps of 10–20 m near the
+    aircraft).
+  - Ice clouds (cirrus) stay thin, as real ones are (`C18`, `C19`).
   - City lights and other lights behind the clouds stay hidden by the denser
     clouds, as by the sim's own.
-- **Fly-through clouds** (`C33`, `C34`):
-  - MSFS's clouds are so thin inside that you can see for hundreds of metres
-    in them, and the wings never fade into the cloud. In real clouds you see
-    about 20–150 m.
-  - Around your aircraft, the mod gives liquid clouds a real cloud's density:
-    the wingtips fade into the cloud, and in a dense one they disappear. It
-    takes the cloud's own light, so the fog is white in a bright cloud and
-    grey in a dark one.
-  - It applies within about 100 m of the camera and fades out by 300 m, so
-    clouds seen from farther away keep their look, whatever `C16`. Ice
-    clouds (cirrus) stay thin, as real ones are.
-  - It starts 25 m inside the cloud and is full from 75 m in. A cloud's outer
-    layer stays as MSFS draws it and veils the fog behind it, so skimming a
-    cloud top or passing a cloud's edge doesn't break the fog into bands and
-    blocks (MSFS draws its clouds at a reduced resolution, and in steps of
-    20 m near the aircraft).
-  - It starts at the reported cloud base. With live weather that's the
-    nearest METAR's (within 50 km): its lowest layer, the vertical visibility
-    of an obscured sky, or 5,000 ft when it reports none below that. With a
-    weather preset or a weather engine such as Active Sky, it's the base of
-    the lowest layer the sim was given. MSFS stores its clouds in height steps
-    that are 80–110 m thick near the ground, so a low deck can start well below
-    the reported base: under an overcast at 400 ft, some 30 m above the
-    runway. Below the reported base it stays as MSFS draws it, so the
-    visibility under the deck is the METAR's. Above it, in the deck, the fog
-    applies.
-  - `C33` is the visibility inside a dense cloud, in metres (10 by default;
-    thinner parts of a cloud allow more); 0 turns it off. A hotkey can switch
-    it off for now, when it shows just below a cloud, and on again: choose
+  - It starts at the reported cloud base. With live
+    weather that's the nearest METAR's (within 50 km): its lowest layer, the
+    vertical visibility of an obscured sky, or 5,000 ft when it reports none
+    below that. With a weather preset or a weather engine such as Active Sky,
+    it's the base of the lowest layer the sim was given. MSFS stores its
+    clouds in height steps that are 80–110 m thick near the ground, so a low
+    deck can start well below the reported base: under an overcast at 400 ft,
+    some 30 m above the runway. Below the reported base clouds stay as MSFS
+    draws them, so the visibility under the deck is the METAR's.
+  - A hotkey can switch it to the sim's clouds for now, and on again: choose
     one on the app's Keys page ([Hotkeys](#hotkeys)).
   - **Turn off other in-cloud effects:** add-ons that simulate flying
     through clouds, such as TriTriSim GFX's wing fade effect or CloudSurf
     (flightsim.to), will most likely conflict with the mod's denser clouds.
-    Turn them off; to keep theirs instead, `C33` at 0 turns Fly-through
-    clouds off.
-  - **Structure** (`C34`): the sim's clouds are almost even inside, so the
-    fog has patches of denser and thinner cloud, fixed to the ground, that
-    come at you and pass by as you fly. Each patch is shaded by the cloud
-    toward the sun, so thinner parts are brighter and denser ones darker,
-    which is what makes them show. 0 gives an even fog; 0.1 by default.
-- **Cloud types** (`C23`–`C27`, live weather). Real clouds aren't all equally
-  solid: cumulus are dense with crisp edges, while stratiform clouds hold less
-  water, spread more evenly, and have softer edges.
+    Turn them off; to keep theirs instead, the hotkey gives the sim's
+    clouds until the next start.
+  - **Coming from 0.9.0 or earlier:** Cloud density replaces Solid clouds
+    (`C16`) and Visibility inside clouds (`C33`). Those gave a cloud two
+    densities, one seen from afar and one around the aircraft, so a cloud
+    changed its shape as you came near, and one you could see through from
+    outside turned into thick fog once you were inside. Now a cloud has one
+    density. No old value looks like a new one, so your settings and presets
+    are carried over by a simple rule: Solid clouds at the sim's becomes
+    Cloud density 0, anything else the default of 1. Visibility inside
+    clouds has no successor: the fog inside a cloud follows from its
+    density. Shared and imported presets from earlier versions are carried
+    over the same way.
+  - **Structure** (`C34`): the sim's clouds are almost even inside, so near
+    your aircraft the mod adds patches of denser and thinner cloud, fixed to
+    the ground, that come at you and pass by as you fly. Each patch is shaded
+    by the cloud toward the sun, so thinner parts are brighter and denser
+    ones darker, which is what makes them show. 0 gives an even cloud; 0.1
+    by default.
+- **Cloud types** (`C23`, live weather). Real clouds aren't all alike:
+  cumulus have crisp edges and mix with the dry air around them, while
+  stratiform clouds keep more of their water, spread it more evenly, and have
+  softer edges.
   - MSFS's weather has no cloud types, so the mod infers them from each
     layer's height, depth and cover. Thin broken or overcast decks become
     stratocumulus, stratus, altocumulus or altostratus. A few scattered
     clouds below about 500–750 m above the ground are stratus fractus, the
     ragged scraps of a low deck, and are drawn like stratus. Other scattered
     low clouds and deep clouds stay cumulus, and cirrus keeps its own look.
-  - Each stratiform type gets its own share of the solid-cloud thickness
-    (`C24`–`C27`: 60, 50, 40 and 30 % by default) and the sim's soft edges.
-    Stratus and stratocumulus decks stay grey and solid from below, as real
-    ones are. Altocumulus, and altostratus even more, also get a softer base,
-    so a thin altostratus is a veil the sun can shine through. Cumulus keeps
-    the full thickness and gets crisp edges.
+  - Each stratiform type gets the density its water gives it and the sim's
+    soft edges: stratocumulus and stratus about a third denser than cumulus
+    of the same depth, altocumulus a little denser, altostratus a little
+    thinner. Stratus and stratocumulus decks stay grey and solid from below,
+    as real ones are. Altocumulus, and altostratus even more, also get a
+    softer base, so a thin altostratus is a veil the sun can shine through.
+    Cumulus gets crisp edges.
   - Each type has its own shape. Altocumulus breaks up into smaller, finer
     cloudlets, and stratocumulus into rows. The sim's own stratiform layers
     become flat-topped decks, as the METAR-described ones do; stratus and
@@ -925,15 +944,14 @@ ones you're most likely to touch:
 | `C12` | darkness of your aircraft's shadow on the clouds (0 = off) |
 | `C36` | sun-facing cloud sides (0 = off, up to 1); best with `C6`, the powder effect, at 0 |
 | `C37` | varied cloud tops: 2 = by rising air (default), 1 = rounded tops only, 0 = the sim's |
-| `C16`, `C17` | cloud thickness (0 = the sim's) and how solid the bases are |
+| `C47`, `C17` | cloud density (1 = real clouds, 0 = the sim's) and how solid the bases are |
 | `C45` | soft cloud edges: the depth (m) over which a cloud gets solid, 0 = solid to the edge |
 | `C46` | fix pixelated clouds issue: distant clouds as they come into view (1 = on, 0 = the sim's) |
-| `C33`, `C34` | visibility inside clouds, around your aircraft (m; 0 = the sim's), and its structure |
+| `C34` | structure inside clouds near your aircraft (0 = even) |
 | `C39` | aircraft lights in cloud: 1 = the mod's (needs Raytraced Shadows), 0 = the sim's light cones |
 | `C19` | thickness of high, icy clouds (cirrus) |
 | `C20`, `C21` | METAR anchoring: strength (0 = off) and each station's radius (km) |
 | `C23` | cloud types: 0 = every cloud like cumulus, 1 = softer stratiform decks |
-| `C24`–`C27` | thickness of stratocumulus, stratus, altocumulus and altostratus (share of `C16`) |
 | `C28` | smooth, flat cloud bases (0 = the sim's puffs) |
 | `C32` | thunderstorms (experimental): 0 = off, 1 = on |
 
@@ -1014,7 +1032,7 @@ The mod's keys in the sim, unless you change them on the app's **Keys** page:
 | Ctrl+Shift+F10 | reload the settings (`tunables.ini`) and shaders, without restarting |
 | Ctrl+Shift+F11 | write a diagnostic capture (useful for bug reports) |
 | Ctrl+Shift+F12 | log the GPU time of each draw (for performance questions) |
-| none | switch the fog inside clouds off for now, and on again |
+| none | switch Cloud density to the sim's clouds for now, and on again |
 
 On the app's **Keys** page, tap **Change** next to an action, then press the
 new keys in the sim within 15 seconds: F1 to F12 with any of Ctrl, Shift and
@@ -1023,10 +1041,10 @@ without a key, and **Default** puts back the one above. The keys are kept in
 `%LOCALAPPDATA%\AtmosphereMod\hotkeys.ini`, which installing again keeps; they
 aren't part of presets.
 
-The in-cloud fog key is for when the fog shows just below a cloud: it switches
-[Fly-through clouds](#cloud-forming-very-experimental) off without changing
-your setting. The fog is on again with the same key, with **Switch it on** at
-the top of the app, or at the next start.
+The Cloud density key is for when a cloud near you looks wrong: it switches
+[Cloud density](#cloud-forming-very-experimental) to the sim's clouds without
+changing your setting. It's on again with the same key, with **Switch it on**
+at the top of the app, or at the next start.
 
 If another ReShade add-on uses the same keys, pressing them does both. Glass
 Cockpit DLSS Fix (one of OptiShade's components) uses Ctrl+Shift+F9 and
@@ -1215,8 +1233,8 @@ with the mod's versions filled in. Or open one on the
 - Inside a dense cloud, the aircraft's outline (a wing's edge against the
   fogged background) can flicker by a pixel or two: MSFS draws its clouds at
   a reduced resolution and rebuilds the full picture over several frames,
-  which doesn't match the anti-aliased edge exactly. Visibility inside
-  clouds at 0 (the sim's own) avoids it.
+  which doesn't match the anti-aliased edge exactly. Cloud density at the
+  sim's (0) avoids it.
 
 ## Support the mod
 

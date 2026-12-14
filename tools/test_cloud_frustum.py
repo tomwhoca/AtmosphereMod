@@ -1,12 +1,12 @@
 """Check the cloud frustum volume's patch (patch_dxil.patch_cloud_frustum): the frustum pass's density taps with the
-clouds' optical thickness (C16-C19), as the view march's (apply_cloud_optical), and exactly stock while it's off;
+clouds' density (C16's slot, C17-C19, the temperature factor in C33's slot), as the view march's (apply_cloud_optical), and exactly stock while it's off;
 its erosion noise untiled as the view march's (apply_cloud_untile, test_cloud_lighting.check_untile).
 
     python tools/test_cloud_frustum.py
 
 For every ch_volumetric_clouds_frustrum_pass1 variant in extracted/disasm, with random taps (cloud term, boundary
 ramp, altitude, rain) and the slices' spacing: the slice's transmittance from the patched IR against an independent
-float64 version of the mapping, for several settings; with the optical thickness off (C16 <= 0, Mod Clouds off) it
+float64 version of the mapping, for several settings; with the density off (C16's slot <= 0, Mod Clouds off) it
 must equal the stock IR's bit for bit.
 """
 
@@ -25,21 +25,24 @@ DISASM = ROOT / "extracted" / "disasm" / "ch_volumetric_clouds_frustrum_pass1"
 N = 4096
 
 
-def tunables(c0=1.0, c16=0.0, c17=0.0, c18=0.0, c19=0.0):
+def tunables(c0=1.0, c16=0.0, c17=0.0, c18=0.0, c19=0.0, c33=0.0):
     c = [0.0] * 36
-    c[0], c[16], c[17], c[18], c[19] = c0, c16, c17, c18, c19
+    c[0], c[16], c[17], c[18], c[19], c[33] = c0, c16, c17, c18, c19, c33
     return c
 
 
-# (on: as the user's; the Default's; denser and the ice blend low; clamped; off: C16 0, below 0, Mod Clouds off)
-ON = [tunables(c16=2.0, c17=0.33, c19=1.5), tunables(c16=0.5, c17=0.33),
-      tunables(c16=4.0, c17=0.2, c18=3000.0, c19=3.0), tunables(c0=0.5, c16=30.0, c17=5.0, c19=40.0)]
+# (on: real clouds; thinner; denser on a cold day and the ice blend low; clamped, a warm day's clamped; off: C16 0,
+# below 0, Mod Clouds off)
+ON = [tunables(c16=1.0, c17=0.33, c19=1.5), tunables(c16=0.5, c17=0.33),
+      tunables(c16=2.0, c17=0.2, c18=3000.0, c19=3.0, c33=0.7),
+      tunables(c0=0.5, c16=30.0, c17=5.0, c19=40.0, c33=9.0)]
 OFF = [tunables(), tunables(c16=-1.0, c17=0.33), tunables(c0=0.0, c16=2.0, c17=0.33)]
 
 
 def reference_sigma(sigma, h, c):
     """sigma' (1/m) for the stock extinction sigma at altitude h (m): notes in apply_cloud_optical."""
-    k = min(max(c[16], 0.0), 20.0) * P.OPTICAL_REF
+    temp = min(max(c[33], P.DENSITY_TEMP_RANGE[0]), P.DENSITY_TEMP_RANGE[1]) if c[33] > 0 else 1.0
+    k = max(min(max(c[16], 0.0), P.DENSITY_MAX), 1.0) * temp * P.CLOUD_DENSITY_K  # (below 1: the view's shell)
     g = 1.0 if c[17] <= 0 else min(max(c[17], 0.2), 1.0)
     ice_h = P.OPTICAL_ICE_DEFAULT_M if c[18] <= 0 else c[18]
     ice_k = 1.0 if c[19] <= 0 else min(max(c[19], 0.0), 20.0)

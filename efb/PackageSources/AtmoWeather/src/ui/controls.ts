@@ -353,8 +353,8 @@ const SPECS = new Map<string, Spec>();
 TABS.forEach((t) => t.settings.forEach((s) => SPECS.set(s.key, s)));
 
 /** Why a setting has no effect now, in words, or "" if it has: a manual haze setting while the haze comes from the
- * METAR (T13); a setting whose `needs` is at 0, along the chain (Cloud bases needs Solid clouds, which needs Mod
- * clouds); a live-weather setting while a weather engine injects its own (metarSource); a ray-tracing one while the
+ * METAR (T13); a setting whose `needs` is at 0, along the chain (Cloud bases needs Mod clouds); a live-weather
+ * setting while a weather engine injects its own (metarSource); a ray-tracing one while the
  * sim builds no ray-tracing scene (rayTracing: Raytraced Shadows off, or an add-on without the switch). */
 export function blocked(store: Store, spec: Spec): string {
   // (the chain first: with Mod Atmosphere off, that's the reason, not Haze from METAR)

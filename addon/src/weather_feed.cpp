@@ -128,6 +128,9 @@ constexpr ULONGLONG kHoldMetarMs = 30000;
 // Freezing level for the radar model: the METAR temperature lapsed at the
 // standard 6.5 C/km from the station's elevation (SimConnect facility data).
 constexpr double kLapseRatePerKm = 6.5;
+// The clouds' density by the day's temperature (cloud_water_factor): at the reported cloud base, else this far
+// above the station
+constexpr double kCloudWaterBaseM = 1500.0;
 
 std::thread g_thread;
 std::atomic<bool> g_stop{false};
@@ -160,6 +163,7 @@ std::array<std::string, kStationRequests> g_station_requests;  // facility data 
 DWORD g_station_request_next = 0;
 std::atomic<bool> g_jumped{false};  // ask for METARs now
 double g_logged_freezing_m = NAN;
+double g_logged_cloud_water = NAN;  // (cloud_water_factor, as last logged)
 bool g_pmdg737 = false;                  // from the loaded aircraft's config path
 RadarKnobs g_knobs = {};
 bool g_have_knobs = false;
@@ -393,6 +397,37 @@ double freezing_level_locked()
     return elevation + g_inputs.metar.temp_c / kLapseRatePerKm * 1000.0;
 }
 
+// How fast a cloud's water grows with height (kg/m^3 per m) in saturated air rising at temperature t (K) and
+// pressure p (Pa): rho (dr/dT Gamma_m - dr/dp rho g), r = eps e / (p - e) the saturation mixing ratio (e Bolton's),
+// Gamma_m the moist-adiabatic lapse rate. (Within 1 % of integrating the ascent.)
+double adiabatic_water_rate(double t, double p)
+{
+    constexpr double kRd = 287.04, kRv = 461.5, kCp = 1004.0, kG = 9.81, kLv = 2.501e6, kEps = kRd / kRv;
+    const double tc = t - 273.15;
+    const double e = 611.2 * std::exp(17.67 * tc / (tc + 243.5));
+    const double de_dt = e * 17.67 * 243.5 / ((tc + 243.5) * (tc + 243.5));
+    const double r = kEps * e / (p - e);
+    const double rho = p / (kRd * t);
+    const double gamma_m = kG * (1.0 + kLv * r / (kRd * t)) / (kCp + kLv * kLv * r * kEps / (kRd * t * t));
+    const double k = kEps / ((p - e) * (p - e));  // (dr/de = eps p / (p - e)^2, dr/dp = -eps e / (p - e)^2)
+    return rho * k * (p * de_dt * gamma_m - e * rho * kG);
+}
+
+// Caller holds g_mutex. The clouds' density by the day's temperature (cloud_water_factor).
+double cloud_water_factor_locked()
+{
+    if (!g_inputs.metar.valid || !std::isfinite(g_inputs.metar.temp_c))
+        return NAN;
+    const double elevation = std::isfinite(g_station_elevation_m) ? g_station_elevation_m : g_inputs.ground_km * 1000.0;
+    const double agl = anchor::fog_floor_agl_m(g_inputs.metar);
+    const double base = elevation + std::clamp(std::isfinite(agl) ? agl : kCloudWaterBaseM, 0.0, 6000.0);
+    const double t = 273.15 + g_inputs.metar.temp_c - kLapseRatePerKm * (base - elevation) / 1000.0;
+    const double t_std = 288.15 - 6.5 * base / 1000.0;  // (the standard atmosphere's, which MSFS's profile follows)
+    const double p = 101325.0 * std::pow(t_std / 288.15, 5.2559);
+    const double ratio = adiabatic_water_rate(t, p) / adiabatic_water_rate(t_std, p);
+    return ratio > 0.0 ? std::pow(ratio, 2.0 / 3.0) : NAN;
+}
+
 // Caller holds g_mutex. A METAR for the cloud anchoring's stations; a new
 // station's position and elevation are asked for (facility data).
 void anchor_metar(HANDLE sim, const haze::Metar &metar, double request_lat, double request_lon, bool at_aircraft)
@@ -462,9 +497,23 @@ void survey(HANDLE sim)
                                 static_cast<DWORD>(strlen(body) + 1), body);
 }
 
-// Caller holds g_mutex.
+// Caller holds g_mutex. The clouds' density by the day's temperature, when it changes by 2 % or more.
+void log_cloud_water()
+{
+    const double f = cloud_water_factor_locked();
+    if (!std::isfinite(f) || (std::isfinite(g_logged_cloud_water) && std::abs(f - g_logged_cloud_water) < 0.02))
+        return;
+    g_logged_cloud_water = f;
+    const double agl = anchor::fog_floor_agl_m(g_inputs.metar);
+    log("clouds' density x%.2f for the day's temperature: %.0f C at %s, at %s %.0f m above it", f,
+        g_inputs.metar.temp_c, g_inputs.metar.icao.c_str(), std::isfinite(agl) ? "its cloud base" : "a base",
+        std::isfinite(agl) ? agl : kCloudWaterBaseM);
+}
+
+// Caller holds g_mutex. (And the clouds' density by the day's temperature: the same METAR's.)
 void log_freezing_level()
 {
+    log_cloud_water();
     const double level = freezing_level_locked();
     if (!std::isfinite(level) || (std::isfinite(g_logged_freezing_m) && std::abs(level - g_logged_freezing_m) < 100.0))
         return;
@@ -1092,6 +1141,12 @@ float freezing_level_m()
 {
     const std::lock_guard lock(g_mutex);
     return static_cast<float>(freezing_level_locked());
+}
+
+float cloud_water_factor()
+{
+    const std::lock_guard lock(g_mutex);
+    return static_cast<float>(cloud_water_factor_locked());
 }
 
 float ozone_du()

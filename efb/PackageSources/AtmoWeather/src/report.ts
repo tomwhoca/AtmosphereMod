@@ -47,7 +47,7 @@ export interface Context {
   weather: string;
   altitudeFt: number;
   aglFt: number;
-  /** The settings that differ from the shipping defaults: "C16 = 2 (0.5)". */
+  /** The settings that differ from the shipping defaults: "C47 = 2 (1)". */
   changed: string[];
   /** The settings are exactly the Default preset. */
   defaultPreset: boolean;

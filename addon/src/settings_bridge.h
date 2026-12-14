@@ -145,8 +145,23 @@ std::string format(float value);
 // left). Names: ASCII letters, digits, space and
 // - _ ( ) . , + ', 1 to kNameMax characters, not a Windows device name: the
 // file can't leave the folder.
+// Cloud density (C47) for settings from before it (up to 0.9.0), which have Solid clouds (C16, 0..4, 0 the sim's)
+// and Visibility inside clouds (C33) in its place. No old value looks like a new one (Solid clouds made the whole
+// cloud denser, on a far weaker scale; Cloud density is the outer shell's thickness, real inside), so: Solid clouds
+// at the sim's becomes 0 (the sim's look from outside, the softest), anything else the default, real clouds.
+constexpr unsigned kSolidCloudsIndex = 16, kCloudDensityIndex = 47;
+constexpr float kCloudDensityDefault = 1.0f;
+inline float cloud_density_from(float solid_clouds) { return solid_clouds > 0.0f ? kCloudDensityDefault : 0.0f; }
+
 namespace presets
 {
+// A tunables file or a preset that has Solid clouds but no Cloud density gets its Cloud density line
+// (cloud_density_from), once: true if it was written. Other files are left alone.
+bool carry_over(const std::filesystem::path &file);
+
+// carry_over for every preset in the folder: how many it wrote.
+size_t carry_over_all(const std::filesystem::path &dir);
+
 constexpr const char *kDefault = "Default";
 constexpr size_t kNameMax = 40;
 

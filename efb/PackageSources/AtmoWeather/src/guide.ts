@@ -31,14 +31,14 @@ export const GUIDE: GuideBlock[] = [
   { k: "p", t: "The mod adds its work to every step that finds cloud:" },
   { k: "ul", items: [
     "the light: silver linings, bounced light, the powder effect, the glory, your aircraft's shadow;",
-    "the shape: solid clouds, cloud types, finer detail;",
-    "the fog when you're inside a cloud.",
+    "the shape: cloud density, cloud types, finer detail;",
+    "the finer steps through clouds near your aircraft.",
   ] },
   { k: "p", t: "So the cost follows how many steps find cloud:" },
   { k: "ul", items: [
-    "Dense clouds stop the rays early. With Solid clouds, a view into thick cumulus can cost less than in the sim.",
+    "Dense clouds stop the rays early. With Cloud density, a view into thick cumulus can cost less than in the sim.",
     "Thin, wide layers let rays take many steps. Seen from above at cruise height, they're where the mod costs most.",
-    "In and near clouds, the fog around your aircraft adds work.",
+    "In and near clouds, the finer steps around your aircraft add work.",
   ] },
   { k: "p", t: "Your render resolution scales all of it. With DLSS or FSR at a lower render resolution, there are fewer pixels to march." },
   { k: "h2", t: "The Once-a-Second Tick" },
@@ -93,7 +93,7 @@ export const GUIDE: GuideBlock[] = [
   { k: "p", t: "Its cost is small, and measured in one view on my PC, with frames alternating between on and off: the clouds take about 6 % longer with it on. In a typical report that's well under 0.1 ms." },
   { k: "p", t: "The reports can't show it, and they show why comparing groups of PCs needs care. In 0.8.0 the clouds' extra time is even a little lower with it on (+0.28 ms) than off (+0.33 ms). But the two groups differ in more than this setting:" },
   { k: "ul", items: [
-    "83 % of the reports with it on also have Solid clouds at 1.5 or more, against 21 % with it off. Denser clouds stop the march sooner.",
+    "83 % of the reports with it on also have Solid clouds (the setting before Cloud density) at 1.5 or more, against 21 % with it off. Denser clouds stop the march sooner.",
     "Their scenes' clouds cost the sim less to begin with: 0.67 ms against 0.77 ms.",
   ] },
   { k: "p", t: "Measured against the sim's own clouds, the mod's cost a little more with it on (x1.53 against x1.46), as they should, but by too little to tell apart from the differences between PCs." },
@@ -126,11 +126,11 @@ export const GUIDE: GuideBlock[] = [
   { k: "p", t: "**Only where it matters:**" },
   { k: "ul", items: [
     "**Your aircraft's shadow on clouds:** worked out only where the shadow can fall.",
-    "**Visibility inside clouds** and **Structure inside clouds:** only within a few hundred metres of your aircraft.",
+    "**Cloud density's** finer steps and **Structure inside clouds:** only near your aircraft.",
   ] },
   { k: "p", t: "**Depends on the view:**" },
   { k: "ul", items: [
-    "**Solid clouds:** denser clouds stop the march sooner, so higher values can make clouds cheaper.",
+    "**Cloud density:** denser clouds stop the march sooner, so higher values can make clouds cheaper.",
     "**Soft cloud edges:** higher values soften the rims and cost a little more.",
     "**Fix pixelated clouds issue:** far-away pixels get the same check as near ones: a few more reads where clouds are distant.",
   ] },

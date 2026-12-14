@@ -127,9 +127,11 @@ HIST_SIZE = (1712, 960)
 
 
 def history_texture(u, v, *rest):
-    """A smooth mock history (premultiplied r, g, b, alpha): the fresh taps of an unchanged cloud."""
+    """A smooth mock history (premultiplied r, g, b, alpha): the fresh taps of an unchanged cloud, empty (all 0) in
+    bands (the far slab where the march stopped: an empty texel counts, touched or not)."""
     u, v = np.asarray(u, np.float64), np.asarray(v, np.float64)
     a = 0.5 + 0.45 * np.sin(9 * u + 5 * v)
+    a = np.where(np.sin(23 * u - 31 * v) > 0.5, 0.0, a)
     return np.stack([a * (1.0 + 0.3 * np.sin(4 * u - 3 * v + k)) for k in range(3)] + [a], -1)
 
 
@@ -161,8 +163,8 @@ def history_gather(u, v, third, channel):
 
 def check_hold(crc: str, stock: str, patched: str, rng, view: bool = False) -> list:
     """The far release with CLOUD_FILL_BIT (notes above patch_dxil.FILL_CHANGE): MSFS's weight times 1 - max(the
-    change at the 4 taps (against the range of the history's 4 texels where each lands), counted where those are
-    untouched copies, the young mark of the history's
+    change at the 4 taps (against the range of the history's 4 texels where each lands), counted where each of those
+    is an untouched copy or empty, the young mark of the history's
     alpha), the change only where MSFS releases at all; the marks the clamp's way passes on. Without the bit (or with
     the view's alone) MSFS's weight, bit for bit. view: the developers' build, the change with the view's bit the
     alpha's alone."""
@@ -199,6 +201,7 @@ def check_hold(crc: str, stock: str, patched: str, rng, view: bool = False) -> l
     kind = rng.integers(0, 4, N)
     frac = [p.astype(np.float64) - np.floor(p) for p in pos]
     per = []
+    counted_empty = [0]  # (taps counted only through empty, touched texels: the case is exercised)
     for t in taps["taps"]:
         if t["values"][3] is None:
             return [f"{crc}: tap {t['offset']}'s alpha isn't extracted"]
@@ -219,8 +222,10 @@ def check_hold(crc: str, stock: str, patched: str, rng, view: bool = False) -> l
         f = f.astype(np.float64)
         on_hist = np.all([(u >= 0) & (u < 1) for u in tuv32], axis=0)
         ga, gg = (history_gather(*tuv32, None, ch).astype(np.float64) for ch in (3, 1))
-        marked = np.any(ga.astype(np.float16).view(np.uint16) & P.FILL_MARK_COPY, axis=1)
-        counted = on_hist & ~marked
+        gbits = ga.astype(np.float16).view(np.uint16)
+        empty = (gbits & 0xFFFC) < np.float16(P.FILL_EMPTY_ALPHA).view(np.uint16)
+        counted = on_hist & np.all(((gbits & P.FILL_MARK_COPY) == 0) | empty, axis=1)
+        counted_empty[0] += int(np.sum(on_hist & np.all(empty, axis=1) & np.any(gbits & P.FILL_MARK_COPY, axis=1)))
         ex = [np.maximum(np.maximum(x - g.max(1), g.min(1) - x), 0.0) for x, g in ((f[:, 3], ga), (f[:, 1], gg))]
         per.append((ex, np.maximum(f[:, 1], gg.max(1)), counted))
     bright = np.maximum(np.max([p[1] for p in per], axis=0), 1e-6)
@@ -258,8 +263,10 @@ def check_hold(crc: str, stock: str, patched: str, rng, view: bool = False) -> l
         if bad:
             failures.append(f"{crc} marks passed on{' (view)' if view else ''}, flags {bits_on:#x}: {bad} of {N} wrong")
     held = np.mean((w0 > 0) & (c[False] > 0) & ~young)
+    if not counted_empty[0]:
+        failures.append(f"{crc}: no tap counted through empty, touched texels (the case isn't exercised)")
     print(f"{crc}: the soft release{' (view build)' if view else ''} (changed taps hold it in {held:.0%} of the "
-          f"lanes): {'ok' if not failures else 'FAIL'}")
+          f"lanes; {counted_empty[0]} taps on empty, touched texels): {'ok' if not failures else 'FAIL'}")
     return failures
 
 

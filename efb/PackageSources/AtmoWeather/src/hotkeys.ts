@@ -32,10 +32,10 @@ export const HOTKEY_ACTIONS: HotkeyAction[] = [
     tip: "The whole mod on or off, as the switch at the top: the sim's own shaders, to compare.",
   },
   {
-    name: "cloudFog", label: "In-cloud fog on/off", default: "",
-    tip: "Switches the fog inside clouds (Visibility inside clouds, in the Clouds tab) off for now, and on "
-      + "again: for when it shows just below a cloud. Your setting stays as it is, and the fog is on again "
-      + "at the next start. No key until you choose one.",
+    name: "cloudFog", label: "Cloud density on/off", default: "",
+    tip: "Switches Cloud density (in the Clouds tab) to the sim's clouds for now, and on again: for when a "
+      + "cloud near you looks wrong. Your setting stays as it is, and it's on again at the next start. No key "
+      + "until you choose one.",
   },
   {
     name: "pause", label: "Pause on/off", default: "", developer: true,

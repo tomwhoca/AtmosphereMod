@@ -2,6 +2,11 @@
 around the camera that the cloud renderer's march fills with probe turns of its own loop and reads for the fog's
 fade.
 
+Since 13 Dec the field is out of the cloud renderer (one density at every distance: the near-camera edges it gave
+thinned clouds as the camera came near): per variant this checks that the patched shader has no probe turns and no
+reader; the model and the add-on's side (its bit also marks the 24 MB buffer for the lamps' cache) as before. The
+checks of the field itself (check_loop, check_reader, check_probe, check_fill_and_read) stay for when it returns.
+
     python tools/test_fog_field.py                 # every ch_volumetric_clouds_render variant, then the model
     python tools/test_fog_field.py 0xda73240c ...  # some variants
     python tools/test_fog_field.py model           # the scheme alone, in numpy
@@ -224,7 +229,7 @@ def names_of(patched: str) -> dict:
     ir = P.Ir(patched)
     return {"pos": pos[:3], "dist": pos[3], "origin": origin, "reach": reach, "ext": ext, "tid": tid,
             "store": (store[1], store[2], store[3], store[4]), "scales": [s for _, s in P.find_screen_uv(ir)],
-            "pitch": P.screen_pitch(ir)}
+            "pitch": P.screen_pitch(ir), "sigma": one(r"^\s+%mod\.op\.r = fmul fast float (\S+), ", "sim's extinction")[1]}
 
 
 def flags_cb(flags: int, frame: int = 0) -> np.ndarray:
@@ -233,9 +238,9 @@ def flags_cb(flags: int, frame: int = 0) -> np.ndarray:
     return cb
 
 
-def cloud_cb(c33: float = 40.0, c0: float = 1.0) -> np.ndarray:
+def cloud_cb(c16: float = 1.0, c0: float = 1.0) -> np.ndarray:
     cc = [0.0] * (P.CLOUD_TUNABLES_SIZE // 4)
-    cc[0], cc[33] = c0, c33
+    cc[0], cc[16] = c0, c16  # (C16's slot: the clouds' density, 1 = real)
     return P.cloud_cbuffer(cc)
 
 
@@ -271,7 +276,7 @@ def check_reader(patched, nm, rng, failures):
                                     rng.uniform(-40, 40, (64, 3))])).astype(F)
     w = np.where(rng.random(N) < 0.3, 0.0, rng.uniform(0.01, 1, N)).astype(F)
     v = np.where(rng.random(N) < 0.2, 0.0, rng.uniform(1e-4, 0.3, N)).astype(F)
-    seeds = {**{nm["pos"][k]: pos[:, k] for k in range(3)}, "%mod.nf.w": w, "%mod.nf.v": v,
+    seeds = {**{nm["pos"][k]: pos[:, k] for k in range(3)}, "%mod.nf.w": w, nm["sigma"]: v,
              "%mod.ns.sp": np.full(N, REAL, F), "%mod.nf.gs": np.full(N, 0.25, F),
              "%mod.nf.cp": np.full(N, 0.75, F)}
     ev = evaluator(patched, nm, seeds, buffer=words)
@@ -322,8 +327,8 @@ def check_reader(patched, nm, rng, failures):
     if np.asarray(probe("%mod.ff.c"), bool).any() or not np.asarray(probe("%mod.fg.probe"), bool).all():
         failures.append("reader: runs in a probe turn")
     for what, flags, cloud in (("no bit", 64, None), ("buffer not bound", P.FOG_FIELD_BIT, None),
-                               ("the fog off", ON, cloud_cb(c33=0.0)), ("C0 = 0", ON, cloud_cb(c0=0.0)),
-                               ("the earlier fog", ON | P.NEAR_FOG_OLD_BIT, None)):
+                               ("the density off", ON, cloud_cb(c16=0.0)), ("C0 = 0", ON, cloud_cb(c0=0.0)),
+                               ("the earlier fog", ON | (1 << 11), None)):
         start = np.asarray(evaluator(patched, nm, seeds, flags=flags, buffer=words, cloud=cloud)("%mod.fg.si"), F)
         off = evaluator(patched, nm, {**seeds, "%mod.ns.sp": start}, flags=flags, buffer=words, cloud=cloud)
         if np.asarray(off("%mod.fg.on"), bool).any() or np.asarray(off("%mod.fg.probe"), bool).any() \
@@ -621,7 +626,7 @@ def check_fill_and_read(patched, nm, rng, failures):
         failures.append(f"fill: a cube's bytes aren't its 8 points' m, off by {late}")
     pos = (ORIGIN + rng.uniform(-1, 1, (N, 3)) * (P.FOG_FIELD_NEAR // 2 - 2) * H).astype(F)
     ev = evaluator(patched, nm, {**{nm["pos"][k]: pos[:, k] for k in range(3)}, "%mod.nf.w": np.ones(N, F),
-                                 "%mod.nf.v": np.ones(N, F), "%mod.ns.sp": np.full(N, REAL, F)}, buffer=words)
+                                 nm["sigma"]: np.ones(N, F), "%mod.ns.sp": np.full(N, REAL, F)}, buffer=words)
     got = np.asarray(ev("%mod.ff.F"), np.float64)
     want, _ = read_field(words, pos)
     err = float(np.abs(got - want).max())
@@ -636,7 +641,23 @@ def check_fill_and_read(patched, nm, rng, failures):
         failures.append(f"read: the deck's fade within a radius of its top, mean {got[mid].mean():.2f}")
 
 
+# the field's own names in the patched shader (the reader, its probes, the reach's box)
+FIELD_NAMES = ("%mod.ff.", "%mod.ffr.", "%mod.fg.on", "%mod.fg.probe", "%mod.fg.real", "%mod.fgi.", "%mod.fgs.",
+               "%mod.fgw.", "%mod.fb.", "%mod.fbo.")
+
+
 def check(crc: str, stock: str, full: bool) -> list[str]:
+    """Since 13 Dec: the field out of the cloud renderer, nothing of it in the patched shader."""
+    patched, summary = P.patch_clouds(stock)
+    failures = []
+    if "fog field: " in summary:
+        failures.append("a fog field in the patch's summary")
+    failures += [f"{name} in the patched shader" for name in FIELD_NAMES if name in patched]
+    return failures
+
+
+def check_field(crc: str, stock: str, full: bool) -> list[str]:
+    """The field itself, in a shader patched with it (not since 13 Dec)."""
     patched, summary = P.patch_clouds(stock)
     failures = []
     if "fog field: " not in summary:

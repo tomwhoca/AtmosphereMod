@@ -294,16 +294,28 @@ export const TABS: TabSpec[] = [
   {
     name: "Shape",
     settings: [
-      plain("C16", "Solid clouds",
-            "Real clouds are dense: a cumulus is opaque, its base is a solid grey floor, and an overcast hides "
-            + "the sun completely. The sim's clouds are far thinner, so their bases and edges are see-through and "
-            + "the sun glows through an overcast.\nSets how dense clouds get, measured at a cumulus core: 1 matches "
-            + "the sim's core, higher is denser. Together with Cloud bases it fills in the thin bases and edges. "
-            + "Only what you see changes, not the light, so clouds become more solid without turning darker.",
-            0, 4, 0.25, 2, { needs: "C0", format: (d) => (d <= 0 ? "the sim's" : d.toFixed(2)) }),
+      {
+        ...percent("C47", "Cloud density",
+                   "Real clouds are dense: a cumulus is opaque, its base is a solid grey floor, an overcast hides "
+                   + "the sun, and inside a cloud you see 20–150 m. How dense depends on its water, which grows with "
+                   + "height above the base, is more in layered clouds than in cumulus, and more on a warm day than "
+                   + "on a cold one. The sim's clouds are far thinner: their bases and edges are see-through, and "
+                   + "inside them you see hundreds of metres.\nDeep inside, every cloud gets the density its water "
+                   + "would give it. This sets how much of its outside stays as thin as the sim draws it. At 100 % "
+                   + "clouds are real right to their edges. Lower values leave a thicker outer layer at the sim's "
+                   + "density: clouds look softer and small ones stay see-through, while a large cloud is still "
+                   + "dense inside, so your wings fade into it. At 0 % clouds look close to the sim's from outside, "
+                   + "and only the middle of a large one is dense. Above 100 % they are denser than real. A cloud "
+                   + "is the same whether you see it from afar or fly through it. Only what you see changes, not "
+                   + "the light, so clouds become more solid without turning darker. Ice clouds keep the sim's "
+                   + "look. It starts at the reported cloud base, because the sim's low decks can begin well below "
+                   + "it. A hotkey can switch it off for a while (Keys page).",
+                   1, { max: 300, step: 10, needs: "C0" }),
+        format: (d) => (Math.round(d) === 100 ? "real" : `${Math.round(d)} %`),
+      },
       {
         kind: "slider", key: "C17", label: "Cloud bases: soft to solid", min: 0, max: 1, step: 0.05,
-        needs: "C16",
+        needs: "C0",
         tip: "A real cloud is dense from its base up, so from below it shows a solid underside. In the sim, "
           + "density builds up over 3 km above the base, which leaves bases and thin decks nearly "
           + "transparent.\n“Real” makes clouds solid from the base up; toward “the sim's” they keep the slow "
@@ -314,16 +326,17 @@ export const TABS: TabSpec[] = [
       },
       plain("C45", "Soft cloud edges",
             "A real cloud doesn't end in a hard wall: it thins out over its outer metres, so its rim looks "
-            + "soft.\nSets how deep into a cloud Solid clouds take to reach their full density. Lower values make "
-            + "edges harder, and they can look grainy; off makes clouds solid right to the edge. Higher values soften "
+            + "soft.\nSets over what depth a cloud goes from the sim's density to its full one, near your "
+            + "aircraft and far away alike: from its edge at 100 % Cloud density, from further in below that. Lower "
+            + "values make edges harder, and they can look grainy; off makes the change abrupt. Higher values soften "
             + "the rims and cost a little more performance.",
-            0, 500, 25, 0, { needs: "C16", format: (d) => (d <= 0 ? "off" : `${Math.round(d)} m`) }),
+            0, 500, 25, 0, { needs: "C0", format: (d) => (d <= 0 ? "off" : `${Math.round(d)} m`) }),
       plain("C19", "High-cloud thickness",
             "High clouds are made of ice crystals, so cirrus and thin sheets stay delicate and translucent, with "
             + "soft edges.\nToward 6,000 m the mod lets clouds return to the sim's translucent look, and this sets "
             + "how visible they are there. Higher values show more cirrus, but thick icy layers at cruise altitude "
             + "turn more fog-like.",
-            0.5, 3, 0.1, 1, { format: (d) => `×${d.toFixed(1)}`, needs: "C16" }),
+            0.5, 3, 0.1, 1, { format: (d) => `×${d.toFixed(1)}`, needs: "C0" }),
       percent("C28", "Smooth cloud bases",
               "Cumulus have flat bases, where rising air reaches the height at which its moisture condenses, while "
               + "their tops keep billowing.\nFades the sim's round puffs out toward each cloud's base, so the "
@@ -345,33 +358,17 @@ export const TABS: TabSpec[] = [
       },
       percent("C23", "Cloud types",
               "Clouds come in kinds: dense, crisp cumulus heaps; lumpy stratocumulus decks; flat, grey stratus; "
-              + "mid-level altocumulus patches; and veil-like altostratus. Each looks different up close.\nLets the "
-              + "mod tell them apart by height, depth and cover, and draw each its own way: cumulus dense and crisp, "
-              + "the others thinner and softer. 0 % draws every cloud like cumulus. Live weather only.",
+              + "mid-level altocumulus patches; and veil-like altostratus. Each looks different up close, and "
+              + "layered clouds keep more of their water than cumulus, which mix with the dry air around them.\nLets "
+              + "the mod tell them apart by height, depth and cover, and draw each its own way: cumulus crisp, the "
+              + "others softer, each as dense as its water makes it. 0 % draws every cloud like cumulus. Live weather "
+              + "only.",
               1, { needs: "C0" }),
-      percent("C24", "Stratocumulus thickness",
-              "Stratocumulus are the lumpy grey-and-white low decks of a typical overcast day, with patches of blue "
-              + "between their rolls.\nHow solid they look, as a share of Solid clouds.", 1, { needs: "C23" }),
-      percent("C25", "Stratus thickness",
-              "Stratus is a flat, featureless grey layer close to the ground, like lifted fog.\nHow solid it looks, "
-              + "as a share of Solid clouds.", 1, { needs: "C23" }),
-      percent("C26", "Altocumulus thickness",
-              "Altocumulus are small white puffs and rolls at mid level, often in rows or patches.\nHow solid they "
-              + "look, as a share of Solid clouds.", 1, { needs: "C23" }),
-      percent("C27", "Altostratus thickness",
-              "Altostratus is a grey veil at mid level, through which the sun shows as if through frosted "
-              + "glass.\nHow solid it looks, as a share of Solid clouds.", 1, { needs: "C23" }),
-      plain("C33", "Visibility inside clouds",
-            "Inside a real cloud you can barely see your wingtips: visibility drops to 20–150 m. The sim's clouds "
-            + "are so thin inside that you still see hundreds of metres.\nSets the visibility inside clouds, around "
-            + "your aircraft only, so clouds seen from outside keep their look. Ice clouds stay thin. It starts at "
-            + "the reported cloud base, because the sim's low decks can begin well below it. A hotkey can switch it "
-            + "off for a while (Keys page).",
-            0, 200, 10, 0, { needs: "C0", format: (d) => (d <= 0 ? "the sim's" : `${Math.round(d)} m`) }),
       percent("C34", "Structure inside clouds",
               "A real cloud is never an even grey inside: you fly through denser and thinner patches, brighter "
-              + "where more sunlight gets through.\nSets how strong these patches are; 0 % is an even fog.",
-              1, { needs: "C33" }),
+              + "where more sunlight gets through.\nSets how strong these patches are, near your aircraft; 0 % is "
+              + "even.",
+              1, { needs: "C0" }),
     ],
   },
   {

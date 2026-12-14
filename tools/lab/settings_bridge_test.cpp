@@ -261,10 +261,11 @@ void presets_checks()
     const std::filesystem::path fancy = downloads / u8"Tom’s clouds – v2.ini";
     write(fancy, shared);
     check(p::import(presets, fancy, known, error) == "Tom s clouds v2" &&
-              read(presets / "Tom s clouds v2.ini") == shared.substr(3),
-          "import: named after the file (what a name can't have as spaces), the byte-order mark dropped");
+              read(presets / "Tom s clouds v2.ini") == shared.substr(3) + "C47 = 1\r\n",
+          "import: named after the file (what a name can't have as spaces), the byte-order mark dropped; Cloud density "
+          "for its Solid clouds");
     check(p::import(presets, fancy, known, error) == "Tom s clouds v2 (2)" &&
-              read(presets / "Tom s clouds v2.ini") == shared.substr(3),
+              read(presets / "Tom s clouds v2.ini") == shared.substr(3) + "C47 = 1\r\n",
           "import: the same again: (2), the first kept");
     write(downloads / "default.ini", shared);
     check(p::import(presets, downloads / "default.ini", known, error) == "default (2)" &&
@@ -387,8 +388,56 @@ void presets_checks()
 }
 } // namespace
 
+// Cloud density for settings from before it (settings_bridge.h cloud_density_from, presets::carry_over): Solid clouds
+// at the sim's -> 0, else the default; once, and only where Cloud density is missing.
+void carry_over_checks()
+{
+    namespace p = settings::presets;
+    const auto dir = std::filesystem::temp_directory_path() / "atmo_carry_test";
+    std::filesystem::remove_all(dir);
+    const auto presets = dir / "presets";
+    std::filesystem::create_directories(presets);
+    const auto known = [](char prefix, unsigned index) {
+        return (prefix == 'T' && index < 17) || (prefix == 'R' && index < 14) || (prefix == 'C' && index < 48);
+    };
+    std::string error;
+    check(settings::cloud_density_from(0.0f) == 0.0f && settings::cloud_density_from(0.5f) == 1.0f &&
+              settings::cloud_density_from(4.0f) == 1.0f && settings::cloud_density_from(-1.0f) == 0.0f,
+          "carry over: Solid clouds at the sim's -> 0, else the default");
+    const auto tunables = dir / "tunables.ini";
+    write(tunables, "; mine\r\nT3 = 6\r\nC16 = 0 ; the sim's\r\nC33 = 60\r\n");
+    check(p::carry_over(tunables) && value_of(read(tunables), 'C', 47) == 0.0f &&
+              read(tunables).find("; mine\r\nT3 = 6\r\nC16 = 0 ; the sim's\r\nC33 = 60\r\n") == 0,
+          "carry over: the sim's Solid clouds -> Cloud density 0, the file's lines kept");
+    const std::string once = read(tunables);
+    check(!p::carry_over(tunables) && read(tunables) == once, "carry over: once (a file with Cloud density is left alone)");
+    write(presets / "Default.ini", "T3 = 4\nC16 = 0.5\nC47 = 1\n");
+    write(presets / "Dense.ini", "T3 = 5\nC16 = 2\n");
+    write(presets / "Sim.ini", "T3 = 5\nC16 = 0\n");
+    write(presets / "Set.ini", "C16 = 0\nC47 = 0.4\n");
+    write(presets / "Haze only.ini", "T3 = 5\n");
+    check(p::carry_over_all(presets) == 2 && value_of(read(presets / "Dense.ini"), 'C', 47) == 1.0f &&
+              value_of(read(presets / "Sim.ini"), 'C', 47) == 0.0f && value_of(read(presets / "Set.ini"), 'C', 47) == 0.4f &&
+              read(presets / "Haze only.ini") == "T3 = 5\n" && read(presets / "Default.ini") == "T3 = 4\nC16 = 0.5\nC47 = 1\n",
+          "carry over: the presets that have Solid clouds alone; one without either stays as it is");
+    check(p::carry_over_all(presets) == 0, "carry over: the presets once");
+    const std::string sim = p::add_shared(presets, "Old sim", { { 'T', 3, 9.0f }, { 'C', 16, 0.0f } }, tunables, known, error);
+    const std::string dense = p::add_shared(presets, "Old dense", { { 'C', 16, 3.0f } }, tunables, known, error);
+    const std::string fresh = p::add_shared(presets, "New", { { 'C', 16, 0.0f }, { 'C', 47, 0.6f } }, tunables, known, error);
+    check(value_of(read(presets / "Old sim.ini"), 'C', 47) == 0.0f && value_of(read(presets / "Old dense.ini"), 'C', 47) == 1.0f &&
+              value_of(read(presets / "New.ini"), 'C', 47) == 0.6f,
+          "carry over: a shared preset from before Cloud density by its Solid clouds, not Default's; a new one keeps its own");
+    const auto file = dir / "Friend.ini";
+    write(file, "T3 = 2\nC16 = 0\n");
+    const std::string name = p::import(presets, file, known, error);
+    check(name == "Friend" && value_of(read(presets / "Friend.ini"), 'C', 47) == 0.0f,
+          "carry over: an imported file from before Cloud density");
+    std::filesystem::remove_all(dir);
+}
+
 int main()
 {
+    carry_over_checks();
     // messages
     settings::on_message(R"({"set":{"T3":4.5,"C2":0.4,"C20":1e-1,"X9":3,"T99":1}})");
     settings::on_message(R"({"enabled":false})");

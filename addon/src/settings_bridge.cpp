@@ -407,6 +407,26 @@ Last remembered(const std::filesystem::path &dir)
 }
 } // namespace
 
+bool carry_over(const std::filesystem::path &file)
+{
+    std::string text;
+    if (!read_file(file, text))
+        return false;
+    const Values values = values_of(text, [](char, unsigned) { return true; });
+    const auto old = values.find({ 'C', kSolidCloudsIndex });
+    if (old == values.end() || values.count({ 'C', kCloudDensityIndex }))
+        return false;
+    return settings::save(file, { { 'C', kCloudDensityIndex, cloud_density_from(old->second) } });
+}
+
+size_t carry_over_all(const std::filesystem::path &dir)
+{
+    size_t wrote = 0;
+    for (const std::string &name : list(dir))
+        wrote += carry_over(file_of(dir, name));
+    return wrote;
+}
+
 std::string valid_name(const std::string &raw)
 {
     const size_t first = raw.find_first_not_of(' '), last = raw.find_last_not_of(' ');
@@ -696,6 +716,7 @@ std::string import(const std::filesystem::path &dir, const std::filesystem::path
         error = "Couldn't write the preset \"" + name + "\"";
         return "";
     }
+    carry_over(file_of(dir, name));  // (a file from before Cloud density)
     return name;
 }
 
@@ -736,6 +757,15 @@ std::string add_shared(const std::filesystem::path &dir, const std::string &raw,
         error = "That preset has no settings in it";
         return "";
     }
+    // (one shared from before Cloud density: else it would get Default's, whatever its Solid clouds)
+    const auto value_of = [&](unsigned index) -> const Change * {
+        for (const Change &c : look)
+            if (c.prefix == 'C' && c.index == index)
+                return &c;
+        return nullptr;
+    };
+    if (const Change *old = value_of(kSolidCloudsIndex); old && !value_of(kCloudDensityIndex))
+        look.push_back({ 'C', kCloudDensityIndex, cloud_density_from(old->value) });
     std::string text, mine;
     if (!read_file(file_of(dir, kDefault), text) && !read_file(tunables, text))
     {

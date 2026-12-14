@@ -290,7 +290,7 @@ const SPECS = TABS.reduce<{ key: string; label: string; text: (raw: number) => s
 }, []);
 
 /** What a preset changes from the mod's shipping defaults, in the settings' own words and units: one line each
- * ("Solid clouds: 1.50"), in the app's order, and how many it changes that the app doesn't show. */
+ * ("Cloud density: 150 %"), in the app's order, and how many it changes that the app doesn't show. */
 export function changesFromDefault(values: Record<string, number>): { lines: string[]; hidden: number } {
   const differs = (key: string) => values[key] !== undefined && DEFAULTS[key] !== undefined
     && Math.abs(values[key] - DEFAULTS[key]) > 1e-6;
@@ -301,7 +301,7 @@ export function changesFromDefault(values: Record<string, number>): { lines: str
 }
 
 /** What adding and loading a shared preset would change in the settings as they are (`now`), in the settings' own
- * words and units: one line each ("Solid clouds: 1.50 (now 0.80)"), in the app's order, and how many it changes that
+ * words and units: one line each ("Cloud density: 150 % (now 80 %)"), in the app's order, and how many it changes that
  * the app doesn't show. Settings it lacks count at the mod's defaults (adding it fills them so); ones this version
  * doesn't know are left out. `was` names what it's compared with ("now"; "default" before the add-on has answered). */
 export function changesFromCurrent(values: Record<string, number>, now: (key: string) => number, was = "now")

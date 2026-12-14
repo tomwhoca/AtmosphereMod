@@ -301,6 +301,16 @@ constexpr uint32_t kCloudFillViewBit = 1u << 15;  // graphics DebugCapture (CLOU
 std::atomic<uint32_t> g_cloud_fill{kCloudFillBit};
 constexpr unsigned kCloudFillKey = 46;            // C46
 std::atomic<float> g_cloud_fill_setting{1.0f};    // C46 as set (the app's switch "Fix pixelated clouds issue")
+// The clouds' density (notes/cloud-density.md): C47, the app's "Cloud density", 1 = real clouds, up to
+// kCloudDensityMax; below 1 each cloud's outer shell at the sim's density, the thickest at 0 (patch_dxil.py
+// RIM_SHELL_MAX), real inside it. It reaches the shaders in C16's slot (until 12 Dec Solid clouds), at least
+// kCloudDensityLeast: the shaders take <= 0 as off, the sim's clouds, which only the hotkey gives (since 14 Dec; the
+// setting's 0 was off until then); the day's temperature factor (weather::cloud_water_factor) in C33's (until 12 Dec
+// Visibility inside clouds); tunables.ini's C16 and C33 go no further.
+constexpr unsigned kCloudDensityKey = 47;         // C47
+constexpr float kCloudDensityMax = 3.0f;          // (patch_dxil.py DENSITY_MAX)
+constexpr float kCloudDensityLeast = 1.0e-4f;     // (a shell of RIM_SHELL_MAX (1 - 1e-4): the thickest)
+std::atomic<float> g_cloud_density{1.0f};
 // The tracer and the airframe in their light (patch_dxil.py LAMP_SHADOW_*, shaders/src/lamp_shadows.hlsl): right after
 // ch_deferred_shadows, with MSFS's TLAS bound there, the add-on dispatches its own compute shader on the same root
 // signature, one group per lamp; it picks the lamps, probes the airframe about each and writes each lamp's shadow map
@@ -534,8 +544,8 @@ static_assert(cloud_constants::kTunables + cloud_constants::kCount <= kSolidEdge
 // The shadow maps' tracer (lamp_shadows.cso, or lamp_shadows_space<n>.cso for another register space), read at init
 // and on reload; a pipeline of it per ch_deferred_shadows pipeline (TrackedPipeline::lamp_shadows).
 std::vector<uint8_t> g_lamp_shadow_code;  // guarded by g_mutex
-// The in-cloud fog as it was before 24 Nov (switched on over 25-75 m inside a cloud), for comparison: C40 > 0
-// (developers; compute DebugCapture bit 11, patch_dxil.py NEAR_FOG_OLD_BIT).
+// C40 > 0 (developers): compute DebugCapture bit 11. No shader reads it since 14 Dec (until 13 Dec the in-cloud fog
+// as it was before 24 Nov, for comparison; then, for a day, a probe of MSFS's depth into a cloud).
 constexpr uint32_t kNearFogOldBit = 1u << 11;
 std::atomic<bool> g_old_fog{false};
 // C40 < 0 (developers): the in-cloud fog without its field (as on 24 Nov), to compare and to measure.
@@ -665,8 +675,8 @@ recorder::Recorder g_recorder;
 std::atomic<uint64_t> g_rendered_frames{0};
 hotkeys::GlassFix g_glass_fix;
 std::vector<hotkeys::Other> g_other_hotkeys;  // Glass Cockpit DLSS Fix's, while it's loaded
-// The in-cloud fog off for now (its hotkey, or the app): C33 reaches the shaders as 0 (off). Not saved: on at
-// every start.
+// The clouds' density off for now (its hotkey, or the app): C16's slot reaches the shaders as 0 (the sim's clouds).
+// Not saved: on at every start.
 std::atomic<bool> g_cloud_fog_off{false};
 constexpr float kFallbackFreezingLevel = 3000.0f;  // m, R4 = 0 before the first METAR
 // Ozone for the fitted sky colours (T8): T14 (tunables.ini only; the shaders
@@ -1049,12 +1059,13 @@ fs::path hotkeys_path()
 }
 
 // The tunables presets keep: T0..T16 (T14..T16 the add-on's own), R0..R13, C0..C37 (C36, C37 its own), C45 (soft
-// cloud edges) and C46 (the clouds' fill-in, the app's switch). Not C39 (Aircraft lights in cloud): it needs
-// Raytraced Shadows, so a preset shared or loaded on another PC mustn't switch it.
+// cloud edges), C46 (the clouds' fill-in, the app's switch) and C47 (the clouds' density). Not C39 (Aircraft lights
+// in cloud): it needs Raytraced Shadows, so a preset shared or loaded on another PC mustn't switch it.
 bool known_tunable(char prefix, unsigned index)
 {
     return (prefix == 'T' && index < kTunableCount + 3) || (prefix == 'R' && index < kTunableCount) ||
-           (prefix == 'C' && (index < kCloudTunableCount + 2 || index == kSolidEdgeKey || index == kCloudFillKey));
+           (prefix == 'C' && (index < kCloudTunableCount + 2 || index == kSolidEdgeKey || index == kCloudFillKey ||
+                              index == kCloudDensityKey));
 }
 
 // tunables.ini: lines of "<prefix><index> = <value>", T for the atmosphere,
@@ -1516,6 +1527,8 @@ void reload(device *dev)
     g_cloud_ambient.store(std::clamp(load_tunable('C', 43, 1.0f), 0.0f, 4.0f), std::memory_order_relaxed);  // (sky light)
     g_solid_edge.store(std::clamp(load_tunable('C', 45, 150.0f), 0.0f, 4000.0f), std::memory_order_relaxed);  // (edges)
     g_cloud_fill_setting.store(load_tunable('C', 46, 1.0f), std::memory_order_relaxed);  // (the fill-in)
+    g_cloud_density.store(std::clamp(load_tunable('C', kCloudDensityKey, 1.0f), 0.0f, kCloudDensityMax),
+                          std::memory_order_relaxed);  // (the clouds' density)
     g_cloud_fill.store(cloud_fill_bits(load_tunable('C', 46, 1.0f), load_tunable('C', 0, 1.0f)),
                        std::memory_order_relaxed);
     g_old_fog.store(load_tunable('C', 40, 0.0f) > 0.0f, std::memory_order_relaxed);     // (the earlier in-cloud fog)
@@ -1956,7 +1969,7 @@ void push_mod_args(command_list *cmd_list, const TrackedPipeline &info, const st
         p.debug_capture |= kLampsOnBit;
     if (g_cloud_tops.load(std::memory_order_relaxed) > 0)
         p.debug_capture |= 1u << 15;  // gentle tops
-    // bit 11: the earlier in-cloud fog (C40 > 0, developers' comparison)
+    // bit 11: C40 > 0 (developers; no shader reads it since 14 Dec)
     if (g_old_fog.load(std::memory_order_relaxed))
         p.debug_capture |= kNearFogOldBit;
     // bit 5: MSFS's TLAS is bound (t0 space50): ch_deferred_shadows traces the
@@ -2464,7 +2477,7 @@ void write_fog_field(std::ofstream &file, const uint8_t *data, const fs::path &d
     }
     if (written == 0)
     {
-        file << "The in-cloud fog's field: not written (the fog off, C33 <= 0, or no march this frame)\n";
+        file << "The in-cloud fog's field: not written (the clouds' density off, or no march this frame)\n";
         return;
     }
     const std::string id = std::to_string(g_capture_id);
@@ -4254,10 +4267,14 @@ void update_effective_tunables()
     // billows, tunables.ini only) wins.
     if (!(cloud[30] > 0.0f) && g_cloud_tops.load(std::memory_order_relaxed) == 2)
         cloud[30] = -1.0f;
-    // The in-cloud fog off for now (its hotkey): C33 <= 0 is the sim's visibility inside clouds (and C34's
-    // structure goes with it); tunables.ini keeps the setting.
-    if (g_cloud_fog_off.load(std::memory_order_relaxed))
-        cloud[33] = 0.0f;
+    // The clouds' density (C47) in C16's slot, at least kCloudDensityLeast (its 0: the softest shell); 0 (the sim's
+    // clouds, and C34's structure goes with it) while it's off for now (its hotkey; tunables.ini keeps the setting);
+    // the day's temperature factor in C33's, 0 (the shaders take 1) without a METAR.
+    cloud[16] = g_cloud_fog_off.load(std::memory_order_relaxed)
+                    ? 0.0f
+                    : std::max(g_cloud_density.load(std::memory_order_relaxed), kCloudDensityLeast);
+    const float water = weather::cloud_water_factor();
+    cloud[33] = std::isfinite(water) ? water : 0.0f;
 
     const std::unique_lock lock(g_mutex);
     g_effective_tunables = effective;
@@ -4325,8 +4342,8 @@ void save_hotkeys(const std::string &why)
 void set_cloud_fog_off(bool off, const std::string &by)
 {
     if (g_cloud_fog_off.exchange(off) != off)
-        event(reshade::log::level::info, std::string("in-cloud fog ") + (off ? "off for now" : "on again") + " (" +
-              by + ")");
+        event(reshade::log::level::info, std::string("clouds' density ") + (off ? "the sim's for now" : "on again") +
+              " (" + by + ")");
 }
 
 // Glass Cockpit DLSS Fix's hotkeys while it's loaded (hotkeys.h), from what its log gained since the last
@@ -4401,8 +4418,8 @@ std::string settings_state(bool pending)
     missing += "}";
     std::array<float, kTunableCount> ini, effective;
     // (+ C36, the plane-cloud light, for its slider; C39, the aircraft lights' switch; C45, soft edges, for the app's
-    // reset; C46, the fill-in's switch; null between: not the app's)
-    std::array<float, kCloudFillKey + 1> cloud;
+    // reset; C46, the fill-in's switch; C47, the clouds' density; null between: not the app's)
+    std::array<float, kCloudDensityKey + 1> cloud;
     cloud.fill(std::numeric_limits<float>::quiet_NaN());
     float ozone_setting;
     {
@@ -4415,6 +4432,7 @@ std::string settings_state(bool pending)
     cloud[kCloudTunableCount] = g_cloud_plane_light.load(std::memory_order_relaxed);
     cloud[kSolidEdgeKey] = g_solid_edge.load(std::memory_order_relaxed);
     cloud[kCloudFillKey] = g_cloud_fill_setting.load(std::memory_order_relaxed);
+    cloud[kCloudDensityKey] = g_cloud_density.load(std::memory_order_relaxed);
     cloud[kOwnLightsKey] = g_own_lights_setting.load(std::memory_order_relaxed);
     // (MSFS builds its ray-tracing scene: Raytraced Shadows on; the aircraft lights' switch needs it)
     const bool ray_tracing = g_tlas_va.load(std::memory_order_relaxed) != 0 &&
@@ -4637,6 +4655,8 @@ std::vector<settings::Change> apply_changes(const std::vector<settings::Change> 
             g_solid_edge.store(std::clamp(c.value, 0.0f, 4000.0f), std::memory_order_relaxed);
         else if (c.prefix == 'C' && c.index == kCloudFillKey)  // (the clouds' fill-in, Fix pixelated clouds issue)
             g_cloud_fill_setting.store(c.value, std::memory_order_relaxed);
+        else if (c.prefix == 'C' && c.index == kCloudDensityKey)  // (Cloud density)
+            g_cloud_density.store(std::clamp(c.value, 0.0f, kCloudDensityMax), std::memory_order_relaxed);
         else if (c.prefix == 'C' && c.index == kOwnLightsKey)  // (Aircraft lights in cloud)
             g_own_lights_setting.store(c.value, std::memory_order_relaxed);
         else
@@ -5135,6 +5155,16 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
                                          "holds in any pause, and a capture at the first replaced dispatch");
     if (g_mod_space != 50)
         event(reshade::log::level::info, "root parameters in register space " + std::to_string(g_mod_space) + " (installed with --renodx)");
+    // Settings and presets from before Cloud density (settings_bridge.h cloud_density_from), before anything reads them
+    {
+        const bool mine = settings::presets::carry_over(tunables_path());
+        const size_t presets = settings::presets::carry_over_all(presets_dir());
+        if (mine || presets)
+            event(reshade::log::level::info, std::string("Cloud density carried over from Solid clouds (0 where it was "
+                                                         "the sim's, else the default): ") +
+                  (mine ? "the settings" : "") + (mine && presets ? " and " : "") +
+                  (presets ? std::to_string(presets) + " preset(s)" : ""));
+    }
     load_names();
     g_replacements = load_replacements(g_lazy_replacements);
     g_set_files = load_set_files();
@@ -5158,6 +5188,8 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
     g_cloud_ambient.store(std::clamp(load_tunable('C', 43, 1.0f), 0.0f, 4.0f), std::memory_order_relaxed);  // (sky light)
     g_solid_edge.store(std::clamp(load_tunable('C', 45, 150.0f), 0.0f, 4000.0f), std::memory_order_relaxed);  // (edges)
     g_cloud_fill_setting.store(load_tunable('C', 46, 1.0f), std::memory_order_relaxed);  // (the fill-in)
+    g_cloud_density.store(std::clamp(load_tunable('C', kCloudDensityKey, 1.0f), 0.0f, kCloudDensityMax),
+                          std::memory_order_relaxed);  // (the clouds' density)
     g_cloud_fill.store(cloud_fill_bits(load_tunable('C', 46, 1.0f), load_tunable('C', 0, 1.0f)),
                        std::memory_order_relaxed);
     g_old_fog.store(load_tunable('C', 40, 0.0f) > 0.0f, std::memory_order_relaxed);     // (the earlier in-cloud fog)

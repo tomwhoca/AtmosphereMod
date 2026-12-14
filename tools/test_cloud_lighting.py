@@ -22,13 +22,12 @@ interpreter and compares, for several settings:
   - every boundary ramp r, sharpened about one half: sat((r - 0.5) (1 + C0 C8) + 0.5), the view
     march's no steeper than max(160, step) / step;
   - the view march's cloud extinction (apply_cloud_optical), ramp * sigma' with
-    sigma' = lerp(C16 0.01 (sigma / 0.01)^C17, C19 sigma, sat((h - C18 + 3 km) / 3 km));
-    and the in-cloud fog around the camera (C33) on top of it, ramp sigma' + w max(f sigma_n - ramp sigma', 0),
-    f smoothstep over the depth into the cloud (NEAR_FOG_FADE_M), sigma_n = 3 / C33 (sigma / 0.01)^(1/3)
-    min(sigma / NEAR_FOG_KNEE, 1),
-    w = sat((t - 1.5) / 1.5) (1 - smoothstep(100, 300, t)) times the liquid share, t the sample's distance;
-    with NEAR_FOG_OLD_BIT the earlier fog, ramp sigma' + e c w max(sigma_n - sigma', 0) without the knee, e
-    smoothstep over the depth into the cloud (NEAR_FOG_DEPTH_M), c the share of a cloud's own extinction;
+    sigma' = lerp(S T K (sigma / 0.01)^C17, C19 sigma, sat((h - C18 + 3 km) / 3 km)) (S: C16's slot, the
+    density setting, at least 1: below, the outer shell of RIM_SHELL_MAX (1 - S) depth units at the sim's sigma, then
+    up to sigma' over C45 (solid edges); T: the temperature factor in C33's slot; K: P.CLOUD_DENSITY_K), at most OPTICAL_STEP_TAU
+    per step; one density at every distance, ramp (sigma + i l m (sigma' - sigma)), i = sat((t - 3) / 3) (the
+    cockpit the sim's own), l the floor's (above the reported cloud base only, at every distance), m the
+    structure (C34), t the sample's distance; the view ramp softened near the camera only with the density off;
   - the surface detail (apply_cloud_detail): every march's 1 km octave
     scaled by a = 1 - C28 (1 - smoothstep(D / C29)), D the height above the
     cloud base; and in the view march a finer octave + C30 a (n3 - 0.75), n3
@@ -91,7 +90,8 @@ SETS = [
     (1.0, 0.9, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.8, 0.5, 0.2, 0.0),
     (0.0, 0.9, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.8, 0.5, 0.2, 35.0),
     (1.0, 0.9, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 7.0, 3.5, 60.0),
-    # C16-C19: optical thickness (factor, profile exponent, ice altitude, ice factor)
+    # C16-C19: the density (the setting, profile exponent, ice altitude, ice factor; the temperature factor in C33's
+    # slot, 1 here)
     (1.0, 0.9, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.33, 0.0, 0.0),
     (1.0, 0.9, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 8000.0, 2.5),
     (1.0, 1.0, 0.5, 0.4, 0.4, 0.06, 0.5, 150, 1.0, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.5, 3000.0, 0.5),
@@ -115,33 +115,34 @@ SETS = [
 SOLID_EDGES = (150.0, 40.0, 0.0, -10.0)
 
 
-def near_set(c0=1.0, c16=0.0, c17=0.0, c18=0.0, c19=0.0, c33=40.0, c34=0.0):
+def near_set(c0=1.0, c16=1.0, c17=0.33, c18=0.0, c19=0.0, c33=0.0, c34=0.0):
     c = [0.0] * 35
     c[0], c[1], c[16], c[17], c[18], c[19], c[33], c[34] = c0, 0.9, c16, c17, c18, c19, c33, c34
     return tuple(c)
 
 
-# C33: the in-cloud fog around the camera, alone, over solid clouds, clamped, off;
-# C34: its structure, alone, over solid clouds, clamped, off, without the fog, with C0 = 0
-NEAR_SETS = [near_set(), near_set(c16=2.0, c17=0.33), near_set(c16=0.5, c17=0.33, c18=3000.0, c19=1.5, c33=60.0),
-             near_set(c0=0.5, c33=120.0), near_set(c33=5.0), near_set(c33=5000.0), near_set(c33=-1.0),
-             near_set(c0=0.0, c16=2.0, c17=0.33),
-             near_set(c34=0.5), near_set(c16=2.0, c17=0.33, c33=20.0, c34=1.0), near_set(c34=3.0),
-             near_set(c34=-1.0), near_set(c33=0.0, c34=1.0), near_set(c0=0.0, c34=1.0)]
-# ... with the in-cloud fog's floor (FOG_FLOOR) too: the plain fog, and with solid clouds and structure
+# the density near the camera (C16's slot the setting, C33's the temperature factor): real clouds, denser, thinner
+# on a cold day with ice, C0 = 0.5 on a warm day, the factor's clamps, the setting's, off, C0 = 0;
+# C34: its structure, alone, denser and warmer, MSFS's profile with the clamp, below 0, the density off, C0 = 0
+NEAR_SETS = [near_set(), near_set(c16=2.0), near_set(c16=0.5, c18=3000.0, c19=1.5, c33=0.7),
+             near_set(c0=0.5, c33=1.3), near_set(c33=0.1), near_set(c33=5.0), near_set(c16=-1.0),
+             near_set(c0=0.0, c16=2.0),
+             near_set(c34=0.5), near_set(c16=2.0, c33=1.2, c34=1.0), near_set(c17=0.0, c34=3.0),
+             near_set(c34=-1.0), near_set(c16=0.0, c34=1.0), near_set(c0=0.0, c34=1.0), near_set(c16=5.0)]
+# ... with the reported cloud base (FOG_FLOOR) too: the plain density, and denser with structure
 FLOOR_SETS = (0, 9)
 FLOOR_M = 2000.0
 LAYER_FLOOR_M = 3000.0  # (the generator's, with layer weather)
 
 
-def type_set(c0=1.0, c8=2.0, c16=4.0, c17=0.33, c18=0.0, strength=1.0, thick=(0.6, 0.5, 0.4, 0.3)):
+def type_set(c0=1.0, c8=2.0, c16=2.0, c17=0.33, c18=0.0, strength=1.0, thick=(0.6, 0.5, 0.4, 0.3)):
     c = [0.0] * 32
     c[0], c[1], c[8], c[16], c[17], c[18], c[19] = c0, 0.9, c8, c16, c17, c18, 1.5
     c[23], c[24:28] = strength, list(thick)
     return tuple(c)
 
 
-# C23-C27: cloud types (strength, the thicknesses of Sc, St, Ac, As), with the grid
+# C23: cloud types (strength), with the grid; C24-C27 (until 12 Dec the types' thicknesses) are left unread
 TYPE_SETS = [type_set(), type_set(strength=0.5), type_set(c8=0.0), type_set(c16=0.0), type_set(c0=0.5),
              type_set(thick=(1.5, -1.0, 0.0, 1.0)), type_set(c17=0.0, c8=8.0), type_set(c18=3000.0, strength=2.0)]
 TYPE_OFFSET = 64.0 / 512  # the header's 64 / N
@@ -164,11 +165,47 @@ def clamp(x, lo, hi):
     return min(max(x, lo), hi)
 
 
-def near_edge_weight(c0, dist):
-    """The view ramp's softening weight near the camera (P.NEAR_EDGE_M): C0 times 1 - smoothstep of the distance."""
+def density_k(c):
+    """The liquid density at a cumulus core's sigma (1/m): C16's slot (the setting, at least 1: below it sets the
+    shell) times the temperature factor (C33's slot, 1 if <= 0) times P.CLOUD_DENSITY_K."""
+    temp = clamp(c[33], *P.DENSITY_TEMP_RANGE) if len(c) > 33 and c[33] > 0 else 1.0
+    return max(clamp(c[16], 0.0, P.DENSITY_MAX), 1.0) * temp * P.CLOUD_DENSITY_K
+
+
+def shell_of(c):
+    """The outer shell at the sim's density (depth units): RIM_SHELL_MAX (1 - S), S the setting (C16's slot), 0 from 1."""
+    return P.RIM_SHELL_MAX * max(1.0 - clamp(c[16], 0.0, P.DENSITY_MAX), 0.0)
+
+
+def edge_weight(c, edge, depth, step):
+    """float64, the solid edges' weight: smoothstep of (depth - the shell) / max(C45, step), where C45 > 0 or there's
+    a shell; else 1."""
+    shell = shell_of(c)
+    width = edge if edge is not None and edge > 0 else 0.0
+    if width <= 0 and shell <= 0:
+        return np.ones(len(depth))
+    x = np.clip((np.asarray(depth, np.float64) - shell) / np.maximum(width, np.asarray(step, np.float64)), 0, 1)
+    return x * x * (3 - 2 * x)
+
+
+def density_mix(ramp, s64, base, t, fl=1.0, m=1.0):
+    """float64, the view march's extinction (one density at every distance), and its scale (for the error's
+    floor: the terms' float32 rounding): ramp (sigma + i fl m (base - sigma)), base the density as used (capped,
+    its edges), i = sat((t - 3) / 3) (the cockpit keeps the sim's own), fl the floor's, m the structure's."""
+    ramp = np.asarray(ramp, np.float64)
+    t = np.asarray(t, np.float64)
+    inner = np.clip((t - P.NEAR_FOG_INNER_M) / P.NEAR_FOG_INNER_M, 0, 1)
+    extra = inner * fl * m * (base - s64)
+    return ramp * (s64 + extra), np.abs(ramp) * (np.abs(s64) + np.abs(extra))
+
+
+def near_edge_weight(c, dist):
+    """The view ramp's softening weight near the camera (P.NEAR_EDGE_M): C0 times 1 - smoothstep of the distance,
+    with the clouds' density off only (C16's slot <= 0; with it on a cloud's edges are the same near and far)."""
+    c0 = clamp(c[0], 0.0, 1.0)
     a, b = P.NEAR_EDGE_M
     x = np.clip((np.asarray(dist, np.float64) - a) / (b - a), 0, 1)
-    return c0 * (1 - x * x * (3 - 2 * x))
+    return c0 * (1 - x * x * (3 - 2 * x)) * (0.0 if c[16] > 0 else 1.0)
 
 
 def near_edge_ramp(x, q, sharp, w):
@@ -557,7 +594,7 @@ def types_buffer(rng, magic=P.TYPES_MAGIC, noise_types=True, storms=True):
 
 
 def types_ref(c, grids, u, v, w):
-    """Per lane, float64: the thickness factor T, the base mix m, the view
+    """Per lane, float64: the density factor T (against cumulus's), the base mix m, the view
     ramp's sharpening, the puff factor (cloud types), the anvils' cover and
     cover-weighted level, the towers' mark and mark-weighted base, and the
     types' weights (lanes x 4, 0 with the types off)."""
@@ -578,8 +615,7 @@ def types_ref(c, grids, u, v, w):
         + ((1 - ax) * ay)[:, None] * at(0, 1) + (ax * ay)[:, None] * at(1, 1)
     c0 = clamp(c[0], 0.0, 1.0)
     s = c0 * clamp(c[23], 0.0, 1.0)
-    thick = np.array([clamp(x, 0.0, 1.0) for x in c[24:28]])
-    T = 1 - s * (wts * (1 - thick)).sum(1)
+    T = 1 + s * (wts * (np.array(P.TYPES_DENSITY) - 1)).sum(1)
     m = s * (wts * np.array(P.TYPES_BASE_MIX)).sum(1)
     cu = np.maximum(1 - wts.sum(1), 0)
     ce = c0 * clamp(c[8], 0.0, 8.0)
@@ -938,7 +974,7 @@ def check(crc: str, stock: str) -> list[str]:
     tw = np.concatenate([[0.0, 0.5, 31.5 / 32, 1.0, 1.2], rng.uniform(0, 1, N - 5)]).astype(F)
     dseeds.update({vu: tu, vv: tv, vw: tw})
     dseeds["%mod.tyg.on"] = np.ones(N, bool)  # (the types' gate: its own check is with the types)
-    # the view's transmittance in front of the sample (the march's), which the in-cloud fog's reach reads
+    # the view's transmittance in front of the sample (the march's loop value; until 13 Dec the density's reach read it)
     front = P.find_cloud_step(P.Ir(stock))["T"]
     front_v = np.exp(-np.random.default_rng(13).uniform(0, 7, N))
     front_v[:40] = 1.0
@@ -1034,7 +1070,7 @@ def check(crc: str, stock: str) -> list[str]:
         # boundary ramps
         x64 = ramp_x.astype(np.float64)
         stock_ramp = np.clip(1.5 - np.exp2(x64 * P.literal_value(P.EDGE_SLOPE)), 0, 1)
-        near_w = near_edge_weight(c0, dist)
+        near_w = near_edge_weight(c, dist)
         for r, (x, ramp) in enumerate(edges["ramps"]):
             value = got(ramp).astype(np.float64)
             # (the view march's ramp softer near the camera, P.NEAR_EDGE_*: exactly as before where its weight is 0)
@@ -1069,20 +1105,20 @@ def check(crc: str, stock: str) -> list[str]:
         else:
             s64, h64 = sigma.astype(np.float64), height.astype(np.float64)
             gam = clamp(c[17], 0.2, 1.0) if c[17] > 0 else 1.0
-            liquid = clamp(c[16], 0.0, 20.0) * P.OPTICAL_REF * (s64 / P.OPTICAL_REF) ** gam
+            liquid = density_k(c) * (s64 / P.OPTICAL_REF) ** gam
             ice = (clamp(c[19], 0.0, 20.0) if c[19] > 0 else 1.0) * s64
             h_ice = c[18] if c[18] > 0 else P.OPTICAL_ICE_DEFAULT_M
             wi = np.clip((h64 - h_ice + P.OPTICAL_ICE_BLEND_M) / P.OPTICAL_ICE_BLEND_M, 0, 1)
-            solid = np.minimum(liquid + wi * (ice - liquid), cap)
-            if edge is not None and edge > 0:
-                # (solid edges: from the sim's sigma at the surface to sigma' at max(C45, step) in)
-                xw = np.clip(depth.astype(np.float64) / np.maximum(edge, step.astype(np.float64)), 0, 1)
-                solid = s64 + xw * xw * (3 - 2 * xw) * (solid - s64)
-            ref = ramp_v.astype(np.float64) * solid
+            dens = liquid + wi * (ice - liquid)
+            solid = np.minimum(dens, cap)
+            # (solid edges: from the sim's sigma through the shell to sigma' at max(C45, step) further in)
+            solid = s64 + edge_weight(c, edge, depth, step) * (solid - s64)
+            # (one density at every distance; the cockpit keeps the sim's own)
+            ref, scale = density_mix(ramp_v, s64, solid, dist)
             # relative to 1e-5/m at least (products near a cloud's edge are ~0), and to the liquid
             # term's float32 resolution: the ice blend is a lerp, so near the ice side its error
-            # is that of the (much larger) liquid value
-            floor = np.maximum(1e-5, 1e-3 * np.abs(ramp_v.astype(np.float64) * liquid))
+            # is that of the (much larger) liquid value; near the camera the terms' sum
+            floor = np.maximum(1e-5, 1e-3 * np.maximum(np.abs(ramp_v.astype(np.float64) * liquid), scale))
             err = np.abs(prod - ref) / np.maximum(np.abs(ref), floor)
             e = float(np.nan_to_num(err, nan=np.inf).max())
             worst = max(worst, float(np.percentile(err, 99.9)))
@@ -1123,7 +1159,7 @@ def check(crc: str, stock: str) -> list[str]:
                 err = float(np.abs(s2_val - ref).max())
                 if err > 2e-5:
                     failures.append(f"{tag} {site['s2']}: finer octave abs. error max {err:.1e}")
-    # the in-cloud fog around the camera (C33): sample distances from the camera to past its fade
+    # the density near the camera: sample distances from the camera to past its reach
     near_t = np.concatenate([[0.0, 1.5, 2.25, 3.0, 50.0, 100.0, 200.0, 300.0, 400.0, 600.0, 1000.0, 1500.0, 2000.0],
                              rng.uniform(0, 400, (N - 13) // 2), rng.uniform(400, 2000, N - 13 - (N - 13) // 2)]).astype(F)
     for ci, c in enumerate(NEAR_SETS):
@@ -1149,12 +1185,15 @@ def check(crc: str, stock: str) -> list[str]:
         h_ice = c[18] if c[18] > 0 else P.OPTICAL_ICE_DEFAULT_M
         wi = np.clip((h64 - h_ice + P.OPTICAL_ICE_BLEND_M) / P.OPTICAL_ICE_BLEND_M, 0, 1)
         if c[16] <= 0 or c0 <= 0:
-            base = s64
+            base = dens = s64
         else:
             gam = clamp(c[17], 0.2, 1.0) if c[17] > 0 else 1.0
-            liquid = clamp(c[16], 0.0, 20.0) * P.OPTICAL_REF * (s64 / P.OPTICAL_REF) ** gam
+            liquid = density_k(c) * (s64 / P.OPTICAL_REF) ** gam
             ice = (clamp(c[19], 0.0, 20.0) if c[19] > 0 else 1.0) * s64
-            base = np.minimum(liquid + wi * (ice - liquid), cap)
+            dens = liquid + wi * (ice - liquid)
+            base = np.minimum(dens, cap)
+            # (no C45 here: the shell's edges alone, below 1)
+            base = s64 + edge_weight(c, None, depth, step) * (base - s64)
         # every step's radiance times the structure's light factor (1 without it)
         fe_got = got("%mod.in.fe").astype(np.float64)
         for xr, ar in inside["radiance"]:
@@ -1162,13 +1201,11 @@ def check(crc: str, stock: str) -> list[str]:
             err = float(np.max(np.abs(got(xr).astype(np.float64) - want_x) / np.maximum(np.abs(want_x), 1e-9)))
             if err > 1e-5:
                 failures.append(f"{tag} {xr}: step radiance not scaled by the light factor (rel. error {err:.1e})")
-        if c[33] <= 0 or c0 <= 0:
-            if not np.array_equal(prod.astype(F), (ramp_v * base).astype(F)) and c[16] <= 0:
-                failures.append(f"{tag} {opt['prod']}: in-cloud fog off but not as without it")
-            if c0 <= 0 and not np.array_equal(prod.astype(F), (ramp_v * s64).astype(F)):
-                failures.append(f"{tag} {opt['prod']}: C0 = 0 but not stock")
+        if c[16] <= 0 or c0 <= 0:
+            if not np.array_equal(prod.astype(F), (ramp_v * s64).astype(F)):
+                failures.append(f"{tag} {opt['prod']}: the density off but not stock")
             if not np.array_equal(fe_got, np.ones(N)):
-                failures.append(f"{tag}: in-cloud fog off but the light factor isn't 1")
+                failures.append(f"{tag}: the density off but the light factor isn't 1")
             continue
         # the structure: n1 - n2 for the density, n1 - (n1 toward the sun) for the light, within the fog's range
         m, f = np.ones(N), np.ones(N)
@@ -1185,58 +1222,46 @@ def check(crc: str, stock: str) -> list[str]:
                                                       P.INSIDE_DENSITY_MIN, P.INSIDE_DENSITY_MAX) - 1), 1.0)
             f = np.where(inrange, 1 + keep * (np.clip(1 + strength * P.INSIDE_LIGHT_GAIN * (n1 - ns),
                                                       *P.INSIDE_LIGHT_RANGE) - 1), 1.0)
-        near = 3.0 / clamp(c[33], *P.NEAR_FOG_VIS_M) * (s64 / P.OPTICAL_REF) ** P.NEAR_FOG_PROFILE * m
         inner = np.clip((t64 - P.NEAR_FOG_INNER_M) / P.NEAR_FOG_INNER_M, 0, 1)
-        x = np.clip((t64 - P.NEAR_FOG_FULL_M) / (P.NEAR_FOG_OUT_M - P.NEAR_FOG_FULL_M), 0, 1)
-        w_old = inner * (1 - x * x * (3 - 2 * x)) * (1 - wi)
-        # the new fog's reach: the view's optical depth in front (NEAR_FOG_TAU) and the distance cap (NEAR_FOG_CAP_M)
-        ya = np.clip((-np.log(np.maximum(front_v.astype(F).astype(np.float64), 1e-30)) - P.NEAR_FOG_TAU[0])
-                     / (P.NEAR_FOG_TAU[1] - P.NEAR_FOG_TAU[0]), 0, 1)
-        yc = np.clip((t64 - P.NEAR_FOG_CAP_M[0]) / (P.NEAR_FOG_CAP_M[1] - P.NEAR_FOG_CAP_M[0]), 0, 1)
-        w = inner * (1 - ya * ya * (3 - 2 * ya)) * (1 - yc * yc * (3 - 2 * yc)) * (1 - wi)
+        w = inner * (1 - wi)  # (the structure's light: liquid clouds, out of the cockpit)
         err = float(np.abs(fe_got - (1 + w * (f - 1))).max())
         if err > 1e-4:
             failures.append(f"{tag} %mod.in.fe: structure light factor abs. error max {err:.1e}")
-        # the fog fades in from the cloud's surface (smoothstep over the depth into it), linear in the sim's
-        # extinction below the knee
-        g = np.clip((depth.astype(np.float64) - P.NEAR_FOG_FADE_M[0]) / (P.NEAR_FOG_FADE_M[1] - P.NEAR_FOG_FADE_M[0]),
-                    0, 1)
-        gs = g * g * (3 - 2 * g)
-        near_k = near * np.minimum(s64 / P.NEAR_FOG_KNEE, 1.0)
 
         def fog_ref(fl):
-            return ramp_v * base + w * fl * np.maximum(gs * near_k - ramp_v * base, 0)
-        # (the earlier fog: only inside the cloud, smoothstep over the depth into it, and in a cloud's own extinction)
-        y = np.clip((depth.astype(np.float64) - P.NEAR_FOG_DEPTH_M[0]) / (P.NEAR_FOG_DEPTH_M[1] - P.NEAR_FOG_DEPTH_M[0]),
-                    0, 1)
-        edge = y * y * (3 - 2 * y)
-        cloudy = np.clip((s64 - P.NEAR_FOG_SIGMA[0]) / (P.NEAR_FOG_SIGMA[1] - P.NEAR_FOG_SIGMA[0]), 0, 1)
-        ref = fog_ref(1.0)
-        floor = np.maximum(1e-5, 1e-3 * np.abs(np.maximum(ramp_v, edge) * np.maximum(near, base)))
+            return density_mix(ramp_v, s64, base, t64, fl=fl, m=m)
+        ref, scale = fog_ref(1.0)
+        # (and the ice blend's lerp: its error the liquid value's, as above)
+        floor = np.maximum(1e-5, 1e-3 * np.maximum(scale, np.abs(ramp_v * liquid)))
         err = np.abs(prod - ref) / np.maximum(np.abs(ref), floor)
         e = float(np.nan_to_num(err, nan=np.inf).max())
         worst = max(worst, float(np.percentile(err, 99.9)))
         if e > 1e-4:
-            failures.append(f"{tag} {opt['prod']}: in-cloud fog rel. error max {e:.1e}")
-        # the earlier fog with NEAR_FOG_OLD_BIT (developers' comparison)
+            failures.append(f"{tag} {opt['prod']}: density near the camera rel. error max {e:.1e}")
+        # bit 11 (the earlier fog's until 13 Dec; the add-on still sets it with C40 > 0) changes nothing
         old_cb = np.zeros((4, 4))
-        old_cb[0, 0] = np.uint32(P.NEAR_FOG_OLD_BIT).view(np.float32)
+        old_cb[0, 0] = np.uint32(1 << 11).view(np.float32)
         got_o = Evaluator(patched, {"b1 space50": cloud, "b0 space50": old_cb}, seeds, sampler=fine_sampler)
-        ref_o = ramp_v * base + edge * cloudy * w_old * np.maximum(near - base, 0)
-        e = float(np.nan_to_num(np.abs(got_o(opt["prod"]).astype(np.float64) - ref_o)
-                                / np.maximum(np.abs(ref_o), floor), nan=np.inf).max())
-        if e > 1e-4:
-            failures.append(f"{tag} {opt['prod']}: the earlier in-cloud fog (bit {P.NEAR_FOG_OLD_BIT}), rel. error {e:.1e}")
-        # the fog only adds: at least the extinction without it, and none from the cockpit (t <= 1.5 m)
-        if np.any(prod < (ramp_v * base).astype(F) * (1 - 1e-5) - 1e-9):
-            failures.append(f"{tag} {opt['prod']}: the in-cloud fog lowered the extinction")
-        if not np.array_equal(prod[t64 <= P.NEAR_FOG_INNER_M].astype(F),
-                              (ramp_v * base)[t64 <= P.NEAR_FOG_INNER_M].astype(F)) and c[16] <= 0:
-            failures.append(f"{tag} {opt['prod']}: fog within {P.NEAR_FOG_INNER_M} m of the camera")
+        if not np.array_equal(got_o(opt["prod"]).astype(F), prod.astype(F)):
+            failures.append(f"{tag} {opt['prod']}: bit 11 (the earlier fog's) changes the density")
+        # the cockpit (t <= NEAR_FOG_INNER_M) keeps the sim's own extinction; and past it, where the structure is 1,
+        # the density is the one farther away (capped, its edges): nothing changes with the distance
+        sim = ramp_v * s64
+        # (the lerp's float32 rounding: of the far density's term, up to thousands of times the sim's)
+        tol = 1e-5 * np.maximum(np.abs(sim), 1e-6) + 3e-7 * np.abs(ramp_v * base)
+        lanes = t64 <= P.NEAR_FOG_INNER_M
+        if np.any((np.abs(prod - sim) > tol)[lanes]):
+            failures.append(f"{tag} {opt['prod']}: not the sim's own extinction within {P.NEAR_FOG_INNER_M} m")
+        same = (t64 >= 2 * P.NEAR_FOG_INNER_M) & (m == 1.0)
+        want_same = ramp_v * base
+        # (relative to the floor above: the ice blend's lerp has the liquid value's rounding)
+        if np.any((np.abs(prod - want_same) > 1e-4 * np.maximum(np.abs(want_same), floor))[same]):
+            failures.append(f"{tag} {opt['prod']}: near the camera not the density farther away")
         if ci not in FLOOR_SETS:
             continue
-        # the floor: with the buffer bound (bit 6) and the add-on's magic, the fog (and its light factor) fades in
-        # over NEAR_FOG_FLOOR_FADE_M above it; without the magic, or the bit, as without a floor
+        # the floor: with the buffer bound (bit 6) and the add-on's magic, the density (and the structure's light
+        # factor) fades in over NEAR_FOG_FLOOR_FADE_M above it, at every distance; without the magic, or the bit,
+        # as without a floor
         words = np.zeros(P.FOG_FLOOR // 4 + 4, F)
         words[P.FOG_FLOOR // 4] = FLOOR_M
         words[P.FOG_FLOOR // 4 + 1] = np.uint32(P.FOG_FLOOR_MAGIC).view(F)
@@ -1245,13 +1270,15 @@ def check(crc: str, stock: str) -> list[str]:
         fl = np.clip((h64 - FLOOR_M) / P.NEAR_FOG_FLOOR_FADE_M, 0, 1)
         got_f = Evaluator(patched, {"b1 space50": cloud, "b0 space50": bound}, seeds, sampler=fine_sampler, buffer=words)
         prod_f = got_f(opt["prod"]).astype(np.float64)
-        ref_f = fog_ref(fl)
+        ref_f, _ = fog_ref(fl)
         e = float(np.nan_to_num(np.abs(prod_f - ref_f) / np.maximum(np.abs(ref_f), floor), nan=np.inf).max())
         if e > 1e-4:
-            failures.append(f"{tag} {opt['prod']}: in-cloud fog with a floor, rel. error max {e:.1e}")
-        below = h64 <= FLOOR_M
-        if np.any(got_f("%mod.nf.xe")[below] != 0):  # (the fog's own term: exactly none, whatever C16)
-            failures.append(f"{tag} {opt['prod']}: in-cloud fog below the floor")
+            failures.append(f"{tag} {opt['prod']}: density near the camera with a floor, rel. error max {e:.1e}")
+        below = h64 <= FLOOR_M  # (below it, at every distance: the sim's own)
+        if np.any((np.abs(prod_f - sim) > tol)[below]):
+            failures.append(f"{tag} {opt['prod']}: below the floor not the sim's own extinction")
+        if not np.any(below & (t64 >= P.NEAR_FOG_OUT_M)):
+            failures.append(f"{tag}: no sample below the floor beyond {P.NEAR_FOG_OUT_M:g} m to check")
         err = float(np.abs(got_f("%mod.in.fe").astype(np.float64) - (1 + w * fl * (f - 1))).max())
         if err > 1e-4:
             failures.append(f"{tag} %mod.in.fe: structure light factor with a floor, abs. error max {err:.1e}")
@@ -1275,13 +1302,13 @@ def check(crc: str, stock: str) -> list[str]:
             got_l = Evaluator(patched, {"b1 space50": cloud, "b0 space50": cb}, seeds, sampler=fine_sampler,
                               buffer=layered)
             fl2 = np.clip((h64 - use) / P.NEAR_FOG_FLOOR_FADE_M, 0, 1)
-            ref_l = fog_ref(fl2)
+            ref_l, _ = fog_ref(fl2)
             got_p = got_l(opt["prod"]).astype(np.float64)
             e = float(np.nan_to_num(np.abs(got_p - ref_l) / np.maximum(np.abs(ref_l), floor), nan=np.inf).max())
             if e > 1e-4:
                 failures.append(f"{tag} {opt['prod']}: layer floor ({what}): not the {use:g} m floor, rel. error {e:.1e}")
-    # the near steps (apply_near_steps): with the in-cloud fog on, the step min(...) is at most
-    # (NEAR_STEP_TAU[0] + NEAR_STEP_TAU[1] t) / the step before's extinction, the first's C33's; else MSFS's
+    # the near steps (apply_near_steps): with the density on, the step min(...) is at most
+    # (NEAR_STEP_TAU[0] + NEAR_STEP_TAU[1] t) / the step before's extinction, the first's a dense cloud's; else MSFS's
     site0 = P.find_cloud_step(P.Ir(stock))
     msel = re.match(rf"\s+{re.escape(site0['dt'])} = select i1 \S+, float (\S+), float (\S+)$",
                     P.Ir(stock).lines[P.Ir(stock).defs[site0["dt"]]])
@@ -1290,7 +1317,8 @@ def check(crc: str, stock: str) -> list[str]:
     m0 = rng.uniform(5, 200, N).astype(F)
     sp = np.concatenate([[0.0, 1e-7, 0.075], 10 ** rng.uniform(-4, -1, N - 3)]).astype(F)
     tt = rng.uniform(0, 600, N).astype(F)
-    for c, flags, on in ((NEAR_SETS[0], 0, True), (near_set(c33=0.0), 0, False), (NEAR_SETS[0], P.NEAR_FOG_OLD_BIT, False)):
+    for c, flags, on in ((NEAR_SETS[0], 0, True), (NEAR_SETS[2], 0, True), (near_set(c16=0.0), 0, False),
+                         (NEAR_SETS[0], 1 << 11, True)):  # (bit 11: the earlier fog's until 13 Dec, now nothing)
         cb = np.zeros((4, 4))
         cb[0, 0] = np.uint32(flags).view(np.float32)
         ev = Evaluator(patched, {"b1 space50": P.cloud_cbuffer(c), "b0 space50": cb},
@@ -1300,20 +1328,15 @@ def check(crc: str, stock: str) -> list[str]:
                          / np.maximum(sp.astype(np.float64), 1e-6), P.NEAR_STEP_MIN_M)
         want_m = np.minimum(m0, lim) if on else m0.astype(np.float64)
         if not np.allclose(got_m, want_m, rtol=1e-5):
-            failures.append(f"near steps (C33 {c[33]}, flags {flags:#x}): not the {'limited' if on else 'stock'} step")
+            failures.append(f"near steps (C16 {c[16]}, flags {flags:#x}): not the {'limited' if on else 'stock'} step")
         got_i = float(np.asarray(ev("%mod.ns.i"), np.float64).ravel()[0])
-        want_i = 3.0 / clamp(c[33], *P.NEAR_FOG_VIS_M) if on else 0.0
+        want_i = density_k(c) * P.NEAR_FIRST_DENSITY if on else 0.0
         if abs(got_i - want_i) > 1e-6 * max(1.0, want_i):
-            failures.append(f"near steps (C33 {c[33]}, flags {flags:#x}): first step's extinction {got_i} vs {want_i}")
-    # (through the march's real turns: a probe turn of the fog field keeps it, apply_fog_field's select at the latch)
-    carried = re.search(r"^\s+%mod\.ns\.sp = phi float \[ %mod\.fg\.si, \S+ \], \[ (%mod\.fg\.sn), ", patched, re.M)
+            failures.append(f"near steps (C16 {c[16]}, flags {flags:#x}): first step's extinction {got_i} vs {want_i}")
+    # (through the march: a phi beside the distance's, the extinction at the latch; since 13 Dec no fog field's
+    # probe turns in between)
     ext_name = re.escape(P.find_view_extinction(P.Ir(stock))['prod'])
-    held = carried and re.search(r"^\s+%mod\.fg\.sn = select i1 %mod\.fg\.pl, float %mod\.fg\.sp0, float %mod\.fg\.sx$",
-                                 patched, re.M) \
-        and re.search(rf"^\s+%mod\.fg\.sp0 = phi float \[ %mod\.fg\.su, \S+ \], \[ {ext_name}, \S+ \]$", patched, re.M) \
-        and re.search(rf"^\s+%mod\.fg\.su = select i1 %mod\.fg\.probe, float %mod\.fg\.spn, float {ext_name}$", patched, re.M) \
-        and re.search(r"^\s+%mod\.fg\.si = select i1 %mod\.fg\.on, float \S+, float %mod\.ns\.i$", patched, re.M)
-    if not held:
+    if not re.search(rf"^\s+%mod\.ns\.sp = phi float \[ %mod\.ns\.i, \S+ \], \[ {ext_name}, \S+ \]$", patched, re.M):
         failures.append("near steps: the step before's extinction isn't carried through the march")
     # cloud types: the view ramp and the optical thickness by the grid's weights
     puff_products = [(e, P.Ir(patched).def_name(i)) for i, l in enumerate(patched.splitlines())
@@ -1516,7 +1539,7 @@ def check(crc: str, stock: str) -> list[str]:
                 failures.append(f"{tag} {out_name}: the erosion octave isn't scaled by the puff factor")
         ref_ramp = np.where(sharp <= 0, stock_ramp,
                             np.clip((stock_ramp - 0.5) * np.minimum(1 + sharp, q) + 0.5, 0, 1))
-        near_w = near_edge_weight(clamp(c[0], 0.0, 1.0), dist)
+        near_w = near_edge_weight(c, dist)
         ref_ramp = np.where(near_w > 0, near_edge_ramp(x64, q, sharp, near_w), ref_ramp)
         err = float(np.nan_to_num(np.abs(got(ramp0).astype(np.float64) - ref_ramp), nan=np.inf).max())
         if err > 2e-5:
@@ -1529,7 +1552,7 @@ def check(crc: str, stock: str) -> list[str]:
             ice = s64
         else:
             gam = clamp(c[17], 0.2, 1.0) if c[17] > 0 else 1.0
-            k16 = clamp(c[16], 0.0, 20.0) * P.OPTICAL_REF
+            k16 = density_k(c)
             plain_l = k16 * (s64 / P.OPTICAL_REF) ** gam
             typed = k16 * T * (s64 / P.OPTICAL_REF) ** (gam + m * (1 - gam))
             liquid = np.maximum(typed, np.minimum(plain_l, s64))
@@ -1539,8 +1562,11 @@ def check(crc: str, stock: str) -> list[str]:
         # (against the shader's ramp, checked above: sharpening by up to 9 amplifies its rounding)
         ramp_got = got(ramp0).astype(np.float64)
         blend = liquid + ice_w * (ice - liquid)
-        ref = ramp_got * (blend if c[16] <= 0 or c0 <= 0 else np.minimum(blend, cap))
-        floor = np.maximum(1e-5, 1e-3 * np.abs(ramp_got * liquid))
+        if c[16] <= 0 or c0 <= 0:
+            ref, scale = ramp_got * blend, 0.0
+        else:  # (one density at every distance)
+            ref, scale = density_mix(ramp_got, s64, np.minimum(blend, cap), dist)
+        floor = np.maximum(1e-5, 1e-3 * np.maximum(np.abs(ramp_got * liquid), scale))
         err = np.abs(got(opt["prod"]).astype(np.float64) - ref) / np.maximum(np.abs(ref), floor)
         e = float(np.nan_to_num(err, nan=np.inf).max())
         worst = max(worst, float(np.percentile(err, 99.9)))
@@ -1597,14 +1623,14 @@ def check(crc: str, stock: str) -> list[str]:
 
 
 def check_near_edge_constants() -> list:
-    """The softer near-camera edges (P.NEAR_EDGE_*) against what they are for: full over all the lamps light
-    (P.LAMP_S_END), gone within the in-cloud fog's reach (P.FOG_FIELD_REACH_M), 3 to 6 times MSFS's width (softer
-    than C8 = 2 sharpens it; wider, small cloud near the aircraft would thin out)."""
+    """The softer near-camera edges (P.NEAR_EDGE_*, with the clouds' density off) against what they are for: full
+    over all the lamps light (P.LAMP_S_END), gone within a kilometre, 3 to 6 times MSFS's width (softer than C8 = 2
+    sharpens it; wider, small cloud near the aircraft would thin out)."""
     a, b = P.NEAR_EDGE_M
     problems = []
-    if not P.LAMP_S_END <= a < b <= P.FOG_FIELD_REACH_M[0][1]:
+    if not P.LAMP_S_END <= a < b <= 1000.0:
         problems.append(f"NEAR_EDGE_M {P.NEAR_EDGE_M}: not full over the lamps' {P.LAMP_S_END:g} m and gone within "
-                        f"the fog's {P.FOG_FIELD_REACH_M[0][1]:g} m")
+                        f"a kilometre")
     if not 3.0 <= P.NEAR_EDGE_SOFT <= 6.0:
         problems.append(f"NEAR_EDGE_SOFT {P.NEAR_EDGE_SOFT:g}: not 3-6 times MSFS's width")
     return problems

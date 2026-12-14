@@ -35,6 +35,9 @@ const HIDDEN: [string, number, number][] = [
   ["T2", 0, 2], ["T5", 0, 20], ["T7", 0, 1], ["T12", 0, 1], ["T13", 0, 1], ["T14", 0, 700], ["T15", 0, 1],
   ["C4", 0, 0.9], ["C7", 0, 1000], ["C11", 0, 0.5], ["C18", 0, 20000], ["C29", 0, 5000], ["C30", 0, 1],
   ["C31", 0, 2000], ["C37", 0, 2],
+  // (retired 12 Dec 2026 for Cloud density, C47: Solid clouds, the types' thicknesses, Visibility inside clouds; still
+  // shared between apps up to 0.9.0, which show them)
+  ["C16", 0, 20], ["C24", 0, 1], ["C25", 0, 1], ["C26", 0, 1], ["C27", 0, 1], ["C33", 0, 1000],
 ];
 for (const [key, lo, hi] of HIDDEN) {
   if (!RANGES.has(key)) {
