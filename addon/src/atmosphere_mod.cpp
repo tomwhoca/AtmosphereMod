@@ -1515,6 +1515,7 @@ void reload(device *dev)
     const float ozone_setting = load_tunables<kTunableCount + 1>()[kTunableCount];  // T14
     weather::set_haze_field(load_tunable('T', 15, 1.0f) > 0.0f);
     weather::set_haze_strength(load_tunable('T', 16, 1.0f));
+    weather::set_ground_clear(load_tunable('C', 48, float(anchor::kGroundClearM)));  // (developers: the density's clearance)
     g_cloud_tilt_view.store(load_tunable('T', 17, 0.0f) > 0.0f, std::memory_order_relaxed);
     g_cloud_plane_light.store(std::clamp(load_tunable('C', 36, 0.0f), 0.0f, 1.0f), std::memory_order_relaxed);
     g_cloud_tops.store(std::clamp(int(load_tunable('C', 37, 2.0f)), 0, 2), std::memory_order_relaxed);
@@ -5176,6 +5177,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
     g_ozone_setting = load_tunables<kTunableCount + 1>()[kTunableCount];  // T14
     weather::set_haze_field(load_tunable('T', 15, 1.0f) > 0.0f);
     weather::set_haze_strength(load_tunable('T', 16, 1.0f));
+    weather::set_ground_clear(load_tunable('C', 48, float(anchor::kGroundClearM)));  // (developers: the density's clearance)
     g_cloud_tilt_view.store(load_tunable('T', 17, 0.0f) > 0.0f, std::memory_order_relaxed);
     g_cloud_plane_light.store(std::clamp(load_tunable('C', 36, 0.0f), 0.0f, 1.0f), std::memory_order_relaxed);
     g_cloud_tops.store(std::clamp(int(load_tunable('C', 37, 2.0f)), 0, 2), std::memory_order_relaxed);

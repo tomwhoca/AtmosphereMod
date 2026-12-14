@@ -38,15 +38,45 @@ constexpr uint32_t kTableMagic = 0x52484341;  // ANCHOR_MAGIC ('ACHR')
 constexpr size_t kHazeOffset = 16 + 16 * kStations * (1 + kSlices);
 constexpr size_t kHazeRowBytes = 32;
 constexpr uint32_t kHazeMagic = 0x455A4148;  // 'HAZE' (patch_dxil.py HAZE_MAGIC)
-// The in-cloud fog's floor (patch_dxil.py FOG_FLOOR), after the haze rows:
-// float (m MSL), uint kFogFloorMagic, written while there is one (fog_floor_at
-// at the aircraft). The cloud renderer's in-cloud fog (C33) starts there. The
-// weather volume's slices are 80-110 m thick near the ground, so a low deck can
-// start well below its reported base (OVC004 at EDDF: ~30 m above the field);
-// below the base it stays as the sim draws it, the mist the METAR reports.
+// The cloud density's floor (patch_dxil.py FOG_FLOOR), after the haze rows:
+// float floor (m MSL), uint kFogFloorMagic, float fade (m: the density fades in
+// from the floor over this far up), float ground floor (m MSL: the least floor
+// with layer weather, whose own floor the generator writes), written while the
+// ground under the aircraft is known (density_floor_at). The weather volume's
+// slices are 80-110 m thick near the ground, so a low deck can start well below
+// its reported base (OVC004 at EDDF: ~30 m above the field), and the sim draws
+// mist as a cloud layer on the ground: below the floor clouds stay as the sim
+// draws them.
 constexpr size_t kFogFloorOffset = kHazeOffset + kHazeRowBytes * kStations;
 constexpr uint32_t kFogFloorMagic = 0x524F4C46;  // 'FLOR' (patch_dxil.py FOG_FLOOR_MAGIC)
 constexpr double kFogFloorKm = 50.0;              // only from a station this near the aircraft
+// Never on the ground (14 Dec 2026; issue 73 and reports with live weather: a
+// mist layer on the ground with a cloud's density, wherever the floor was
+// missing or below the ground): the floor is at least this far above the
+// ground under the aircraft (tunables.ini C48, developers), and a reported
+// base only counts above that ...
+constexpr double kGroundClearM = 150.0;
+constexpr double kFloorFadeM = 30.0;              // (patch_dxil.py NEAR_FOG_FLOOR_FADE_M)
+// ... except with a clear report from the aircraft's own station: the nearest
+// one, within kOwnStationKm and with its elevation within kOwnStationDzM of the
+// ground under the aircraft, the sim's own report (not a weather engine's
+// depicted one), not a stale one. Fog (FG with a visibility below
+// kFogVisM) or an obscured sky (VV): the density fades in from the ground up
+// to the clearance. A BKN or OVC base below the clearance: from that base.
+constexpr double kOwnStationKm = 15.0;
+constexpr double kOwnStationDzM = 50.0;
+constexpr double kFogVisM = 1000.0;
+
+// The cloud density's floor at the aircraft (StationSet::density_floor_at).
+struct DensityFloor
+{
+    enum Rule { ground, reported, fog, low_deck };
+    double floor_m = NAN;         // the density fades in from here (m MSL) ...
+    double fade_m = kFloorFadeM;  // ... over this far up
+    double ground_floor_m = NAN;  // the ground under the aircraft + the clearance
+    Rule rule = ground;
+    std::string icao;             // the station the rule is from ("" for ground)
+};
 constexpr size_t kTableBytes = kFogFloorOffset + 16;
 // patch_dxil.py HAZE_IDW_KM: b = weight / (d^2 + this^2). At 15 km a station's
 // own visibility (LIMS 7 km, its neighbours 60-70 km away) was ~18 % diluted
@@ -281,8 +311,8 @@ public:
 
     // The table at `now` (kTableBytes; layout: patch_dxil.py ANCHOR_TABLE),
     // with the haze rows when given a blend (else none: the haze is the add-on's
-    // values everywhere) and the in-cloud fog's floor when finite (fog_floor_at).
-    void table(double now, uint8_t *out, const HazeBlend *blend = nullptr, double fog_floor_m = NAN) const
+    // values everywhere) and the cloud density's floor when given (density_floor_at).
+    void table(double now, uint8_t *out, const HazeBlend *blend = nullptr, const DensityFloor *floor = nullptr) const
     {
         std::memset(out, 0, kTableBytes);
         const uint32_t header[4] = { kTableMagic, static_cast<uint32_t>(in_use()), static_cast<uint32_t>(kStations),
@@ -309,10 +339,13 @@ public:
                                          static_cast<float>(counts_share(s, now)), 0.0f };
             std::memcpy(out + kHazeOffset + kHazeRowBytes * i, haze_rows, sizeof(haze_rows));
         }
-        if (std::isfinite(fog_floor_m))
+        if (floor != nullptr && std::isfinite(floor->floor_m))
         {
-            const float floor_m = static_cast<float>(fog_floor_m);
-            std::memcpy(out + kFogFloorOffset, &floor_m, 4);
+            // (whole metres: the ground moves under a flying aircraft, and every change is an upload)
+            const float f[4] = { static_cast<float>(std::round(floor->floor_m)), 0.0f,
+                                 static_cast<float>(floor->fade_m),
+                                 static_cast<float>(std::round(floor->ground_floor_m)) };
+            std::memcpy(out + kFogFloorOffset, f, sizeof(f));
             std::memcpy(out + kFogFloorOffset + 4, &kFogFloorMagic, 4);
         }
     }
@@ -337,6 +370,63 @@ public:
                 *icao = s.icao;
         }
         return floor_m;
+    }
+
+    // The cloud density's floor at the aircraft (lat, lon, the ground under it
+    // ground_m MSL), clear_m the clearance above the ground (kGroundClearM):
+    // ground + clearance, or the nearest station's reported base where that is
+    // higher (fog_floor_at); from the ground up, or from a low deck's base,
+    // with a clear report from the aircraft's own station (kOwnStationKm).
+    DensityFloor density_floor_at(double lat, double lon, double now, double ground_m,
+                                  double clear_m = kGroundClearM) const
+    {
+        DensityFloor f;
+        f.floor_m = f.ground_floor_m = ground_m + clear_m;
+        std::string icao;
+        const double base = fog_floor_at(lat, lon, now, &icao);
+        if (std::isfinite(base) && base > f.floor_m)
+        {
+            f.floor_m = base;
+            f.rule = DensityFloor::reported;
+            f.icao = icao;
+        }
+        const Station *own = nullptr;
+        double best_km = kOwnStationKm;
+        for (const Station &s : slots_)
+        {
+            if (!s.used || !(weight(s, now) > 0.0))
+                continue;
+            const double km = distance_km(lat, lon, s.pos_lat(), s.pos_lon());
+            if (!(km <= best_km))
+                continue;
+            best_km = km;
+            own = &s;
+        }
+        if (own == nullptr || own->leaving || own->metar.depicted || !own->metar.valid)
+            return f;
+        const double elevation = std::isfinite(own->elevation_m) ? own->elevation_m : own->ground_m;
+        if (!(std::abs(elevation - ground_m) <= kOwnStationDzM))
+            return f;
+        const haze::Metar &m = own->metar;
+        if (m.obscured || (m.fog && m.vis_m < kFogVisM))
+        {
+            f.floor_m = ground_m;
+            f.fade_m = std::max(clear_m, kFloorFadeM);
+            f.rule = DensityFloor::fog;
+            f.icao = own->icao;
+            return f;
+        }
+        double deck_ft = NAN;
+        for (const haze::CloudLayer &l : m.layers)
+            if (l.cover >= 5 && l.cover <= 6 && !l.base_estimated && !(l.base_ft >= deck_ft))
+                deck_ft = l.base_ft;
+        if (deck_ft * kFt < clear_m)
+        {
+            f.floor_m = std::max(elevation, ground_m) + deck_ft * kFt;
+            f.rule = DensityFloor::low_deck;
+            f.icao = own->icao;
+        }
+        return f;
     }
 
     // The stations' haze at a point, weighted as the atmosphere passes weigh

@@ -133,6 +133,8 @@ NEAR_SETS = [near_set(), near_set(c16=2.0), near_set(c16=0.5, c18=3000.0, c19=1.
 FLOOR_SETS = (0, 9)
 FLOOR_M = 2000.0
 LAYER_FLOOR_M = 3000.0  # (the generator's, with layer weather)
+FLOOR_FADE_M = 150.0    # (the add-on's fade)
+GROUND_FLOOR_M = 3400.0  # (the ground's floor, above the layers')
 
 
 def type_set(c0=1.0, c8=2.0, c16=2.0, c17=0.33, c18=0.0, strength=1.0, thick=(0.6, 0.5, 0.4, 0.3)):
@@ -1282,21 +1284,40 @@ def check(crc: str, stock: str) -> list[str]:
         err = float(np.abs(got_f("%mod.in.fe").astype(np.float64) - (1 + w * fl * (f - 1))).max())
         if err > 1e-4:
             failures.append(f"{tag} %mod.in.fe: structure light factor with a floor, abs. error max {err:.1e}")
+        # ... over the add-on's own fade where it gives one (fog reported at the aircraft's station: from the ground)
+        faded = words.copy()
+        faded[P.FOG_FLOOR // 4 + 2] = FLOOR_FADE_M
+        got_d = Evaluator(patched, {"b1 space50": cloud, "b0 space50": bound}, seeds, sampler=fine_sampler, buffer=faded)
+        ref_d, _ = fog_ref(np.clip((h64 - FLOOR_M) / FLOOR_FADE_M, 0, 1))
+        e = float(np.nan_to_num(np.abs(got_d(opt["prod"]).astype(np.float64) - ref_d) / np.maximum(np.abs(ref_d), floor),
+                                nan=np.inf).max())
+        if e > 1e-4:
+            failures.append(f"{tag} {opt['prod']}: density with a floor fading over {FLOOR_FADE_M:g} m, rel. error {e:.1e}")
+        # the buffer bound but no floor written (the ground under the aircraft not known yet): the sim's clouds;
+        # no buffer: as without a floor
         unmarked = words.copy()
         unmarked[P.FOG_FLOOR // 4 + 1] = 0.0
-        for what, cb, buf in (("no magic", bound, unmarked), ("no bit 6", np.zeros((4, 4)), words)):
-            off = Evaluator(patched, {"b1 space50": cloud, "b0 space50": cb}, seeds, sampler=fine_sampler, buffer=buf)
-            if not np.array_equal(off(opt["prod"]).astype(F), prod.astype(F)):
-                failures.append(f"{tag} {opt['prod']}: floor not in use ({what}) but not as without it")
+        off = Evaluator(patched, {"b1 space50": cloud, "b0 space50": bound}, seeds, sampler=fine_sampler, buffer=unmarked)
+        if np.any(np.abs(off(opt["prod"]).astype(np.float64) - sim) > tol):
+            failures.append(f"{tag} {opt['prod']}: the buffer bound, no floor written, but not the sim's own extinction")
+        off = Evaluator(patched, {"b1 space50": cloud, "b0 space50": np.zeros((4, 4))}, seeds, sampler=fine_sampler,
+                        buffer=words)
+        if not np.array_equal(off(opt["prod"]).astype(F), prod.astype(F)):
+            failures.append(f"{tag} {opt['prod']}: no buffer (no bit 6) but not as without a floor")
         # with layer weather the generator's own floor (LAYER_FLOOR) while it's fresh, else the METAR's
         layered = np.zeros(P.LAYER_FLOOR // 4 + 4, F)
         layered[:len(words)] = words
         layered[P.LAYER_FLOOR // 4] = LAYER_FLOOR_M
         layered[P.LAYER_FLOOR // 4 + 1] = np.uint32(P.LAYER_FLOOR_MAGIC).view(F)
-        for what, now, written, use in (("fresh", 1000, 975, LAYER_FLOOR_M),
-                                        ("stale", 1000, 1000 - P.LAYER_FLOOR_FRESH_FRAMES - 1, FLOOR_M),
-                                        ("fresh across the frame counter's wrap", 10, 65530, LAYER_FLOOR_M)):
+        # ... but no lower than the ground's floor (the add-on's fourth word), and with the standard fade
+        for what, now, written, use, ground in (
+                ("fresh", 1000, 975, LAYER_FLOOR_M, 0.0),
+                ("stale", 1000, 1000 - P.LAYER_FLOOR_FRESH_FRAMES - 1, FLOOR_M, 0.0),
+                ("fresh across the frame counter's wrap", 10, 65530, LAYER_FLOOR_M, 0.0),
+                ("fresh, below the ground's floor", 1000, 975, GROUND_FLOOR_M, GROUND_FLOOR_M)):
             layered[P.LAYER_FLOOR // 4 + 2] = np.uint32(written).view(F)
+            layered[P.FOG_FLOOR // 4 + 3] = ground
+            layered[P.FOG_FLOOR // 4 + 2] = FLOOR_FADE_M if ground else 0.0  # (the add-on's fade: not the layers')
             cb = np.zeros((4, 4))
             cb[0, 0] = np.uint32(64 | (now << 16)).view(np.float32)
             got_l = Evaluator(patched, {"b1 space50": cloud, "b0 space50": cb}, seeds, sampler=fine_sampler,

@@ -894,9 +894,16 @@ int fog_floor_scenario()
     };
     float m = 0.0f;
     uint32_t magic = 0;
-    set.table(0.0, t.bytes.data(), nullptr, set.fog_floor_at(lat, lon, 0.0));
+    set.table(0.0, t.bytes.data());
     table_floor(m, magic);
-    check(std::isnan(set.fog_floor_at(lat, lon, 0.0)) && magic == 0, "no station: no floor, none in the table");
+    check(std::isnan(set.fog_floor_at(lat, lon, 0.0)) && magic == 0, "no station: no reported base; no floor given: none "
+                                                                       "in the table");
+    {
+        const anchor::DensityFloor g = set.density_floor_at(lat, lon, 0.0, 111.0);
+        check(g.rule == anchor::DensityFloor::ground && near(g.floor_m, 111.0 + anchor::kGroundClearM, 1e-9) &&
+                  g.fade_m == anchor::kFloorFadeM && g.ground_floor_m == g.floor_m && g.icao.empty(),
+              "no station: the floor is the ground + the clearance");
+    }
 
     set.on_metar(metar("EDDF", { { 400.0, 6, -1 } }), lat, lon, true, 111.0, 12.0, lat, lon, 0.0);
     set.on_position("EDDF", 50.033, 8.570, 111.0, 0.5);
@@ -909,9 +916,75 @@ int fog_floor_scenario()
     const double f2 = set.fog_floor_at(49.961, 8.644, 2.0, &icao);
     check(icao == "EDFE" && near(f2, 119.0 + 1500.0 * 0.3048, 1e-6), "at EDFE (9 km on) its BKN015: " + icao);
     check(std::isnan(set.fog_floor_at(51.0, 8.6, 2.0)), "more than 50 km from both: no floor");
-    set.table(2.0, t.bytes.data(), nullptr, f);
+    // the density's floor: never on the ground, but for a clear report from the aircraft's own station
+    using anchor::DensityFloor;
+    const double clear = anchor::kGroundClearM;
+    const DensityFloor deck = set.density_floor_at(lat, lon, 2.0, 111.0);
+    check(deck.rule == DensityFloor::low_deck && deck.icao == "EDDF" && near(deck.floor_m, f, 1e-6) &&
+              deck.fade_m == anchor::kFloorFadeM && near(deck.ground_floor_m, 111.0 + clear, 1e-9),
+          "at EDDF, on its ground: its OVC004 is below the clearance, the floor is that base");
+    const DensityFloor hill = set.density_floor_at(lat, lon, 2.0, 111.0 + anchor::kOwnStationDzM + 1.0);
+    check(hill.rule == DensityFloor::ground && near(hill.floor_m, 111.0 + anchor::kOwnStationDzM + 1.0 + clear, 1e-9),
+          "... on ground more than 50 m off its elevation: the ground + the clearance");
+    const DensityFloor rep = set.density_floor_at(49.961, 8.644, 2.0, 119.0);
+    check(rep.rule == DensityFloor::reported && rep.icao == "EDFE" && near(rep.floor_m, f2, 1e-6),
+          "at EDFE: its BKN015 is above the clearance, the floor is that base");
+    const DensityFloor high = set.density_floor_at(49.961, 8.644, 2.0, 900.0);
+    check(high.rule == DensityFloor::ground && near(high.floor_m, 900.0 + clear, 1e-9),
+          "... over ground above that base: the ground + the clearance");
+    const DensityFloor away = set.density_floor_at(51.0, 8.6, 2.0, 300.0);
+    check(away.rule == DensityFloor::ground && near(away.floor_m, 300.0 + clear, 1e-9),
+          "more than 50 km from both: the ground + the clearance");
+    const DensityFloor none = set.density_floor_at(lat, lon, 2.0, 111.0, 0.0);
+    check(none.rule == DensityFloor::reported && near(none.floor_m, f, 1e-6), "no clearance: the reported base");
+    {
+        const auto at = [&](haze::Metar report, double ground_m, double km_north = 0.0) {
+            anchor::StationSet s([](const std::string &) {});
+            s.on_metar(report, lat, lon, true, 111.0, 12.0, lat, lon, 0.0);
+            s.on_position(report.icao, lat, lon, 111.0, 0.5);
+            s.tick(lat, lon, 2.0);
+            return s.density_floor_at(lat + km_north / 111.2, lon, 2.0, ground_m);
+        };
+        haze::Metar fog = metar("EDDF", {});
+        fog.fog = true;
+        fog.vis_m = 300.0;
+        const DensityFloor a = at(fog, 111.0);
+        check(a.rule == DensityFloor::fog && a.icao == "EDDF" && a.floor_m == 111.0 && a.fade_m == clear,
+              "fog at the aircraft's station (0300 FG): from the ground, full at the clearance");
+        check(at(fog, 111.0, anchor::kOwnStationKm + 1.0).rule != DensityFloor::fog &&
+                  at(fog, 111.0 + anchor::kOwnStationDzM + 1.0).rule != DensityFloor::fog,
+              "... not 16 km from it, nor on ground 51 m higher");
+        haze::Metar depicted = fog;
+        depicted.depicted = true;
+        check(at(depicted, 111.0).rule != DensityFloor::fog, "... not from a weather engine's depicted report");
+        haze::Metar patches = fog;
+        patches.vis_m = 4000.0;
+        check(at(patches, 111.0).rule != DensityFloor::fog, "... not with fog patches at 4000 m visibility");
+        haze::Metar vv = metar("EDDF", {});
+        vv.clouds_reported = false;
+        vv.obscured = true;
+        vv.vertical_vis_ft = 100.0;
+        const DensityFloor b = at(vv, 111.0);
+        check(b.rule == DensityFloor::fog && b.floor_m == 111.0 && b.fade_m == clear, "an obscured sky (VV001): as fog");
+        haze::Metar mist = metar("EDDF", {});  // (2500 BR NSC, issue 73's)
+        mist.mist = true;
+        mist.vis_m = 2500.0;
+        mist.no_significant_cloud = true;
+        const DensityFloor c = at(mist, 111.0);
+        check(c.rule == DensityFloor::reported && c.floor_m > 111.0 + clear, "mist and no cloud (2500 BR NSC): not as fog; "
+                                                                             "the floor " + std::to_string(c.floor_m));
+        const DensityFloor d = at(metar("EDDF", { { 300.0, 3, -1 }, { 2000.0, 6, -1 } }), 111.0);
+        check(d.rule == DensityFloor::ground && near(d.floor_m, 111.0 + clear, 1e-9),
+              "FEW003 OVC020: a few clouds below the clearance don't lower the floor " + std::to_string(d.floor_m));
+    }
+    set.table(2.0, t.bytes.data(), nullptr, &deck);
     table_floor(m, magic);
-    check(magic == anchor::kFogFloorMagic && m == static_cast<float>(f), "the table has it, with its magic");
+    float fade = 0.0f, ground_floor = 0.0f;
+    std::memcpy(&fade, t.bytes.data() + anchor::kFogFloorOffset + 8, 4);
+    std::memcpy(&ground_floor, t.bytes.data() + anchor::kFogFloorOffset + 12, 4);
+    check(magic == anchor::kFogFloorMagic && m == std::round(static_cast<float>(f)) && fade == 30.0f &&
+              ground_floor == std::round(static_cast<float>(111.0 + clear)),
+          "the table has the floor (whole metres), its magic, the fade and the ground's floor");
     check(anchor::kFogFloorOffset == anchor::kHazeOffset + anchor::kHazeRowBytes * anchor::kStations &&
               anchor::kTableBytes == anchor::kFogFloorOffset + 16,
           "after the haze rows (patch_dxil.py FOG_FLOOR)");

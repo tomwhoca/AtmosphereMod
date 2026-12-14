@@ -111,6 +111,10 @@ bool sim_paused();
 // within 50 ms (MSFS 2024's own Toggle Pause key, PAUSE_TOGGLE, no longer pauses). Any thread.
 void toggle_pause();
 
+// The cloud density's clearance above the ground under the aircraft (m; tunables.ini C48, developers;
+// cloud_stations.h kGroundClearM): below it clouds stay as the sim draws them. Any thread.
+void set_ground_clear(float metres);
+
 // How strong the haze from METARs is (T16): 1 as they report, 0..2.
 void set_haze_strength(float strength);
 float haze_strength();

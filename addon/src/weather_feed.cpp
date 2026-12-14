@@ -140,6 +140,7 @@ FILE *g_log = nullptr;
 std::mutex g_mutex;  // guards the fields below
 haze::Inputs g_inputs;
 bool g_have_ground = false;
+double g_ground_clear_m = anchor::kGroundClearM;  // (set_ground_clear)
 double g_last_lat = 0.0, g_last_lon = 0.0;
 bool g_loading = false;              // the sim reports a placeholder position (loading a flight)
 haze::Metar g_held_metar;            // the aircraft's METAR, asked for where the aircraft isn't yet
@@ -1077,26 +1078,48 @@ size_t cloud_anchor_table(std::array<uint8_t, kAnchorTableBytes> &out)
     const double now = now_s();
     g_stations.tick(g_have_ground ? g_last_lat : NAN, g_have_ground ? g_last_lon : NAN, now,
                     g_have_ground ? g_inputs.local_hour : NAN, g_newest_report);
-    // (the in-cloud fog's floor at the aircraft, logged when it changes by 10 m or more or comes from another station)
-    std::string floor_icao;
-    const double floor_m = g_have_ground ? g_stations.fog_floor_at(g_last_lat, g_last_lon, now, &floor_icao) : NAN;
+    // (the cloud density's floor at the aircraft, logged when its rule or station changes, or it moves 50 m)
+    anchor::DensityFloor floor;
+    if (g_have_ground)
+        floor = g_stations.density_floor_at(g_last_lat, g_last_lon, now, g_inputs.ground_km * 1000.0, g_ground_clear_m);
+    static bool logged = false;
+    static int logged_rule = -1;
     static std::string logged_icao;
     static double logged_m = NAN;
-    if (floor_icao != logged_icao || std::isfinite(floor_m) != std::isfinite(logged_m) ||
-        (std::isfinite(floor_m) && std::abs(floor_m - logged_m) >= 10.0))
+    if (!logged || int(floor.rule) != logged_rule || floor.icao != logged_icao ||
+        std::isfinite(floor.floor_m) != std::isfinite(logged_m) ||
+        (std::isfinite(floor.floor_m) && std::abs(floor.floor_m - logged_m) >= 50.0))
     {
-        logged_icao = floor_icao;
-        logged_m = floor_m;
-        if (std::isfinite(floor_m))
-            log("in-cloud fog: none below %.0f m MSL (%s's reported cloud base or vertical visibility)", floor_m,
-                floor_icao.c_str());
+        logged = true;
+        logged_rule = int(floor.rule);
+        logged_icao = floor.icao;
+        logged_m = floor.floor_m;
+        const double ground_m = g_inputs.ground_km * 1000.0;
+        if (!std::isfinite(floor.floor_m))
+            log("cloud density floor: none yet (the ground under the aircraft isn't known): the sim's clouds");
+        else if (floor.rule == anchor::DensityFloor::fog)
+            log("cloud density floor: from the ground (%.0f m MSL), full %.0f m above it (%s reports fog or an obscured "
+                "sky)", floor.floor_m, floor.fade_m, floor.icao.c_str());
+        else if (floor.rule == anchor::DensityFloor::low_deck)
+            log("cloud density floor: %.0f m MSL, %.0f m above the ground (%s's low broken or overcast layer)",
+                floor.floor_m, floor.floor_m - ground_m, floor.icao.c_str());
+        else if (floor.rule == anchor::DensityFloor::reported)
+            log("cloud density floor: %.0f m MSL, %.0f m above the ground (%s's reported cloud base or vertical "
+                "visibility)", floor.floor_m, floor.floor_m - ground_m, floor.icao.c_str());
         else
-            log("in-cloud fog: no floor (no station within %.0f km that reports its clouds)", anchor::kFogFloorKm);
+            log("cloud density floor: %.0f m MSL, %.0f m above the ground (no higher cloud base reported within %.0f km)",
+                floor.floor_m, floor.floor_m - ground_m, anchor::kFogFloorKm);
     }
     // (the haze rows only once the add-on's own values are the weather's too)
     g_stations.table(now, out.data(), g_haze_field && g_have_blend && g_have_target ? &g_haze_blend : nullptr,
-                     floor_m);
+                     g_have_ground ? &floor : nullptr);
     return g_stations.in_use();
+}
+
+void set_ground_clear(float metres)
+{
+    const std::lock_guard lock(g_mutex);
+    g_ground_clear_m = std::clamp(double(metres), 0.0, 2000.0);
 }
 
 void set_haze_field(bool on)

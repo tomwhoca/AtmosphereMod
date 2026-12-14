@@ -3189,7 +3189,7 @@ def apply_cloud_optical(ir: Ir) -> str:
         "  %mod.nf.wi = call float @dx.op.unary.f32(i32 7, float %mod.nf.i1)",
         "  %mod.nf.lq0 = fsub fast float 1.000000e+00, %mod.op.iw",
         f"  %mod.nf.fl0 = fsub fast float {h}, %mod.nfc.h",
-        f"  %mod.nf.fl1 = fmul fast float %mod.nf.fl0, {f32(1.0 / NEAR_FOG_FLOOR_FADE_M)}",
+        "  %mod.nf.fl1 = fmul fast float %mod.nf.fl0, %mod.nfc.fi",
         "  %mod.nf.fl = call float @dx.op.unary.f32(i32 7, float %mod.nf.fl1)",
         "  %mod.nf.lq = fmul fast float %mod.nf.lq0, %mod.nf.fl",
         "  %mod.nf.w = fmul fast float %mod.nf.wi, %mod.nf.lq",  # (the structure's light: liquid clouds)
@@ -3203,7 +3203,7 @@ def apply_cloud_optical(ir: Ir) -> str:
     base = ir.lines[i].replace(f"{prod} = ", "%mod.nf.pb = ", 1)  # (the sim's own: ramp sigma)
     ir.lines[i:i + 1] = lines + [base, f"  {prod} = fadd fast float %mod.nf.pb, %mod.nf.xe"]
     # the density's floor, read once at the entry (finish puts the prologue, with %mod.ah, before it): from
-    # the debug buffer while it's bound (DebugCapture bit 6) and the add-on has written one, else -1e30 (none)
+    # the debug buffer while it's bound (DebugCapture bit 6) and the add-on has written one (FOG_FLOOR), with its fade
     rr = "%dx.types.ResRet.f32"
     entry = next(k for k, l in enumerate(ir.lines) if l.startswith("define void @"))
     ir.lines[entry + 1:entry + 1] = [
@@ -3218,13 +3218,23 @@ def apply_cloud_optical(ir: Ir) -> str:
         "  %mod.nfc.u = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %mod.nfc.uh, "
         "%dx.types.ResourceProperties { i32 4107, i32 0 })",
         f"  %mod.nfc.v = call {rr} @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle %mod.nfc.u, i32 %mod.nfc.at, "
-        "i32 undef, i8 3, i32 4)",
+        "i32 undef, i8 15, i32 4)",
         f"  %mod.nfc.h0 = extractvalue {rr} %mod.nfc.v, 0",
         f"  %mod.nfc.m0 = extractvalue {rr} %mod.nfc.v, 1",
+        f"  %mod.nfc.fd0 = extractvalue {rr} %mod.nfc.v, 2",
+        f"  %mod.nfc.gx0 = extractvalue {rr} %mod.nfc.v, 3",
         "  %mod.nfc.m = bitcast float %mod.nfc.m0 to i32",
         f"  %mod.nfc.ok0 = icmp eq i32 %mod.nfc.m, {FOG_FLOOR_MAGIC}",
         "  %mod.nfc.ok = and i1 %mod.nfc.ok0, %mod.nfc.bound",
-        f"  %mod.nfc.hm = select i1 %mod.nfc.ok, float %mod.nfc.h0, float {f32(-1e30)}",
+        # (the buffer bound but no floor yet, the ground under the aircraft not known: the sim's clouds, FOG_FLOOR_NONE_M;
+        # no buffer: no floor)
+        f"  %mod.nfc.no = select i1 %mod.nfc.bound, float {f32(FOG_FLOOR_NONE_M)}, float {f32(-1e30)}",
+        "  %mod.nfc.hm = select i1 %mod.nfc.ok, float %mod.nfc.h0, float %mod.nfc.no",
+        # its fade (m; NEAR_FOG_FLOOR_FADE_M where the add-on gives none) and the ground's floor
+        "  %mod.nfc.fdp = fcmp fast ogt float %mod.nfc.fd0, 0.000000e+00",
+        "  %mod.nfc.fdo = and i1 %mod.nfc.ok, %mod.nfc.fdp",
+        f"  %mod.nfc.fdm = select i1 %mod.nfc.fdo, float %mod.nfc.fd0, float {f32(NEAR_FOG_FLOOR_FADE_M)}",
+        f"  %mod.nfc.gx = select i1 %mod.nfc.ok, float %mod.nfc.gx0, float {f32(-1e30)}",
         # ... unless the generator's layer family wrote its own lately (LAYER_FLOOR: presets, injected weather)
         f"  %mod.nfc.lat = select i1 %mod.nfc.bound, i32 {LAYER_FLOOR}, i32 0",
         f"  %mod.nfc.lv = call {rr} @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle %mod.nfc.u, i32 %mod.nfc.lat, "
@@ -3241,7 +3251,11 @@ def apply_cloud_optical(ir: Ir) -> str:
         f"  %mod.nfc.lok0 = icmp eq i32 %mod.nfc.lm, {LAYER_FLOOR_MAGIC}",
         "  %mod.nfc.lok1 = and i1 %mod.nfc.lok0, %mod.nfc.fresh",
         "  %mod.nfc.lok = and i1 %mod.nfc.lok1, %mod.nfc.bound",
-        "  %mod.nfc.h = select i1 %mod.nfc.lok, float %mod.nfc.lh, float %mod.nfc.hm",
+        # (the layers' floor no lower than the ground's: a layer from the ground, Active Sky's mist, issue 73)
+        "  %mod.nfc.lx = call float @dx.op.binary.f32(i32 35, float %mod.nfc.lh, float %mod.nfc.gx)",
+        f"  %mod.nfc.fd = select i1 %mod.nfc.lok, float {f32(NEAR_FOG_FLOOR_FADE_M)}, float %mod.nfc.fdm",
+        "  %mod.nfc.fi = fdiv fast float 1.000000e+00, %mod.nfc.fd",
+        "  %mod.nfc.h = select i1 %mod.nfc.lok, float %mod.nfc.lx, float %mod.nfc.hm",
     ]
     return (f"cloud optical thickness: {prod} = ramp * {sigma}, altitude {h}; the cockpit at distance {t}, "
             f"floor at {FOG_FLOOR:#x}")
@@ -7067,6 +7081,14 @@ assert HAZE_ROWS + HAZE_ROW_BYTES * ANCHOR_STATIONS <= CLOUD_GEN_REGION + CG_END
 # inside of the cloud (2,900 m of mist under the deck became ~20 m; capture 637 at EDDW: OVC003 from 62 m MSL).
 FOG_FLOOR = HAZE_ROWS + HAZE_ROW_BYTES * ANCHOR_STATIONS
 FOG_FLOOR_MAGIC = 0x524F4C46  # 'FLOR'
+# Since 14 Dec never on the ground (issue 73, and reports with live weather: a mist layer on the ground with a cloud's
+# density wherever the floor was missing or below the ground). The add-on always writes a floor once it knows the
+# ground under the aircraft (cloud_stations.h density_floor_at): that ground + a clearance (150 m), or the reported
+# base where that is higher; from the ground up only with fog or an obscured sky reported at the aircraft's own
+# station, from a low BKN/OVC base with that. After the magic: float fade (m, the density fades in over it above the
+# floor; NEAR_FOG_FLOOR_FADE_M if 0), float the ground's floor (ground + clearance), which the layers' floor
+# (LAYER_FLOOR) never goes below. With the buffer bound and no floor written yet, the sim's clouds (FOG_FLOOR_NONE_M).
+FOG_FLOOR_NONE_M = 1e30
 assert FOG_FLOOR + 16 <= CLOUD_GEN_REGION + CG_END
 # ... but the METARs describe the live weather only. With layer weather (presets, injected weather: Active Sky) the
 # generator's layer family writes its own from the layers it's given, the lowest covered layer's base (m MSL; above
