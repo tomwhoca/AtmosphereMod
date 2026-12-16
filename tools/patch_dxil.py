@@ -10117,7 +10117,11 @@ GLOW_VIEW_PIECES = GLOW_VIEW_SAMPLES + GLOW_SLICES - 1   # the view cut at its s
                           # height: a piece lies between two slices, where the map is linear in k. (Points at the
                           # shares' middles alone stand at fixed distances from the camera: seen from above each
                           # crossed the bright layer over the lights on a ring around the camera, capture 1566; the
-                          # lab on that map: 5-22 % off the fine sum from 150-400 m up, cut 1-5 %.)
+                          # lab on that map: 5-22 % off the fine sum from 150-400 m up, cut 1-5 %.) The most a
+                          # view has: a loop runs once a piece, 12-14 times for a view from the ground.
+GLOW_SHARE_M = 0.5        # a view shorter than GLOW_VIEW_SAMPLES of these has a share for each begun one only (the
+                          # cockpit's walls a metre off: 2-3 passes for 12. The lab on capture 1583's map, views of
+                          # 0.5-18 m: within 0.9 % of the fine sum, 12 shares 0.5 %; a share per 3 m was up to 6 % off)
 GLOW_EDGE_CELLS = 8.0     # the map fades out over its outer cells
 
 
@@ -11589,59 +11593,50 @@ def glow_frame(gg: Emitter, uav: str, anchor: list, before: tuple | None = None)
     return plane, [gg.sub(read[c], anchor[c]) for c in range(3)]
 
 
-def emit_ground_glow(gg: Emitter, uav: str, points: list, lost: str, anchor: list, strength: str,
-                     before: tuple | None = None, weights: list | None = None, frame: tuple | None = None) -> list[str]:
-    """The airport glow map's light in the fog along a view (GLOW_*, LIGHT_POINT's comment): at each of `points`
-    (camera-relative, placed by the view's transmittance: each an equal share of what the fog scatters toward the
-    eye) the map's value, bilinear in its cell and between its two slices (in k = log(1 + h / GLOW_HEIGHT0) /
+def glow_point(gg: Emitter, uav: str, p: list, frame: tuple, weight: str) -> list[str]:
+    """The airport glow map's light at p (camera-relative; frame: glow_frame's) times weight (GLOW_*, LIGHT_POINT's
+    comment): the map's value, bilinear in its cell and between its two slices (in k = log(1 + h / GLOW_HEIGHT0) /
     log(GLOW_HEIGHT_BASE); above the top slice falling as 1 / h^2; below the plane as on it), 0 beyond the map
-    (fading over its outer GLOW_EDGE_CELLS); their mean times lost (1 - the view's transmittance) times strength
-    / 4 pi. Every index is clamped into the map: no read outside GLOW_REGION's cells.
-    before (an i1, the header's fourth word): while that i1 is false the anchor's place is the map's anchor before's
-    (its place at the read in the header's spare words: the map changed its anchor, the new one hasn't written yet).
-    weights: each point's share of the view (they sum to 1) in place of equal shares. frame: glow_frame's, when the
-    caller has read it."""
-    plane, off = frame if frame is not None else glow_frame(gg, uav, anchor, before)
+    (fading over its outer GLOW_EDGE_CELLS). Every index is clamped into the map: no read outside GLOW_REGION's
+    cells. The fog's light along a view: the sum over the view's pieces (each weighted by its share of what the fog
+    scatters toward the eye) times lost (1 - the view's transmittance) times strength / 4 pi."""
+    plane, off = frame
     n, top = GLOW_N, GLOW_HEIGHT0 * (GLOW_HEIGHT_BASE ** (GLOW_SLICES - 1) - 1.0)
     total = [None] * 3
-    for i_p, p in enumerate(points):
-        q = [gg.add(p[c], off[c]) for c in range(3)]
-        f = [gg.mad(q[c], 1.0 / GLOW_CELL_M, n / 2 - 0.5) for c in (0, 2)]
-        edge = gg.sat(gg.mul(gg.min(gg.min(f[0], gg.sub(n - 1.0, f[0])), gg.min(f[1], gg.sub(n - 1.0, f[1]))),
-                             1.0 / GLOW_EDGE_CELLS))
-        cl = [gg.min(gg.max(x, 0.0), n - 1.0) for x in f]
-        ic = [gg.new(f"fptoui float {x} to i32") for x in cl]
-        fr = [gg.sub(cl[c], gg.new(f"uitofp i32 {ic[c]} to float")) for c in range(2)]
-        hp = gg.max(gg.sub(q[1], gg.mad(plane[2], q[2], gg.mad(plane[1], q[0], plane[0]))), 0.0)
-        uc = gg.min(gg.mul(gg.unary(23, gg.mad(hp, 1.0 / GLOW_HEIGHT0, 1.0)), 1.0 / math.log2(GLOW_HEIGHT_BASE)),
-                    GLOW_SLICES - 1.0)
-        k0 = gg.new(f"fptoui float {uc} to i32")
-        k = gg.new(f"select i1 {gg.new(f'icmp ugt i32 {k0}, {GLOW_SLICES - 2}')}, i32 {GLOW_SLICES - 2}, i32 {k0}")
-        fk = gg.sub(uc, gg.new(f"uitofp i32 {k} to float"))
-        over = gg.div(top, gg.max(hp, top))
-        wp = gg.mul(edge, gg.mul(over, over))
-        if weights is not None:
-            wp = gg.mul(wp, weights[i_p])
-        row = gg.new(f"add i32 {gg.new(f'mul i32 {k}, {n}')}, {ic[0]}")
-        cell = gg.new(f"add i32 {gg.new(f'mul i32 {row}, {n}')}, {ic[1]}")
-        addr = gg.new(f"add i32 {gg.new(f'shl i32 {cell}, 4')}, {GLOW_REGION + GLOW_HEADER}")
-        gu, gv = gg.sub(1.0, fr[0]), gg.sub(1.0, fr[1])
-        bil = [gg.mul(gu, gv), gg.mul(fr[0], gv), gg.mul(gu, fr[1]), gg.mul(fr[0], fr[1])]
-        for s, ws in ((0, gg.mul(gg.sub(1.0, fk), wp)), (1, gg.mul(fk, wp))):
-            a = addr if s == 0 else gg.new(f"add i32 {addr}, {16 * n * n}")
-            quad = gg.new(f"call %dx.types.ResRet.f32 @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle {uav}, "
-                          f"i32 {a}, i32 undef, i8 15, i32 4)")
-            for c in range(4):
-                w = gg.new(f"bitcast float {gg.new(f'extractvalue %dx.types.ResRet.f32 {quad}, {c}')} to i32")
-                ex = gg.new(f"lshr i32 {w}, 27")
-                e = gg.new(f"shl i32 {gg.new(f'add i32 {ex}, {127 - GLOW_PACK_BIAS}')}, 23")
-                wt = gg.mul(gg.mul(bil[c], ws), gg.new(f"bitcast i32 {e} to float"))
-                for ch in range(3):
-                    sh = w if ch == 0 else gg.new(f"lshr i32 {w}, {9 * ch}")
-                    v = gg.new(f"uitofp i32 {gg.new(f'and i32 {sh}, 511')} to float")
-                    total[ch] = gg.mul(v, wt) if total[ch] is None else gg.mad(v, wt, total[ch])
-    scale = gg.mul(gg.mul(strength, lost), 1.0 / ((len(points) if weights is None else 1.0) * 4.0 * math.pi))
-    return [gg.mul(total[c], scale) for c in range(3)]
+    q = [gg.add(p[c], off[c]) for c in range(3)]
+    f = [gg.mad(q[c], 1.0 / GLOW_CELL_M, n / 2 - 0.5) for c in (0, 2)]
+    edge = gg.sat(gg.mul(gg.min(gg.min(f[0], gg.sub(n - 1.0, f[0])), gg.min(f[1], gg.sub(n - 1.0, f[1]))),
+                         1.0 / GLOW_EDGE_CELLS))
+    cl = [gg.min(gg.max(x, 0.0), n - 1.0) for x in f]
+    ic = [gg.new(f"fptoui float {x} to i32") for x in cl]
+    fr = [gg.sub(cl[c], gg.new(f"uitofp i32 {ic[c]} to float")) for c in range(2)]
+    hp = gg.max(gg.sub(q[1], gg.mad(plane[2], q[2], gg.mad(plane[1], q[0], plane[0]))), 0.0)
+    uc = gg.min(gg.mul(gg.unary(23, gg.mad(hp, 1.0 / GLOW_HEIGHT0, 1.0)), 1.0 / math.log2(GLOW_HEIGHT_BASE)),
+                GLOW_SLICES - 1.0)
+    k0 = gg.new(f"fptoui float {uc} to i32")
+    k = gg.new(f"select i1 {gg.new(f'icmp ugt i32 {k0}, {GLOW_SLICES - 2}')}, i32 {GLOW_SLICES - 2}, i32 {k0}")
+    fk = gg.sub(uc, gg.new(f"uitofp i32 {k} to float"))
+    over = gg.div(top, gg.max(hp, top))
+    wp = gg.mul(gg.mul(edge, gg.mul(over, over)), weight)
+    row = gg.new(f"add i32 {gg.new(f'mul i32 {k}, {n}')}, {ic[0]}")
+    cell = gg.new(f"add i32 {gg.new(f'mul i32 {row}, {n}')}, {ic[1]}")
+    addr = gg.new(f"add i32 {gg.new(f'shl i32 {cell}, 4')}, {GLOW_REGION + GLOW_HEADER}")
+    gu, gv = gg.sub(1.0, fr[0]), gg.sub(1.0, fr[1])
+    bil = [gg.mul(gu, gv), gg.mul(fr[0], gv), gg.mul(gu, fr[1]), gg.mul(fr[0], fr[1])]
+    for s, ws in ((0, gg.mul(gg.sub(1.0, fk), wp)), (1, gg.mul(fk, wp))):
+        a = addr if s == 0 else gg.new(f"add i32 {addr}, {16 * n * n}")
+        quad = gg.new(f"call %dx.types.ResRet.f32 @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle {uav}, "
+                      f"i32 {a}, i32 undef, i8 15, i32 4)")
+        for c in range(4):
+            w = gg.new(f"bitcast float {gg.new(f'extractvalue %dx.types.ResRet.f32 {quad}, {c}')} to i32")
+            ex = gg.new(f"lshr i32 {w}, 27")
+            e = gg.new(f"shl i32 {gg.new(f'add i32 {ex}, {127 - GLOW_PACK_BIAS}')}, 23")
+            wt = gg.mul(gg.mul(bil[c], ws), gg.new(f"bitcast i32 {e} to float"))
+            for ch in range(3):
+                sh = w if ch == 0 else gg.new(f"lshr i32 {w}, {9 * ch}")
+                v = gg.new(f"uitofp i32 {gg.new(f'and i32 {sh}, 511')} to float")
+                total[ch] = gg.mul(v, wt) if total[ch] is None else gg.mad(v, wt, total[ch])
+    return total
 
 
 def patch_lamp_merge(text: str) -> tuple[str, str]:
@@ -12148,11 +12143,12 @@ def apply_lamp_merge(ir: Ir) -> str:
     pg.lines.append(f"  %mod.lmn.lost = fadd fast float {lost}, {zero}")
     px_lines, pf_lines = pg.lines[:px_end], pg.lines[px_end:]
     gg = Emitter("gg.")
-    # (its own pieces of the view, GLOW_VIEW_PIECES. In u, the share of what the fog scatters toward the eye that
-    # lies before a place (0 at the camera, 1 at the view's end): cut at i / GLOW_VIEW_SAMPLES and where the view
-    # crosses a slice's height above the lights' plane; a piece from each cut to the next one after it (of equal
-    # cuts the shares' first, then the slices' in their order: every piece once, the pieces' shares sum to 1), its
-    # point at its middle in u, its weight its length in u. The names: the test seeds and reads them.)
+    # (its own pieces of the view. In u, the share of what the fog scatters toward the eye that lies before a place
+    # (0 at the camera, 1 at the view's end), the view is cut at i / its shares' number and where it crosses a
+    # slice's height above the lights' plane. A loop, once a piece: from b (0 at first) to the nearest cut after
+    # it, the next share's boundary or a slice's; the piece's point at its middle in u, its weight its length in
+    # u. Each pass takes a share's boundary or a slice's cut beyond b: at most GLOW_VIEW_PIECES passes (the count
+    # ends it too). The names: the test seeds and reads them.)
     g_frame = glow_frame(gg, U, g_anchor, before=("%mod.lmn.gnew", g_h3))
     g_plane, g_off = g_frame
     gg.lines.append(f"  %mod.lmn.gend = fadd fast float {s1}, 0.000000e+00")
@@ -12167,34 +12163,40 @@ def apply_lamp_merge(ir: Ir) -> str:
     for k_ in range(1, GLOW_SLICES):
         sk = gg.min(gg.max(gg.mul(gg.sub(GLOW_HEIGHT0 * (GLOW_HEIGHT_BASE ** k_ - 1.0), "%mod.lmn.ghe"), irise), 0.0),
                     "%mod.lmn.gend")
-        cuts.append(gg.sat(gg.mul(gg.sub(1.0, gg.exp2(gg.mul(fog_linear(gg, sk), NEG_LOG2E))), ilost)))
-    pieces = []
-    for i_ in range(GLOW_VIEW_SAMPLES):
-        b, nx = i_ / GLOW_VIEW_SAMPLES, (i_ + 1) / GLOW_VIEW_SAMPLES
-        for u_ in cuts:
-            nx = gg.min(nx, gg.select(gg.cmp("oge", u_, b), u_, 1.0))
-        pieces.append((b, nx))
-    for a_, u_ in enumerate(cuts):
-        nx = 1.0
-        for i_ in range(1, GLOW_VIEW_SAMPLES):
-            nx = gg.min(nx, gg.select(gg.cmp("olt", u_, i_ / GLOW_VIEW_SAMPLES), i_ / GLOW_VIEW_SAMPLES, 1.0))
-        for c_, w_ in enumerate(cuts):
-            if c_ != a_:
-                nx = gg.min(nx, gg.select(gg.cmp("ogt" if c_ < a_ else "oge", w_, u_), w_, 1.0))
-        pieces.append((u_, nx))
-    need(len(pieces) == GLOW_VIEW_PIECES, "the glow's pieces")
-    for i_, (b, nx) in enumerate(pieces):
-        gg.lines.append(f"  %mod.lmn.gw{i_} = fsub fast float {gg.lit(nx)}, {gg.lit(b)}")
-        um = gg.mul(gg.add(nx, b), 0.5)
-        ti = gg.mul(gg.unary(23, gg.max(gg.sub(1.0, gg.mul("%mod.lmn.lost", um)), 1e-30)), -math.log(2.0))
-        gg.lines.append(f"  %mod.lmn.gs{i_} = call float @dx.op.binary.f32(i32 36, float "
-                        f"{gg.max(fog_inverse(gg, ti), 0.0)}, float %mod.lmn.gend)")
-        for c in range(3):
-            gg.lines.append(f"  %mod.lmn.gp{i_}{c} = fmul fast float %mod.lmn.gs{i_}, {d[c]}")
-    ground = emit_ground_glow(gg, U, [[f"%mod.lmn.gp{i_}{c}" for c in range(3)] for i_ in range(GLOW_VIEW_PIECES)],
-                              "%mod.lmn.lost", g_anchor, g_strength, before=("%mod.lmn.gnew", g_h3),
-                              weights=[f"%mod.lmn.gw{i_}" for i_ in range(GLOW_VIEW_PIECES)], frame=g_frame)
-    GG, PFJ = "%mod.gg.go", "%mod.lm.pfj"
+        gg.lines.append(f"  %mod.lmn.vu{k_} = call float @dx.op.unary.f32(i32 7, float "
+                        f"{gg.mul(gg.sub(1.0, gg.exp2(gg.mul(fog_linear(gg, sk), NEG_LOG2E))), ilost)})")
+        cuts.append(f"%mod.lmn.vu{k_}")
+    # (the view's shares: GLOW_VIEW_SAMPLES, fewer for a short view, GLOW_SHARE_M)
+    shares = gg.min(gg.max(gg.add(gg.unary(27, gg.mul("%mod.lmn.gend", 1.0 / GLOW_SHARE_M)), 1.0), 1.0),
+                    float(GLOW_VIEW_SAMPLES))
+    gg.lines.append(f"  %mod.lmn.vfn = fadd fast float {shares}, 0.000000e+00")
+    gg.lines.append(f"  %mod.lmn.vifn = fdiv fast float {f32(1.0)}, %mod.lmn.vfn")
+    gv = Emitter("gv.")
+    ns = gv.select(gv.cmp("oge", "%mod.lmn.vfi", "%mod.lmn.vfn"), 1.0, gv.mul("%mod.lmn.vfi", "%mod.lmn.vifn"))
+    nx = ns
+    for u_ in cuts:
+        nx = gv.min(nx, gv.select(gv.cmp("ogt", u_, "%mod.lmn.vb"), u_, 1.0))
+    gv.lines.append(f"  %mod.lmn.vnx = fadd fast float {nx}, 0.000000e+00")
+    gv.lines.append(f"  %mod.lmn.vfi1 = select i1 {gv.cmp('oge', '%mod.lmn.vnx', ns)}, float "
+                    f"{gv.add('%mod.lmn.vfi', 1.0)}, float %mod.lmn.vfi")
+    gv.lines.append("  %mod.lmn.vw = fsub fast float %mod.lmn.vnx, %mod.lmn.vb")
+    um = gv.mul(gv.add("%mod.lmn.vnx", "%mod.lmn.vb"), 0.5)
+    ti = gv.mul(gv.unary(23, gv.max(gv.sub(1.0, gv.mul("%mod.lmn.lost", um)), 1e-30)), -math.log(2.0))
+    gv.lines.append(f"  %mod.lmn.vs = call float @dx.op.binary.f32(i32 36, float "
+                    f"{gv.max(fog_inverse(gv, ti), 0.0)}, float %mod.lmn.gend)")
+    for c in range(3):
+        gv.lines.append(f"  %mod.lmn.vp{c} = fmul fast float %mod.lmn.vs, {d[c]}")
+    g_light = glow_point(gv, U, [f"%mod.lmn.vp{c}" for c in range(3)], g_frame, "%mod.lmn.vw")
+    for c in range(3):
+        gv.lines.append(f"  %mod.lmn.vq{c} = fadd fast float %mod.lmn.va{c}, {g_light[c]}")
+    gv.lines.append("  %mod.lmn.vn1 = add i32 %mod.lmn.vn, 1")
+    gv.lines.append(f"  %mod.lmn.vmore = and i1 {gv.cmp('olt', '%mod.lmn.vnx', 1.0)}, "
+                    f"{gv.new(f'icmp ult i32 %mod.lmn.vn1, {GLOW_VIEW_PIECES}')}")
+    gx = Emitter("gx.")
+    g_scale = gx.mul(gx.mul(g_strength, "%mod.lmn.lost"), 1.0 / (4.0 * math.pi))
+    for c in range(3):
+        gx.lines.append(f"  %mod.lmn.vx{c} = fmul fast float %mod.lmn.vq{c}, {g_scale}")
+    GG, GL, GX, PFJ = "%mod.gg.go", "%mod.gg.loop", "%mod.gg.end", "%mod.lm.pfj"
     # ---- the blocks: head -> go (the header) -> px (the pixel: cloud or fog there?) -> pf (the profile) -> loop ->
     # lamp -> lmg.go (the glow) -> mid -> lmm.go (the widened stretch's points and bound) -> lmf.go (its light) ->
     # mjoin -> lmo.go (the cone's stretch's points and bound) -> lmp.go (its light) -> lend -> next -> done -> join
@@ -12207,8 +12209,15 @@ def apply_lamp_merge(ir: Ir) -> str:
         f"  br i1 %mod.lmn.any, label {PX}, label {DONE}", "", f"{PX[1:]}:"] + px_lines + [
         f"  br i1 %mod.lmn.mist, label {PF}, label {DONE}", "", f"{PF[1:]}:"] + pf_lines + [
         f"  br i1 %mod.lmn.gmap, label {GG}, label {PFJ}", "", f"{GG[1:]}:"] + gg.lines + [
+        f"  br label {GL}", "", f"{GL[1:]}:",
+        f"  %mod.lmn.vb = phi float [ %mod.lmn.vnx, {GL} ], [ {zero}, {GG} ]",
+        f"  %mod.lmn.vfi = phi float [ %mod.lmn.vfi1, {GL} ], [ {f32(1.0)}, {GG} ]",
+        f"  %mod.lmn.vn = phi i32 [ %mod.lmn.vn1, {GL} ], [ 0, {GG} ]",
+        *[f"  %mod.lmn.va{c} = phi float [ %mod.lmn.vq{c}, {GL} ], [ {zero}, {GG} ]" for c in range(3)],
+    ] + gv.lines + [
+        f"  br i1 %mod.lmn.vmore, label {GL}, label {GX}", "", f"{GX[1:]}:"] + gx.lines + [
         f"  br label {PFJ}", "", f"{PFJ[1:]}:",
-        *[f"  %mod.lmn.gg{c} = phi float [ {ground[c]}, {GG} ], [ {zero}, {PF} ]" for c in range(3)],
+        *[f"  %mod.lmn.gg{c} = phi float [ %mod.lmn.vx{c}, {GX} ], [ {zero}, {PF} ]" for c in range(3)],
         "  %mod.lmn.lgo = and i1 %mod.lmn.fog, %mod.lmn.has",
         f"  br i1 %mod.lmn.lgo, label {LOOP}, label {DONE}", "", f"{LOOP[1:]}:",
         f"  {j} = phi i32 [ 0, {PFJ} ], [ %mod.lmn.j1, {NEXT} ]",

@@ -60,6 +60,36 @@ int main(int argc, char **argv)
     const auto t0 = std::chrono::steady_clock::now();
     glow_map::build(lights, 0.0f, 0.0f, map);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    {
+        // Shared among threads: the same map to the bit. Built of a part of the lights, the rest added: the same
+        // but for the sums' order.
+        glow_map::Map threaded, parts;
+        const auto t1 = std::chrono::steady_clock::now();
+        glow_map::build(lights, 0.0f, 0.0f, threaded, 4);
+        const double ms4 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+        const std::vector<glow_map::Light> first(lights.begin(), lights.begin() + lights.size() * 2 / 3),
+            rest(lights.begin() + lights.size() * 2 / 3, lights.end());
+        glow_map::prepare(lights, 0.0f, 0.0f, parts);
+        glow_map::splat(first, parts, 3);
+        glow_map::splat(rest, parts);
+        float most = 0.0f, off = 0.0f;
+        for (size_t i = 0; i < map.rgb.size(); ++i)
+        {
+            most = std::max(most, map.rgb[i]);
+            off = std::max(off, std::abs(parts.rgb[i] - map.rgb[i]));
+        }
+        const bool same = threaded.rgb.size() == map.rgb.size() &&
+                          std::memcmp(threaded.rgb.data(), map.rgb.data(), map.rgb.size() * 4) == 0 &&
+                          std::memcmp(threaded.plane, map.plane, 12) == 0;
+        if (!same || !(off <= 1e-5f * most))
+        {
+            std::fprintf(stderr, "the map in parts: threaded the same %d, added later off by %g of %g\n", int(same),
+                         double(off), double(most));
+            return 4;
+        }
+        std::cout << "4 threads: " << ms4 << " ms, the same map; in two parts: off by " << off / std::max(most, 1e-30f)
+                  << " of its brightest\n";
+    }
     std::ofstream out(argv[2], std::ios::binary);
     const float n = float(lights.size());
     out.write(reinterpret_cast<const char *>(&n), 4);

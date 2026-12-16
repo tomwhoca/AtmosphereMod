@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <thread>
 #include <vector>
 
 namespace glow_map
@@ -228,8 +229,13 @@ inline float kernel(float r, float soft = kSoftM)
 // lamps of one read are all different (a mast's heads stand closer than that).
 struct LampMemory
 {
-    std::vector<Light> lamps;
-    void clear() { lamps.clear(); }
+    std::vector<Light> lamps;  // (in the order they were first seen: a new one goes to the end)
+    uint32_t epoch = 0;        // goes up when lamps leave: until then the first n lamps stay the same n
+    void clear()
+    {
+        lamps.clear();
+        ++epoch;
+    }
     void shift(const float *d)  // (to another reference: d = the old one's place less the new one's)
     {
         for (Light &l : lamps)
@@ -249,9 +255,12 @@ struct LampMemory
             c[5] = int32_t(std::floor(l.place[2])) + dz;
             return c;
         };
+        const size_t before = lamps.size();
         lamps.erase(std::remove_if(lamps.begin(), lamps.end(), [&](const Light &l) {
                         return !(std::hypot(l.place[0] + ref[0], l.place[2] + ref[2]) < kLightsReachM);
                     }), lamps.end());
+        if (lamps.size() != before)
+            ++epoch;
         std::map<Cell, std::vector<size_t>> cells;
         for (size_t i = 0; i < lamps.size(); ++i)
             cells[cell_of(lamps[i], 0, 0, 0)].push_back(i);
@@ -285,8 +294,8 @@ struct LampMemory
     }
 };
 
-// The map around (cx, cz): every light's kernel splatted into the cells in its reach.
-inline void build(const std::vector<Light> &lights, float cx, float cz, Map &map)
+// An empty map around (cx, cz) with the lights' plane.
+inline void prepare(const std::vector<Light> &lights, float cx, float cz, Map &map)
 {
     // The plane by least squares (normal equations; level through the mean when the lights don't span one). Of the
     // airport list's lights (on the ground) when there are any: lamps stand on masts and roofs.
@@ -326,7 +335,13 @@ inline void build(const std::vector<Light> &lights, float cx, float cz, Map &map
     map.origin[0] = cx - 0.5f * kN * kCellM;
     map.origin[1] = cz - 0.5f * kN * kCellM;
     map.rgb.assign(size_t(kSlices) * kN * kN * 3, 0.0f);
+}
 
+// The lights' kernels added to a prepared map: every light's into the cells in its reach. A map with lights in it
+// takes more (lamps the sim showed later: the same sums as a map built of all of them at once, but for their order).
+// threads: the map's rows shared out among that many; each cell's sum is the same whatever their number.
+inline void splat(const std::vector<Light> &lights, Map &map, int threads = 1)
+{
     // The kernel by distance, a table (linear between entries of kTableStepM).
     constexpr float kTableStepM = 0.25f;
     static std::vector<float> list_table, lamp_table;
@@ -344,12 +359,13 @@ inline void build(const std::vector<Light> &lights, float cx, float cz, Map &map
     for (int k = 0; k < kSlices; ++k)
         heights[k] = slice_height(k);
     const int reach = int(std::ceil(kReachM / kCellM));
+    const auto rows = [&](int x_first, int x_end) {
     for (const Light &l : lights)
     {
         const bool one_way = l.way[0] != 0.0f || l.way[1] != 0.0f || l.way[2] != 0.0f;
         const std::vector<float> &table = has_key(l) ? list_table : lamp_table;
         const int ix = int(std::floor((l.place[0] - map.origin[0]) / kCellM)), iz = int(std::floor((l.place[2] - map.origin[1]) / kCellM));
-        for (int x = std::max(0, ix - reach); x <= std::min(kN - 1, ix + reach + 1); ++x)
+        for (int x = std::max(x_first, ix - reach); x <= std::min(x_end - 1, ix + reach + 1); ++x)
         {
             const float px = map.origin[0] + (float(x) + 0.5f) * kCellM, dx = px - l.place[0];
             for (int z = std::max(0, iz - reach); z <= std::min(kN - 1, iz + reach + 1); ++z)
@@ -379,6 +395,23 @@ inline void build(const std::vector<Light> &lights, float cx, float cz, Map &map
             }
         }
     }
+    };
+    threads = std::max(1, std::min(threads, kN / 8));
+    if (threads == 1)
+        return rows(0, kN);
+    std::vector<std::thread> pool;
+    for (int t = 1; t < threads; ++t)
+        pool.emplace_back(rows, kN * t / threads, kN * (t + 1) / threads);
+    rows(0, kN / threads);
+    for (std::thread &t : pool)
+        t.join();
+}
+
+// The map around (cx, cz) of the lights.
+inline void build(const std::vector<Light> &lights, float cx, float cz, Map &map, int threads = 1)
+{
+    prepare(lights, cx, cz, map);
+    splat(lights, map, threads);
 }
 
 // ---- What the shaders read (tools/patch_dxil.py, GLOW_*): a header of kHeaderBytes, then per slice, x, z four

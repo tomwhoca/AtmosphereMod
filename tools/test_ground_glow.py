@@ -69,8 +69,11 @@ def model(packed, points, anchor_now, lost, weights):
 
 
 def cut_model(tau, s1, eye_h, rise, lost):
-    """The view's pieces (patch_dxil GLOW_VIEW_PIECES) in float64: their weights and their points' distances."""
-    n, knots = P.GLOW_VIEW_SAMPLES, np.array((0.0,) + P.FOG_PROFILE_D)
+    """A view's cuts in u (patch_dxil GLOW_VIEW_PIECES) in float64: the shares' boundaries and the slices' cuts, and
+    the fog's inverse (u -> the distance along the view)."""
+    knots = np.array((0.0,) + P.FOG_PROFILE_D)
+    # (a short view's shares: one for each begun GLOW_SHARE_M)
+    n = np.clip(np.floor(s1.astype(F) * F(1.0 / P.GLOW_SHARE_M)).astype(float) + 1, 1, P.GLOW_VIEW_SAMPLES)
     tk = np.column_stack([np.zeros(len(s1)), tau])
     slopes = (tk[:, 1:] - tk[:, :-1]) / (knots[1:] - knots[:-1])
     rows = np.arange(len(s1))
@@ -79,31 +82,16 @@ def cut_model(tau, s1, eye_h, rise, lost):
         i = np.clip(np.searchsorted(knots, s, side="right") - 1, 0, 3)
         return np.maximum(slopes[rows, i] * (s - knots[i]) + tk[rows, i], 0)
 
-    def inverse(t):
+    def place(u):
+        t = -np.log(np.maximum(1 - lost * u, 1e-30))
         i = np.clip((t[:, None] >= tk[:, 1:4]).sum(1), 0, 3)
-        return (t - tk[rows, i]) / np.maximum(slopes[rows, i], 1e-6) + knots[i]
+        return np.clip((t - tk[rows, i]) / np.maximum(slopes[rows, i], 1e-6) + knots[i], 0, s1)
     rise = np.where(rise * rise < 1e-12, 1e-6, rise)
-    cuts = []
+    cuts = [np.minimum(i / n, 1.0) for i in range(P.GLOW_VIEW_SAMPLES + 1)]
     for k in range(1, P.GLOW_SLICES):
         sk = np.clip((P.GLOW_HEIGHT0 * (P.GLOW_HEIGHT_BASE ** k - 1) - eye_h) / rise, 0, s1)
         cuts.append(np.clip((1 - np.exp(-forward(sk))) / np.maximum(lost, 1e-30), 0, 1))
-    pieces = []
-    for i in range(n):
-        nx = np.full(len(s1), (i + 1) / n)
-        for u in cuts:
-            nx = np.minimum(nx, np.where(u >= i / n, u, 1.0))
-        pieces.append((np.full(len(s1), i / n), nx))
-    for a, u in enumerate(cuts):
-        nx = np.ones(len(s1))
-        for i in range(1, n):
-            nx = np.minimum(nx, np.where(u < i / n, i / n, 1.0))
-        for c, w in enumerate(cuts):
-            if c != a:
-                nx = np.minimum(nx, np.where((w > u) if c < a else (w >= u), w, 1.0))
-        pieces.append((u, nx))
-    ws = np.stack([nx - b for b, nx in pieces], 1)
-    ss = np.stack([np.clip(inverse(-np.log(np.maximum(1 - lost * 0.5 * (b + nx), 1e-30))), 0, s1) for b, nx in pieces], 1)
-    return ws, ss, np.stack(cuts, 1)
+    return np.stack(cuts, 1), place, n
 
 
 def main():
@@ -130,9 +118,7 @@ def main():
     wts = (wts / wts.sum(1, keepdims=True)).astype(F)
     want = model(packed, [np.nan_to_num(p.astype(float), nan=-1e9) for p in pts], anchor_now.astype(float), lost.astype(float),
                  wts.T.astype(float))
-    seeds = {f"%mod.lmn.gp{i}{c}": pts[i][:, c] for i in range(len(pts)) for c in range(3)}
-    seeds.update({f"%mod.lmn.gw{i}": wts[:, i] for i in range(len(pts))})
-    seeds["%mod.lmn.lost"] = lost
+    seeds = {"%mod.lmn.lost": lost}
     # the cuts' own check: views from above and below the slices, level ones, in fog of every kind
     tau = np.cumsum(rng.uniform(0, 1, (LANES, 4)) * rng.choice([0.0, 0.02, 0.3, 2.0], (LANES, 1)), 1).astype(F)
     tau[:20] = 0.0
@@ -144,8 +130,8 @@ def main():
     c_lost = (1 - np.exp(-tau[:, 3].astype(float) * rng.uniform(0.2, 1, LANES))).astype(F)
     cut_seeds = {f"%mod.lmn.tau{i}": tau[:, i] for i in range(4)}
     cut_seeds.update({"%mod.lmn.gend": c_s1, "%mod.lmn.ghe": c_eye, "%mod.lmn.grise": c_rise, "%mod.lmn.lost": c_lost})
-    cut_w, cut_s, cut_u = cut_model(tau.astype(float), c_s1.astype(float), c_eye.astype(float), c_rise.astype(float),
-                                    c_lost.astype(float))
+    cut_u, cut_place, cut_n = cut_model(tau.astype(float), c_s1.astype(float), c_eye.astype(float), c_rise.astype(float),
+                                 c_lost.astype(float))
 
     def buffer(mark=None, magic=True, strength=None, before=None):
         w = np.zeros(P.GLOW_REGION // 4 + len(packed), np.uint32)
@@ -177,40 +163,79 @@ def main():
             continue
         on = 64 | P.OWN_LIGHTS_BIT | P.GROUND_GLOW_BIT | frame << 16
 
-        def run(flags, buf, names):
-            e = Ev(patched, {"b0 space50": mod_params(flags)}, dict(seeds), buffer=buf, dxil_minmax=True)
+        def run(flags, buf, names, more=None):
+            e = Ev(patched, {"b0 space50": mod_params(flags)}, {**seeds, **(more or {})}, buffer=buf, dxil_minmax=True)
             return [np.broadcast_to(np.asarray(e(nm)), (LANES,)) for nm in names]
-        e = Ev(patched, {"b0 space50": mod_params(on)}, dict(cut_seeds), buffer=buffer(), dxil_minmax=True)
-        gw = np.stack([np.broadcast_to(np.asarray(e(f"%mod.lmn.gw{i}")), (LANES,)) for i in range(P.GLOW_VIEW_PIECES)], 1).astype(float)
-        gs = np.stack([np.broadcast_to(np.asarray(e(f"%mod.lmn.gs{i}")), (LANES,)) for i in range(P.GLOW_VIEW_PIECES)], 1).astype(float)
-        # (a cut within rounding of another or of a share's boundary may fall on its other side: the same pieces
-        # in another order; those views count for the sum only)
-        near = np.abs(cut_u[:, :, None] - np.concatenate([cut_u, np.tile(np.arange(P.GLOW_VIEW_SAMPLES + 1) / P.GLOW_VIEW_SAMPLES,
-                                                                           (LANES, 1))], 1)[:, None, :])
-        for a in range(cut_u.shape[1]):
-            near[:, a, a] = 1.0
-        near[near == 0] = 1.0   # (equal cuts, as at a view's ends: their order is set)
-        clear = near.min((1, 2)) > 1e-4
-        same = (np.abs(gw - cut_w)[clear].max() < 2e-5
-                and (np.abs(gs - cut_s) / (1 + cut_s) * (cut_w > 1e-3))[clear].max() < 2e-3)
-        check(f"{name}: a view's {P.GLOW_VIEW_PIECES} pieces: none negative, their shares sum to 1; as the model's in "
-              f"{int(clear.sum())} views", gw.min() >= 0 and np.abs(gw.sum(1) - 1).max() < 1e-5 and bool(same)
-              and clear.sum() > LANES // 3 and (gw[clear] > 1e-3).sum(1).max() > P.GLOW_VIEW_SAMPLES + 2
-              and gs.min() >= 0 and (gs <= c_s1[:, None] * (1 + 1e-6)).all(),
-              f"sum off by {np.abs(gw.sum(1) - 1).max():.2g}, least {gw.min():.2g}, weights off by "
-              f"{np.abs(gw - cut_w)[clear].max():.2g}, most pieces in a view {(gw > 1e-3).sum(1).max()}")
-        got = np.stack(run(on, buffer(), [f"%mod.lmn.gg{c}" for c in range(3)]), 1).astype(float)
+
+        def light(flags, buf, addrs=None):
+            """The loop's sum over the points (a pass each, as the loop's phis hand them on), then the end's scale."""
+            acc = [np.zeros(LANES, F)] * 3
+            for i in range(len(pts)):
+                state = {f"%mod.lmn.vp{c}": pts[i][:, c] for c in range(3)}
+                state.update({f"%mod.lmn.va{c}": acc[c] for c in range(3)})
+                state["%mod.lmn.vw"] = wts[:, i]
+                out = run(flags, buf, [f"%mod.lmn.vq{c}" for c in range(3)] + (addrs[0] if addrs else []), state)
+                acc = [np.asarray(x, F) for x in out[:3]]
+                if addrs:
+                    addrs[1].append(np.concatenate([np.ravel(x) for x in out[3:]]).astype(np.int64))
+            return np.stack(run(flags, buf, [f"%mod.lmn.vx{c}" for c in range(3)],
+                                {f"%mod.lmn.vq{c}": acc[c] for c in range(3)}), 1).astype(float)
+        # the loop itself: from its start, pass by pass as its phis hand the state on
+        zero = np.zeros(LANES, F)
+        st = {"%mod.lmn.vb": zero, "%mod.lmn.vfi": np.ones(LANES, F), "%mod.lmn.vn": np.zeros(LANES, np.uint32)}
+        st.update({f"%mod.lmn.va{c}": zero for c in range(3)})
+        going = np.ones(LANES, bool)
+        ends, widths, passes, place_ok = [], [], np.zeros(LANES, int), True
+        for _ in range(P.GLOW_VIEW_PIECES + 2):
+            e = Ev(patched, {"b0 space50": mod_params(on)}, {**cut_seeds, **st}, buffer=buffer(), dxil_minmax=True)
+            nx, fi1, n1, w, sd, more = (np.broadcast_to(np.asarray(e(f"%mod.lmn.{x}")), (LANES,))
+                                        for x in ("vnx", "vfi1", "vn1", "vw", "vs", "vmore"))
+            b = st["%mod.lmn.vb"].astype(float)
+            want_s = cut_place(0.5 * (b + nx.astype(float)))
+            place_ok = place_ok and bool((np.abs(sd - want_s)[going] <= 2e-3 * (1 + want_s[going])).all()) \
+                and bool((sd[going] >= 0).all() and (sd[going] <= c_s1[going] * (1 + 1e-6)).all())
+            ends.append(np.where(going, nx, 1.0))
+            widths.append(np.where(going, w, np.nan))
+            passes += going
+            going = going & np.asarray(more, bool)
+            st = {"%mod.lmn.vb": np.asarray(nx, F), "%mod.lmn.vfi": np.asarray(fi1, F), "%mod.lmn.vn": np.asarray(n1, np.uint32),
+                  **{f"%mod.lmn.va{c}": zero for c in range(3)}}
+            if not going.any():
+                break
+        ends, widths = np.stack(ends, 1).astype(float), np.stack(widths, 1).astype(float)
+        # (every cut of the model's is an end of a pass, and every end a cut: within rounding)
+        there = np.abs(cut_u[:, :, None] - np.concatenate([np.zeros((LANES, 1)), ends], 1)[:, None, :]).min(2).max()
+        known = np.abs(ends[:, :, None] - cut_u[:, None, :]).min(2).max()
+        check(f"{name}: the loop: a view's pieces end at its shares' boundaries and its slices' cuts, each longer than "
+              f"0, their shares sum to 1, at most {P.GLOW_VIEW_PIECES} passes; their points as the fog's inverse",
+              not going.any() and passes.max() <= P.GLOW_VIEW_PIECES and (passes >= cut_n).all()
+              and (passes <= cut_n + P.GLOW_SLICES - 1).all() and cut_n.min() <= 3 and cut_n.max() == P.GLOW_VIEW_SAMPLES
+              and passes.max() > P.GLOW_VIEW_SAMPLES + 2 and np.nanmin(widths) > 0
+              and np.abs(np.nansum(widths, 1) - 1).max() < 1e-5 and there < 2e-5 and known < 2e-5 and place_ok,
+              f"passes {passes.min()}-{passes.max()}, sum off by {np.abs(np.nansum(widths, 1) - 1).max():.2g}, shortest "
+              f"{np.nanmin(widths):.2g}, cuts off by {max(there, known):.2g}")
+        check(f"{name}: the loop's phis and its way out",
+              all(f"  %mod.lmn.{a} = phi {t} [ %mod.lmn.{b_}, %mod.gg.loop ], [ " in patched for a, b_, t in (
+                  ("vb", "vnx", "float"), ("vfi", "vfi1", "float"), ("vn", "vn1", "i32"), ("va0", "vq0", "float"),
+                  ("va1", "vq1", "float"), ("va2", "vq2", "float")))
+              and "  br i1 %mod.lmn.vmore, label %mod.gg.loop, label %mod.gg.end" in patched
+              and all(f"  %mod.lmn.gg{c} = phi float [ %mod.lmn.vx{c}, %mod.gg.end ], [ 0.000000e+00, %mod.lm.pf ]" in patched
+                      for c in range(3)))
+        block = patched[patched.index("mod.gg.go:"):patched.index("mod.lm.pfj:")]
+        addrs = re.findall(r"rawBufferLoad\.f32\(i32 139, %dx\.types\.Handle \S+, i32 (%mod\.gv\.\d+), i32 undef, i8 15", block)
+        seen = []
+        got = light(on, buffer(), (addrs, seen))
         err = np.abs(got - want) / (np.abs(want).max(1, keepdims=True) + 1e-9 * want.max())
         lit = want.max(1) > 0
         check(f"{name}: the map's light at {LANES} views' points, as the model's", np.isfinite(got).all() and err.max() < 2e-3,
               f"worst {err.max():.5f}; {int(lit.sum())} lit, brightest {want.max():.4g}")
         # the map took a nearer anchor: until that one writes, the anchor before's mark and place count
         was = (serial + 5, (build + np.array([40.0, 1.5, -900.0])).astype(F))
-        got2 = np.stack(run(on, buffer(mark=was[0] << 16 | frame, before=was), [f"%mod.lmn.gg{c}" for c in range(3)]), 1).astype(float)
+        got2 = light(on, buffer(mark=was[0] << 16 | frame, before=was))
         err2 = np.abs(got2 - want) / (np.abs(want).max(1, keepdims=True) + 1e-9 * want.max())
         g3, = run(on, buffer(mark=(serial + 9) << 16 | frame, before=was), ["%mod.lmn.gmap"])
         g4, = run(on, buffer(before=was), ["%mod.lmn.gmap"])
-        got4 = np.stack(run(on, buffer(before=was), [f"%mod.lmn.gg{c}" for c in range(3)]), 1).astype(float)
+        got4 = light(on, buffer(before=was))
         check(f"{name}: with the anchor before's mark the same light by its place; a third serial: off; the new "
               "anchor's mark: its own place again", err2.max() < 2e-3 and not np.asarray(g3, bool).any()
               and np.asarray(g4, bool).all() and np.abs(got4 - got2).max() > 1e-3 * want.max(), f"worst {err2.max():.5f}")
@@ -237,12 +262,10 @@ def main():
         check(f"{name}: an anchor {P.GLOW_FRESH_FRAMES} frames old still counts", np.asarray(g, bool).all())
         # every load of the map: inside its cells
         lo, hi = P.GLOW_REGION + P.GLOW_HEADER, P.GLOW_REGION + P.GLOW_HEADER + P.GLOW_SLICES * P.GLOW_N ** 2 * 16 - 16
-        block = patched[patched.index("mod.gg.go:"):patched.index("mod.lm.pfj:")]
-        addrs = re.findall(r"rawBufferLoad\.f32\(i32 139, %dx\.types\.Handle \S+, i32 (%mod\.gg\.\d+), i32 undef, i8 15", block)
         fixed = re.findall(r"rawBufferLoad\.f32\(i32 139, %dx\.types\.Handle \S+, i32 (\d+), i32 undef, i8 15", block)
-        vals = np.concatenate([np.ravel(v) for v in run(on, buffer(), addrs)]).astype(np.int64)
+        vals = np.concatenate(seen)
         check(f"{name}: {len(addrs)} map loads, every one inside the map's cells; the header's two",
-              len(addrs) == 2 * P.GLOW_VIEW_PIECES and vals.min() >= lo and vals.max() <= hi and (vals % 16 == 0).all()
+              len(addrs) == 2 and len(vals) == 2 * LANES * P.GLOW_VIEW_PIECES and vals.min() >= lo and vals.max() <= hi and (vals % 16 == 0).all()
               and sorted(map(int, fixed)) == [P.GLOW_REGION + 32, P.GLOW_REGION + 48]
               and "Store" not in block, f"{vals.min():#x}..{vals.max():#x} in {lo:#x}..{hi:#x}")
     # the add-on's and the builder's constants

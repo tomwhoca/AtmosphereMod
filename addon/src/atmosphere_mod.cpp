@@ -2859,6 +2859,7 @@ struct GlowJob
 {
     bool lights = false, changed = false, agreed = false;
     size_t count = 0, old_count = 0;
+    size_t map_count = 0;  // the airport lights in the map (count: this read's)
     double ms = 0.0;
     uint64_t print = 0;
     uint32_t serial = 0;
@@ -2891,6 +2892,13 @@ GlowJob build_glow_map(std::vector<uint32_t> records, int frame0, int frames, ui
                        size_t old_lamp_count)
 {
     static glow_map::LampMemory memory;  // (one job at a time: the present thread waits for it)
+    // The last map, to take lamps the sim shows later without building it anew: its anchor's place when it was
+    // built, how many of the memory's lamps are in it, and the memory's epoch then
+    static glow_map::Map kept;
+    static glow_map::Light kept_anchor{};
+    static size_t kept_lamps = 0;
+    static uint32_t kept_epoch = 0;
+    static bool kept_ok = false;
     GlowJob job;
     const auto t0 = std::chrono::steady_clock::now();
     // (the airport list's lights, all drawn every frame: they decide. The lamps the sim draws only in or near the
@@ -2931,13 +2939,36 @@ GlowJob build_glow_map(std::vector<uint32_t> records, int frame0, int frames, ui
             all_lamps = memory.merge(read_lamps, anchor->place);
             job.lamp_count = all_lamps.size();
             const size_t more_lamps = all_lamps.size() > old_lamp_count ? all_lamps.size() - old_lamp_count : old_lamp_count - all_lamps.size();
-            const bool others = float(more) > kGlowChangedShare * float(std::max(count, size_t(1))) ||
+            const bool other_lights = float(more) > kGlowChangedShare * float(std::max(count, size_t(1)));
+            const bool others = other_lights ||
                                 float(more_lamps) > kGlowChangedShare * float(std::max(old_lamp_count, size_t(30)));
             const bool set = strength != old_strength || lamps != old_lamps;
             if (job.moved < kGlowRecentreM && !set && !others)
                 return job;
             job.serial = serial;
             job.why = set ? "the strength changed" : others ? "the lights changed" : "the camera moved";
+            // (17 Dec: the lamps come in as the camera turns, a few hundred a read, and each time the whole map
+            // was built anew, 2.6-4.5 s of 9700 lights at Lyon. The map is the same where it stands, with the
+            // same airport lights and every lamp it had: the new lamps are added to it, and a new strength is
+            // only its header's)
+            if (kept_ok && job.moved < kGlowRecentreM && !other_lights && lamps == old_lamps &&
+                kept_epoch == memory.epoch && kept_lamps <= all_lamps.size() &&
+                std::memcmp(kept_anchor.key, old_anchor.key, sizeof kept_anchor.key) == 0)
+            {
+                std::vector<glow_map::Light> more_lamps_now(all_lamps.begin() + ptrdiff_t(kept_lamps), all_lamps.end());
+                for (glow_map::Light &l : more_lamps_now)  // (into the map's frame: by the anchor's place then)
+                    for (int c = 0; c < 3; ++c)
+                        l.place[c] += kept_anchor.place[c] - anchor->place[c];
+                glow_map::splat(more_lamps_now, kept);
+                kept_lamps = all_lamps.size();
+                job.why = set ? "the strength changed" : "more lamps, added";
+                job.map_count = count;
+                job.anchor = kept_anchor;
+                job.words = glow_map::pack(kept, job.serial, strength, kept_anchor);
+                job.changed = true;
+                job.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                return job;
+            }
             // (16 Dec: the anchor stayed the same light while the map followed the camera, 2.9 km behind it and
             // then out of the sim's drawn lights: no glow until the next map. A nearer one, the old one's place
             // kept in the header until the new one has written its own: no frame without glow)
@@ -2975,10 +3006,16 @@ GlowJob build_glow_map(std::vector<uint32_t> records, int frame0, int frames, ui
     }
     std::vector<glow_map::Light> all = lights;
     all.insert(all.end(), all_lamps.begin(), all_lamps.end());
-    glow_map::Map map;
-    glow_map::build(all, 0.0f, 0.0f, map);
+    // (a whole map: shared among a few threads, the sim keeps most of the cores)
+    const unsigned cores = std::thread::hardware_concurrency();
+    glow_map::build(all, 0.0f, 0.0f, kept, cores >= 12 ? 4 : cores >= 6 ? 2 : 1);
+    kept_anchor = *anchor;
+    kept_lamps = all_lamps.size();
+    kept_epoch = memory.epoch;
+    kept_ok = true;
+    job.map_count = lights.size();
     job.anchor = *anchor;
-    job.words = glow_map::pack(map, job.serial, strength, *anchor, before, serial);
+    job.words = glow_map::pack(kept, job.serial, strength, *anchor, before, serial);
     job.changed = true;
     job.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return job;
@@ -3072,8 +3109,10 @@ void advance_ground_glow(effect_runtime *runtime, uint64_t frame)
     g_glow.read_lights = job.count;
     g_glow.settled = job.agreed;
     if (job.agreed || !job.lights)
+    {
         g_glow.strength = job.strength;
         g_glow.lamps = job.lamps;
+    }
     if (!job.lights)
     {
         // (no airport's lights in range, or by day: no glow; the map is built anew when they are back. One read
@@ -3105,7 +3144,7 @@ void advance_ground_glow(effect_runtime *runtime, uint64_t frame)
     queue->flush_immediate_command_list();
     g_glow.have = true;
     g_glow.told_none = false;
-    g_glow.count = job.count;
+    g_glow.count = job.map_count;
     g_glow.lamp_count = job.lamp_count;
     g_glow.serial = job.serial;
     g_glow.anchor = job.anchor;
