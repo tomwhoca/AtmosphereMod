@@ -1036,8 +1036,12 @@ def check_merge(name: str, text: str, rng) -> None:
         m = re.search(rf"br i1 (%[\w.]+), label {re.escape(label_a)}, label {re.escape(label_b)}", patched)
         return m[1] if m else None
     check(f"{name}: the branches", br("%mod.lm.go", "%mod.lm.join") is not None
-          and br("%mod.lm.px", "%mod.lm.done") == "%mod.lmn.has" and br("%mod.lm.pf", "%mod.lm.done") == "%mod.lmn.mist"
-          and br("%mod.lm.loop", "%mod.lm.done") == "%mod.lmn.fog"
+          # (lamps or the airport glow map, tools/test_ground_glow.py; the lamps' loop only with lamps)
+          and br("%mod.lm.px", "%mod.lm.done") == "%mod.lmn.any" and br("%mod.lm.pf", "%mod.lm.done") == "%mod.lmn.mist"
+          and "  %mod.lmn.any = or i1 %mod.lmn.has, %mod.lmn.gmap" in patched
+          and br("%mod.gg.go", "%mod.lm.pfj") == "%mod.lmn.gmap"
+          and br("%mod.lm.loop", "%mod.lm.done") == "%mod.lmn.lgo"
+          and "  %mod.lmn.lgo = and i1 %mod.lmn.fog, %mod.lmn.has" in patched
           and br("%mod.lm.lamp", "%mod.lm.next") == "%mod.lmn.reach" and br("%mod.lmg.go", "%mod.lm.mid") == "%mod.lmn.gon"
           and br("%mod.lmm.go", "%mod.lm.lend") == "%mod.lmn.hm" and br("%mod.lmf.go", "%mod.lm.mjoin") == "%mod.lmn.hf"
           and br("%mod.lmo.go", "%mod.lm.lend") == "%mod.lmn.ho" and br("%mod.lmp.go", "%mod.lm.lend") == "%mod.lmn.hg")
@@ -1055,8 +1059,9 @@ def check_merge(name: str, text: str, rng) -> None:
     check(f"{name}: lamps out of reach add nothing", all(contrib))
     contrib = [m[1] for m in contrib]
     check(f"{name}: no lamps, no cloud, no fog: no light", all(re.search(
-        rf"%mod\.lmn\.l{c} = phi float \[ %mod\.lmn\.b{c}, %mod\.lm\.next \], \[ {zf}, %mod\.lm\.pf \], "
-        rf"\[ {zf}, %mod\.lm\.px \], \[ {zf}, %mod\.lm\.go \]", patched) for c in range(3)))
+        rf"%mod\.lmn\.la{c} = phi float \[ %mod\.lmn\.b{c}, %mod\.lm\.next \], \[ {zf}, %mod\.lm\.pfj \], "
+        rf"\[ {zf}, %mod\.lm\.px \], \[ {zf}, %mod\.lm\.go \]", patched)
+        and f"  %mod.lmn.l{c} = fadd fast float %mod.lmn.la{c}, %mod.lmn.gd{c}" in patched for c in range(3)))
     check(f"{name}: the loop's sums", all(
         phi_next(patched, f"%mod.lmn.a{c}", "%mod.lm.next") == f"%mod.lmn.b{c}"
         and re.search(rf"%mod\.lmn\.b{c} = fadd fast float %mod\.lmn\.a{c}, %mod\.lmn\.c{c}$", patched, re.M)

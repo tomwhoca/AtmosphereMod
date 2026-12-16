@@ -40,6 +40,7 @@
 #include "cloud_constants.h"
 #include "cloud_stations.h"
 #include "file_dialog.h"
+#include "glow_map.h"
 #include "hotkeys.h"
 #include "ozone_climatology.h"
 #include "perf_report.h"
@@ -58,6 +59,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <mutex>
 #include <set>
 #include <shared_mutex>
@@ -143,7 +145,8 @@ static_assert(cloud_constants::kCbufferBytes <= kCloudSettingsSlotBytes &&
               (kCloudTunableCount + cloud_constants::kCount) * 4 <= cloud_constants::kCbufferBytes);
 constexpr uint32_t kDebugMagic = 0x4F4D5441;  // 'ATMO'
 // (bits 6, 7 and 12 below: the weather volume, the cloud types, the in-cloud fog's field)
-constexpr uint32_t kDebugBufferSize = 24 * 1024 * 1024;
+// (from 14 Dec 2026 32 MB: the last 8 for the light points' capture, kLightPointRegion)
+constexpr uint32_t kDebugBufferSize = 40 * 1024 * 1024;  // (from 16 Dec 2026 40 MB: the last 8 the airport glow map, kGlowRegion)
 // Regions: uint4(stamp, register count, 0, 0) then float4 registers.
 constexpr uint32_t kDebugRegionSkyAtmosphere = 16;  // ch_transmittance_lut, 13 registers
 constexpr uint32_t kDebugRegionCamera = 256;        // ch_camera_volume, 16 registers
@@ -287,6 +290,27 @@ static_assert(kCloudGenRegion + kCloudGenBytes <= kFogProfileRegion &&
 constexpr uint32_t kFogFieldRegion = 0x1400000, kFogFieldBytes = 64 * 32 * 64 * 16;
 static_assert(0x1300000 + 32 * 32 * 64 * 16 <= kFogFieldRegion && kFogFieldRegion + kFogFieldBytes <= kDebugBufferSize);
 constexpr uint32_t kFogFieldBit = 1u << 12;   // compute DebugCapture (FOG_FIELD_BIT)
+// The sim's light points on capture (developers: tools/patch_dxil.py patch_light_points, LIGHT_POINT_REGION):
+// the buffer's last 8 MB, a header's record (word 1: the count of records ever written) and kLightPointSlots
+// records of kLightPointBytes, written by the light points' vertex shaders while graphics DebugCapture has
+// bits 0, 6 and kLightPointsBit. Captures write this capture's records as <id>_light_points.bin.
+constexpr uint32_t kLightPointRegion = 0x1800000, kLightPointBytes = 128, kLightPointSlots = 65535;
+static_assert(kLightPointRegion >= 24u * 1024 * 1024 &&
+              kLightPointRegion + (kLightPointSlots + 1) * kLightPointBytes <= kDebugBufferSize);
+constexpr uint32_t kLightPointsBit = 1u << 7;  // graphics DebugCapture (LIGHT_POINT_BITS)
+// The airport glow map (advance_ground_glow): its region after the light points', the anchor's words in their header
+constexpr uint32_t kGlowRegion = 0x2000000, kGlowBytes = glow_map::kHeaderBytes + glow_map::kDataBytes;
+constexpr uint32_t kLightAnchor = kLightPointRegion + 32;
+// The lights' aureoles in fog (developers; patch_dxil.py LIGHT_AUREOLE): float strength, width (radians), reach (the
+// widened quad's angle's tangent), forward share
+constexpr uint32_t kLightAureole = kLightPointRegion + 64;
+constexpr uint32_t kGlowReadbackBytes = (kLightPointSlots + 1) * kLightPointBytes;
+constexpr uint32_t kLightReadBit = 1u << 3;   // graphics DebugCapture (LIGHT_READ_BIT)
+constexpr uint32_t kGroundGlowBit = 1u << 4;  // graphics DebugCapture (GROUND_GLOW_BIT)
+// (The read bit is set for one rendered frame, g_glow_read_frame: from one cloud dispatch to the next the list is
+// drawn once, whole. Presents don't bound a pass: with frame generation ~3 pass while a frame is drawn.)
+static_assert(kGlowRegion == kLightPointRegion + kGlowReadbackBytes && kGlowRegion + kGlowBytes <= kDebugBufferSize &&
+              glow_map::kRecordWords * 4 == kLightPointBytes);
 constexpr uint32_t kLampsOnBit = 1u << 10;    // compute DebugCapture (LAMPS_ON_BIT)
 constexpr uint32_t kOwnLightsBit = 1u << 14;  // graphics DebugCapture (OWN_LIGHTS_BIT)
 // The clouds' fill-in (patch_dxil.py CLOUD_FILL_BIT): C46 bit 1 (the default 1) with Mod Clouds on (C0 > 0),
@@ -712,6 +736,16 @@ resource_view g_debug_view = {};
 resource g_readback = {};
 screen_shot::Grabber g_screen_grabber;  // a capture's screenshot: the back buffer copied with each g_readback copy
 resource g_anchor_upload = {};  // kAnchorUploadSlots station tables, upload heap
+resource g_glow_upload = {};    // the airport glow map on its way to kGlowRegion
+resource g_glow_readback = {};  // the light points' region, read back
+std::atomic<float> g_glow_strength{0.0f};      // C49 (developers): 0 off
+std::atomic<float> g_glow_lamps{1.0f};         // C53 (developers): the lamps' share in the glow map, 0 without them
+std::atomic<uint64_t> g_glow_read_frame{~0ull};  // the rendered frame (g_rendered_frames) whose airport lights are read
+std::atomic<bool> g_glow_on{false};            // a map is uploaded
+resource g_aureole_upload = {};                // the aureoles' settings on their way to kLightAureole
+std::atomic<float> g_aureole_strength{0.0f};   // C50 (developers): 0 off
+std::atomic<float> g_aureole_width{1.5f};      // C51: the forward peak's width in clear air's limit, degrees
+std::atomic<float> g_aureole_reach{4.0f};      // C52: how far around a light its quad reaches in fog, degrees
 device *g_debug_device = nullptr;  // the debug resources belong to it (the game's device)
 // The cloud tunables' ring (upload heap, mapped while it exists) and the GPU address of the slot written last:
 // 0 until the first write, and then compute replacements stay unbound (their shaders would read an unset CBV).
@@ -1124,22 +1158,53 @@ pipeline create_replacement(device *dev, pipeline_layout layout, const std::vect
     return result;
 }
 
-// The game's graphics pipeline description with the pixel shader swapped.
+// The game's graphics pipeline description with the pixel shader swapped (none: the game's stays), and with
+// vs_code its vertex shader too (developers: the light points' capture; `vertex` says whether it went in: a
+// pipeline the device refuses with it is made without it).
 // Only valid while the game's subobjects are (inside init_pipeline).
 pipeline create_graphics_replacement(device *dev, pipeline_layout layout, uint32_t count,
                                      const pipeline_subobject *subobjects, uint32_t ps_index,
-                                     const std::vector<uint8_t> &code, uint32_t crc)
+                                     const std::vector<uint8_t> &code, uint32_t crc, uint32_t vs_index = UINT32_MAX,
+                                     const std::vector<uint8_t> *vs_code = nullptr, bool *vertex = nullptr)
 {
     std::vector<pipeline_subobject> copy(subobjects, subobjects + count);
     shader_desc ps = *static_cast<const shader_desc *>(copy[ps_index].data);
-    ps.code = code.data();
-    ps.code_size = code.size();
-    copy[ps_index].data = &ps;
+    if (!code.empty())
+    {
+        ps.code = code.data();
+        ps.code_size = code.size();
+        copy[ps_index].data = &ps;
+    }
+    const bool with_vertex = vs_index != UINT32_MAX && vs_code != nullptr && !vs_code->empty();
+    shader_desc vs = {};
+    if (with_vertex)
+    {
+        vs = *static_cast<const shader_desc *>(copy[vs_index].data);
+        vs.code = vs_code->data();
+        vs.code_size = vs_code->size();
+        copy[vs_index].data = &vs;
+    }
+    if (vertex != nullptr)
+        *vertex = false;
 
     pipeline result = {};
     t_creating_replacement = true;
-    const bool ok = dev->create_pipeline(layout, count, copy.data(), &result);
+    bool ok = dev->create_pipeline(layout, count, copy.data(), &result);
     t_creating_replacement = false;
+    if (ok && with_vertex && vertex != nullptr)
+        *vertex = true;
+    if (!ok && with_vertex)
+    {
+        event(reshade::log::level::error, "failed to create a graphics pipeline with the replacement vertex shader "
+              "(pixel shader " + hex32(crc) + "): its vertex shader stays the sim's");
+        if (code.empty())
+            return {};
+        copy[vs_index].data = subobjects[vs_index].data;
+        result = {};
+        t_creating_replacement = true;
+        ok = dev->create_pipeline(layout, count, copy.data(), &result);
+        t_creating_replacement = false;
+    }
     if (!ok)
     {
         event(reshade::log::level::error, "failed to create replacement graphics pipeline for pixel shader " +
@@ -1516,6 +1581,11 @@ void reload(device *dev)
     weather::set_haze_field(load_tunable('T', 15, 1.0f) > 0.0f);
     weather::set_haze_strength(load_tunable('T', 16, 1.0f));
     weather::set_ground_clear(load_tunable('C', 48, float(anchor::kGroundClearM)));  // (developers: the density's clearance)
+    g_glow_strength.store(std::max(load_tunable('C', 49, 0.0f), 0.0f), std::memory_order_relaxed);  // (developers: the airport glow)
+    g_glow_lamps.store(std::max(load_tunable('C', 53, 1.0f), 0.0f), std::memory_order_relaxed);
+    g_aureole_strength.store(std::max(load_tunable('C', 50, 0.0f), 0.0f), std::memory_order_relaxed);  // (developers: the lights' aureoles)
+    g_aureole_width.store(std::clamp(load_tunable('C', 51, 1.5f), 0.1f, 20.0f), std::memory_order_relaxed);
+    g_aureole_reach.store(std::clamp(load_tunable('C', 52, 4.0f), 0.0f, 20.0f), std::memory_order_relaxed);
     g_cloud_tilt_view.store(load_tunable('T', 17, 0.0f) > 0.0f, std::memory_order_relaxed);
     g_cloud_plane_light.store(std::clamp(load_tunable('C', 36, 0.0f), 0.0f, 1.0f), std::memory_order_relaxed);
     g_cloud_tops.store(std::clamp(int(load_tunable('C', 37, 2.0f)), 0, 2), std::memory_order_relaxed);
@@ -1906,10 +1976,19 @@ void push_mod_args(command_list *cmd_list, const TrackedPipeline &info, const st
         // bits 10-12: the forward pass's blending, for its fog (forward_fog_mode);
         // bit 13: tint what it fogs (C35 > 0, developers; C35 < 0: the mode left
         // 0, no fog); bit 14: the aircraft lights in cloud (the merge's light);
+        // bit 7: the 32 MB buffer, for the light points' capture (developers' vertex shaders);
+        // bits 3, 4: the airport glow map (developers: read the airport lights now; a map is uploaded);
         // bits 8, 15: the clouds' fill-in (C46: far clouds clamped; developers: the view of its ways);
         // bits 16-31: the frame, as for compute (the fog record's age)
+        if (can_capture && !info.radar)
+        {
+            if (g_rendered_frames.load(std::memory_order_relaxed) == g_glow_read_frame.load(std::memory_order_relaxed))
+                p.debug_capture |= kLightReadBit;
+            if (g_glow_on.load(std::memory_order_relaxed))
+                p.debug_capture |= kGroundGlowBit;
+        }
         if (can_capture)
-            p.debug_capture |= 64 | (g_haze_rows.load(std::memory_order_relaxed) ? kHazeFieldBit : 0) |
+            p.debug_capture |= 64 | kLightPointsBit | (g_haze_rows.load(std::memory_order_relaxed) ? kHazeFieldBit : 0) |
                                (own_lights_active() ? kOwnLightsBit : 0) |
                                g_cloud_fill.load(std::memory_order_relaxed) |
                                ((g_forward_fog_off.load(std::memory_order_relaxed) ? 0 : info.fog_mode) << 10) |
@@ -2462,6 +2541,63 @@ void write_light_list(std::ofstream &file, const uint8_t *data, const fs::path &
     file << line;
 }
 
+// The glow map's state for a capture: <id>_glow_map.bin (kGlowRegion as it is) and the anchor's words.
+void write_glow_map(std::ofstream &file, const uint8_t *data, const fs::path &dir)
+{
+    uint32_t header[16], anchor[4];
+    std::memcpy(header, data + kGlowRegion, sizeof(header));
+    std::memcpy(anchor, data + kLightAnchor, sizeof(anchor));
+    file << "\nThe airport glow map";
+    if (header[0] != glow_map::kMagic)
+    {
+        file << ": none uploaded (developers: C49 > 0, airport lights drawn)\n";
+        return;
+    }
+    const fs::path path = dir / (std::to_string(g_capture_id) + "_glow_map.bin");
+    std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char *>(data + kGlowRegion), kGlowBytes);
+    float strength, now[3], built[3];
+    std::memcpy(&strength, &header[2], 4);
+    std::memcpy(now, anchor, 12);
+    std::memcpy(built, &header[12], 12);
+    char line[400];
+    snprintf(line, sizeof(line), ": %s, serial %u, strength %g; the anchor at the read %.1f %.1f %.1f, now %.1f %.1f "
+             "%.1f (serial %u, frame %u; this frame %u)\n", path.filename().string().c_str(), header[1], double(strength),
+             double(built[0]), double(built[1]), double(built[2]), double(now[0]), double(now[1]), double(now[2]),
+             anchor[3] >> 16, anchor[3] & 0xFFFFu, uint32_t(g_frame.load(std::memory_order_relaxed)) & 0xFFFFu);
+    file << line;
+}
+
+// The sim's light points (kLightPointRegion) as <id>_light_points.bin: this capture's records, in the order of their
+// slots' count (word 1).
+void write_light_points(std::ofstream &file, const uint8_t *data, const fs::path &dir)
+{
+    const auto *words = reinterpret_cast<const uint32_t *>(data + kLightPointRegion);
+    const uint32_t stamp = g_capture_stamp.load(), record_words = kLightPointBytes / 4;
+    std::vector<uint32_t> slots;
+    for (uint32_t s = 1; s <= kLightPointSlots; ++s)
+        if (words[s * record_words] == stamp)
+            slots.push_back(s);
+    file << "\nThe sim's light points (vh_billboard_lights, vh_macro_lights)";
+    if (slots.empty())
+    {
+        file << ": not captured (a developer build's vertex shaders, drawn while armed)\n";
+        return;
+    }
+    std::sort(slots.begin(), slots.end(), [&](uint32_t a, uint32_t b) {
+        return words[a * record_words + 1] < words[b * record_words + 1];
+    });
+    const fs::path path = dir / (std::to_string(g_capture_id) + "_light_points.bin");
+    std::ofstream out(path, std::ios::binary);
+    for (const uint32_t s : slots)
+        out.write(reinterpret_cast<const char *>(words + s * record_words), kLightPointBytes);
+    const uint32_t first = words[slots.front() * record_words + 1], last = words[slots.back() * record_words + 1];
+    char line[320];
+    snprintf(line, sizeof(line), ": %s, %zu records of %u bytes, counts %u to %u%s (view with "
+             "tools/light_points_view.py)\n", path.filename().string().c_str(), slots.size(), kLightPointBytes, first,
+             last, last - first + 1 > slots.size() ? ": MORE WRITTEN THAN KEPT" : "");
+    file << line;
+}
+
 // The in-cloud fog's field as <id>_fog_field.bin (per lattice point float m, then tag + 1 << 25 | count << 20 | sum,
 // then the m of the 8 points of the cube it is the low corner of, a byte each).
 void write_fog_field(std::ofstream &file, const uint8_t *data, const fs::path &dir)
@@ -2614,6 +2750,8 @@ void write_capture(const uint8_t *data)
     write_light_list(file, data, dir);
     write_own_lights(file, data, dir);
     write_fog_field(file, data, dir);
+    write_light_points(file, data, dir);
+    write_glow_map(file, data, dir);
     event(reshade::log::level::info, "capture " + std::to_string(g_capture_id) + " written: " + path.string());
 }
 
@@ -2701,6 +2839,324 @@ void advance_capture(effect_runtime *runtime, uint64_t frame)
     queue->flush_immediate_command_list();
     g_capture_copied_at = frame;
     g_capture_copy_pending = true;
+}
+
+// ---- The airport glow map (ground lighting; developers; addon/src/glow_map.h, tools/patch_dxil.py GLOW_*). While
+// C49 > 0: every kGlowReadSeconds the airport list's vertex shaders write their lights' records for one rendered frame
+// (kLightReadBit), the region is copied back, and a worker thread makes the lights of them; when they have changed,
+// or the camera is kGlowRecentreM from the map's middle, it builds the map anew around the camera and packs it;
+// the present thread uploads it to kGlowRegion and sets kGroundGlowBit: the merge lights the fog from it, the
+// anchor light's vertex shader writes its place every frame (the map stays on the ground).
+constexpr double kGlowReadSeconds = 5.0;
+constexpr float kGlowRecentreM = 500.0f, kGlowChangedShare = 0.03f;
+constexpr float kGlowAnchorFarM = 1000.0f;  // a new map with its anchor light farther than this takes the nearest
+constexpr int kGlowEmptyReads = 5;  // reads without a light before the glow goes
+constexpr double kGlowUnsettledSeconds = 1.0;  // the next read, while two reads don't agree yet
+constexpr uint64_t kGlowReadPatience = 600;    // presents to wait for the rendered frame (none in a menu)
+constexpr uint64_t kGlowCopyAfterFrames = 4;
+
+struct GlowJob
+{
+    bool lights = false, changed = false, agreed = false;
+    size_t count = 0, old_count = 0;
+    double ms = 0.0;
+    uint64_t print = 0;
+    uint32_t serial = 0;
+    float strength = 0.0f, moved = 0.0f, lamps = 1.0f;
+    size_t lamp_count = 0;
+    glow_map::Light anchor{};
+    std::vector<uint32_t> words;
+    const char *why = "";
+};
+struct GlowState  // (the present thread's)
+{
+    enum class Step { idle, armed, copied, building } step = Step::idle;
+    uint64_t at = 0, read_frame = 0, read_render = 0;
+    uint32_t last_count = 0;   // the newest record's running count, of the reads so far
+    size_t read_lights = 0;    // the read before's lights
+    bool settled = false;      // the last two reads agreed
+    std::chrono::steady_clock::time_point last_read{};
+    bool read_once = false, have = false, told_none = false;
+    int empty_reads = 0;
+    size_t count = 0, lamp_count = 0;
+    uint32_t serial = 0;
+    float strength = 0.0f, lamps = 1.0f;
+    glow_map::Light anchor{};
+    std::future<GlowJob> job;
+} g_glow;
+
+GlowJob build_glow_map(std::vector<uint32_t> records, int frame0, int frames, uint32_t after, size_t read_before,
+                       bool have, size_t count, uint32_t serial,
+                       float old_strength, glow_map::Light old_anchor, float strength, float old_lamps, float lamps,
+                       size_t old_lamp_count)
+{
+    static glow_map::LampMemory memory;  // (one job at a time: the present thread waits for it)
+    GlowJob job;
+    const auto t0 = std::chrono::steady_clock::now();
+    // (the airport list's lights, all drawn every frame: they decide. The lamps the sim draws only in or near the
+    // view: the read's go to the memory)
+    std::vector<glow_map::Light> lights =
+        glow_map::lights_from_records(records.data(), records.size() / glow_map::kRecordWords, frame0, frames, after, lamps);
+    const auto first_lamp = std::stable_partition(lights.begin(), lights.end(), glow_map::has_key);
+    const std::vector<glow_map::Light> read_lamps(first_lamp, lights.end());
+    lights.erase(first_lamp, lights.end());
+    job.count = lights.size();
+    job.lamp_count = old_lamp_count;
+    job.lamps = lamps;
+    if (lamps != old_lamps || !have)
+        memory.clear();
+    std::vector<glow_map::Light> all_lamps;
+    job.old_count = count;
+    job.lights = !lights.empty();
+    job.strength = strength;
+    if (!job.lights)
+        return job;
+    // A map only of lights two reads running agree on (a read may still catch a part of the list)
+    const size_t apart = job.count > read_before ? job.count - read_before : read_before - job.count;
+    job.agreed = read_before > 0 && float(apart) <= kGlowChangedShare * float(read_before);
+    if (!job.agreed)
+        return job;
+    const glow_map::Light *anchor = nullptr, *before = nullptr;
+    if (have)
+    {
+        // While the anchor is there: the same anchor and serial (its place stays valid through an upload: no frame
+        // without glow), and a new map only when the camera has left the old one's middle, the strength has
+        // changed, or the lights are clearly others (their number by kGlowChangedShare: the list isn't the same to
+        // the light from read to read, the sim moves some by centimetres and the reach's edge moves with the camera)
+        anchor = glow_map::find_key(lights, old_anchor.key);
+        if (anchor != nullptr)
+        {
+            job.moved = std::hypot(old_anchor.place[0] - anchor->place[0], old_anchor.place[2] - anchor->place[2]);
+            const size_t more = lights.size() > count ? lights.size() - count : count - lights.size();
+            all_lamps = memory.merge(read_lamps, anchor->place);
+            job.lamp_count = all_lamps.size();
+            const size_t more_lamps = all_lamps.size() > old_lamp_count ? all_lamps.size() - old_lamp_count : old_lamp_count - all_lamps.size();
+            const bool others = float(more) > kGlowChangedShare * float(std::max(count, size_t(1))) ||
+                                float(more_lamps) > kGlowChangedShare * float(std::max(old_lamp_count, size_t(30)));
+            const bool set = strength != old_strength || lamps != old_lamps;
+            if (job.moved < kGlowRecentreM && !set && !others)
+                return job;
+            job.serial = serial;
+            job.why = set ? "the strength changed" : others ? "the lights changed" : "the camera moved";
+            // (16 Dec: the anchor stayed the same light while the map followed the camera, 2.9 km behind it and
+            // then out of the sim's drawn lights: no glow until the next map. A nearer one, the old one's place
+            // kept in the header until the new one has written its own: no frame without glow)
+            if (std::hypot(anchor->place[0], anchor->place[2]) > kGlowAnchorFarM)
+                if (const glow_map::Light *near_one = glow_map::pick_anchor(lights);
+                    near_one != nullptr && near_one != anchor)
+                {
+                    const float d[3] = {anchor->place[0] - near_one->place[0], anchor->place[1] - near_one->place[1],
+                                        anchor->place[2] - near_one->place[2]};
+                    memory.shift(d);
+                    before = anchor;
+                    anchor = near_one;
+                    job.serial = serial % 65535u + 1u;
+                    job.why = "a nearer anchor light";
+                }
+        }
+    }
+    if (anchor == nullptr)
+    {
+        anchor = glow_map::pick_anchor(lights);
+        job.serial = serial % 65535u + 1u;  // (1 to 65535: the anchor's mark holds 16 bits, 0 is no map)
+        job.why = have ? "the anchor light is gone" : "the first";
+    }
+    if (anchor == nullptr)
+    {
+        job.lights = false;
+        job.why = "no light the vertex shader can tell from the others";
+        return job;
+    }
+    if (before == nullptr && (!have || glow_map::find_key(lights, old_anchor.key) == nullptr))
+    {
+        memory.clear();  // (another reference: the old one isn't in this read)
+        all_lamps = memory.merge(read_lamps, anchor->place);
+        job.lamp_count = all_lamps.size();
+    }
+    std::vector<glow_map::Light> all = lights;
+    all.insert(all.end(), all_lamps.begin(), all_lamps.end());
+    glow_map::Map map;
+    glow_map::build(all, 0.0f, 0.0f, map);
+    job.anchor = *anchor;
+    job.words = glow_map::pack(map, job.serial, strength, *anchor, before, serial);
+    job.changed = true;
+    job.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return job;
+}
+
+void advance_ground_glow(effect_runtime *runtime, uint64_t frame)
+{
+    using Step = GlowState::Step;
+    const float strength = g_glow_strength.load(std::memory_order_relaxed);
+    const float lamps = g_glow_lamps.load(std::memory_order_relaxed);
+    const bool can = g_developer && strength > 0.0f && g_debug_buffer.handle != 0 && g_glow_upload.handle != 0 &&
+                     g_glow_readback.handle != 0;
+    device *dev = runtime->get_device();
+    if (g_glow.step == Step::idle)
+    {
+        if (!can)
+        {
+            g_glow_on.store(false, std::memory_order_relaxed);
+            g_glow.have = false;  // (back on: a new map)
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (g_glow.read_once && strength == g_glow.strength && lamps == g_glow.lamps && std::chrono::duration<double>(now - g_glow.last_read).count() <
+                                                                   (g_glow.settled ? kGlowReadSeconds : kGlowUnsettledSeconds))
+            return;
+        g_glow.read_once = true;
+        g_glow.last_read = now;
+        g_glow.read_frame = frame;
+        g_glow.read_render = g_rendered_frames.load(std::memory_order_relaxed) + 1;
+        g_glow_read_frame.store(g_glow.read_render, std::memory_order_relaxed);
+        g_glow.step = Step::armed;
+        return;
+    }
+    if (g_glow.step == Step::armed)
+    {
+        // (the read's frame over, and one more: its draws are on the queue before the copy)
+        if (g_rendered_frames.load(std::memory_order_relaxed) < g_glow.read_render + 2)
+        {
+            if (frame - g_glow.read_frame > kGlowReadPatience)
+            {
+                g_glow_read_frame.store(~0ull, std::memory_order_relaxed);
+                g_glow.step = Step::idle;
+            }
+            return;
+        }
+        g_glow_read_frame.store(~0ull, std::memory_order_relaxed);
+        command_queue *queue = runtime->get_command_queue();
+        command_list *cmd = queue->get_immediate_command_list();
+        cmd->barrier(g_debug_buffer, resource_usage::unordered_access, resource_usage::copy_source);
+        cmd->copy_buffer_region(g_debug_buffer, kLightPointRegion, g_glow_readback, 0, kGlowReadbackBytes);
+        cmd->barrier(g_debug_buffer, resource_usage::copy_source, resource_usage::unordered_access);
+        queue->flush_immediate_command_list();
+        g_glow.at = frame;
+        g_glow.step = Step::copied;
+        return;
+    }
+    if (g_glow.step == Step::copied)
+    {
+        if (frame - g_glow.at < kGlowCopyAfterFrames)
+            return;
+        g_glow.step = Step::idle;
+        void *mapped = nullptr;
+        if (!dev->map_buffer_region(g_glow_readback, 0, kGlowReadbackBytes, map_access::read_only, &mapped) || !mapped)
+            return;
+        // (this read's airport records only: a few thousand of the 65535)
+        const uint32_t frame0 = uint32_t(g_glow.read_frame & 0xFFFF), after = g_glow.last_count;
+        const uint32_t window = uint32_t(std::min<uint64_t>(g_glow.at - g_glow.read_frame + 1, 0xFFFF));
+        const auto *words = static_cast<const uint32_t *>(mapped);
+        std::vector<uint32_t> records;
+        for (uint32_t s = 1; s <= kLightPointSlots; ++s)
+        {
+            const uint32_t *r = words + size_t(s) * glow_map::kRecordWords;
+            if ((glow_map::is_airport_kind(r[glow_map::kWordKind]) || glow_map::is_lamp_kind(r[glow_map::kWordKind])) &&
+                ((r[glow_map::kWordFrame] - frame0) & 0xFFFFu) < window && r[glow_map::kWordCount] > after)
+            {
+                records.insert(records.end(), r, r + glow_map::kRecordWords);
+                g_glow.last_count = std::max(g_glow.last_count, r[glow_map::kWordCount]);
+            }
+        }
+        dev->unmap_buffer_region(g_glow_readback);
+        g_glow.job = std::async(std::launch::async, build_glow_map, std::move(records), int(frame0), int(window),
+                                after, g_glow.read_lights, g_glow.have, g_glow.count, g_glow.serial, g_glow.strength, g_glow.anchor, strength,
+                                g_glow.lamps, lamps, g_glow.have ? g_glow.lamp_count : size_t(0));
+        g_glow.step = Step::building;
+        return;
+    }
+    if (g_glow.job.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        return;
+    GlowJob job = g_glow.job.get();
+    g_glow.step = Step::idle;
+    g_glow.read_lights = job.count;
+    g_glow.settled = job.agreed;
+    if (job.agreed || !job.lights)
+        g_glow.strength = job.strength;
+        g_glow.lamps = job.lamps;
+    if (!job.lights)
+    {
+        // (no airport's lights in range, or by day: no glow; the map is built anew when they are back. One read
+        // without them isn't that yet: the list may not have been drawn in its frames)
+        if (job.why[0] == 0 && ++g_glow.empty_reads < kGlowEmptyReads)
+            return;
+        if (g_glow.have || !g_glow.told_none)
+            event(reshade::log::level::info, std::string("ground glow: no map (") +
+                  (job.why[0] ? job.why : "no airport lights drawn") + ")");
+        g_glow.told_none = true;
+        g_glow.have = false;
+        g_glow_on.store(false, std::memory_order_relaxed);
+        return;
+    }
+    g_glow.empty_reads = 0;
+    if (!job.changed || !can)
+        return;
+    void *mapped = nullptr;
+    if (job.words.size() * 4 != kGlowBytes ||
+        !dev->map_buffer_region(g_glow_upload, 0, kGlowBytes, map_access::write_only, &mapped) || mapped == nullptr)
+        return;
+    std::memcpy(mapped, job.words.data(), kGlowBytes);
+    dev->unmap_buffer_region(g_glow_upload);
+    command_queue *queue = runtime->get_command_queue();
+    command_list *cmd = queue->get_immediate_command_list();
+    cmd->barrier(g_debug_buffer, resource_usage::unordered_access, resource_usage::copy_dest);
+    cmd->copy_buffer_region(g_glow_upload, 0, g_debug_buffer, kGlowRegion, kGlowBytes);
+    cmd->barrier(g_debug_buffer, resource_usage::copy_dest, resource_usage::unordered_access);
+    queue->flush_immediate_command_list();
+    g_glow.have = true;
+    g_glow.told_none = false;
+    g_glow.count = job.count;
+    g_glow.lamp_count = job.lamp_count;
+    g_glow.serial = job.serial;
+    g_glow.anchor = job.anchor;
+    g_glow_on.store(true, std::memory_order_relaxed);
+    char line[256];
+    snprintf(line, sizeof(line), "ground glow: a map of %zu lights, %zu of them lamps (%s; %zu before, the camera %.0f m on), built in %.0f ms, "
+             "serial %u, strength %g, lamps %g, anchor at %.0f %.0f %.0f m", job.count + job.lamp_count, job.lamp_count, job.why, job.old_count, double(job.moved), job.ms, job.serial, double(job.strength), double(job.lamps),
+             double(job.anchor.place[0]), double(job.anchor.place[1]), double(job.anchor.place[2]));
+    event(reshade::log::level::info, line);
+}
+
+// The lights' aureoles' settings to the debug buffer (kLightAureole): when they change, and every few seconds anew
+// (16 bytes; a new buffer starts without them). Off (strength 0) unless a developer build.
+void upload_aureole_settings(effect_runtime *runtime, uint64_t frame)
+{
+    static float sent[4] = {-1.0f, 0.0f, 0.0f, 0.0f};
+    static uint64_t sent_buffer = 0, sent_frame = 0;
+    if (g_debug_buffer.handle == 0 || g_aureole_upload.handle == 0)
+        return;
+    const float degrees = 3.14159265f / 180.0f;
+    // (C50 = 1: the fog's forward share of the sprite's own flux, nothing added. A gain of 200 at first, a guess
+    // that the sim's cores are dim: white blobs; the user's 0.005 with it was this 1)
+    constexpr float kAureoleGain = 1.0f;
+    const float now[4] = {g_developer ? g_aureole_strength.load(std::memory_order_relaxed) * kAureoleGain : 0.0f,
+                          g_aureole_width.load(std::memory_order_relaxed) * degrees,
+                          std::tan(g_aureole_reach.load(std::memory_order_relaxed) * degrees), 0.5f};
+    const bool changed = std::memcmp(now, sent, sizeof(now)) != 0 || sent_buffer != g_debug_buffer.handle;
+    if (!changed && frame - sent_frame < 300)
+        return;
+    device *dev = runtime->get_device();
+    void *mapped = nullptr;
+    if (!dev->map_buffer_region(g_aureole_upload, 0, sizeof(now), map_access::write_only, &mapped) || mapped == nullptr)
+        return;
+    std::memcpy(mapped, now, sizeof(now));
+    dev->unmap_buffer_region(g_aureole_upload);
+    command_queue *queue = runtime->get_command_queue();
+    command_list *cmd = queue->get_immediate_command_list();
+    cmd->barrier(g_debug_buffer, resource_usage::unordered_access, resource_usage::copy_dest);
+    cmd->copy_buffer_region(g_aureole_upload, 0, g_debug_buffer, kLightAureole, sizeof(now));
+    cmd->barrier(g_debug_buffer, resource_usage::copy_dest, resource_usage::unordered_access);
+    queue->flush_immediate_command_list();
+    if (changed && (now[0] > 0.0f || sent[0] > 0.0f))
+    {
+        char line[200];
+        snprintf(line, sizeof(line), "aureoles: strength %g, width %g deg, reach %g deg", double(now[0] / kAureoleGain),
+                 double(g_aureole_width.load(std::memory_order_relaxed)), double(g_aureole_reach.load(std::memory_order_relaxed)));
+        event(reshade::log::level::info, line);
+    }
+    std::memcpy(sent, now, sizeof(now));
+    sent_buffer = g_debug_buffer.handle;
+    sent_frame = frame;
 }
 
 // The METAR anchoring's station table into the debug buffer, when it changed
@@ -3254,6 +3710,16 @@ void create_debug_resources(device *dev)
                                                  resource_usage::copy_source),
                                    nullptr, resource_usage::cpu_access, &g_anchor_upload))
         event(reshade::log::level::warning, "failed to create the station table's upload buffer; METAR anchoring off");
+    // the airport glow map's buffers (developers): without them only that is off
+    if (failed == nullptr && g_developer &&
+        (!dev->create_resource(resource_desc(kGlowBytes, memory_heap::upload, resource_usage::copy_source), nullptr,
+                               resource_usage::cpu_access, &g_glow_upload) ||
+         !dev->create_resource(resource_desc(kGlowReadbackBytes, memory_heap::readback, resource_usage::copy_dest), nullptr,
+                               resource_usage::copy_dest, &g_glow_readback)))
+        event(reshade::log::level::warning, "failed to create the glow map's buffers; ground glow off");
+    if (failed == nullptr && !dev->create_resource(resource_desc(256, memory_heap::upload, resource_usage::copy_source), nullptr,
+                                                    resource_usage::cpu_access, &g_aureole_upload))
+        event(reshade::log::level::warning, "failed to create the aureoles' settings buffer; aureoles off");
     check_device(dev, "creating debug resources");
 
     if (failed == nullptr)
@@ -3357,6 +3823,16 @@ void on_destroy_device(device *dev)
     g_screen_grabber.release(dev);
     if (g_anchor_upload.handle != 0)
         dev->destroy_resource(std::exchange(g_anchor_upload, resource{}));
+    g_glow_on.store(false, std::memory_order_relaxed);
+    if (g_glow.job.valid())
+        g_glow.job.wait();
+    g_glow = GlowState{};
+    if (g_glow_upload.handle != 0)
+        dev->destroy_resource(std::exchange(g_glow_upload, resource{}));
+    if (g_aureole_upload.handle != 0)
+        dev->destroy_resource(std::exchange(g_aureole_upload, resource{}));
+    if (g_glow_readback.handle != 0)
+        dev->destroy_resource(std::exchange(g_glow_readback, resource{}));
     if (g_timer_heap != nullptr)
         std::exchange(g_timer_heap, nullptr)->Release();
     if (g_timer_readback.handle != 0)
@@ -3568,7 +4044,7 @@ void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count, const
     if (t_creating_replacement)
         return;
 
-    uint32_t compute_crc = 0, pixel_crc = 0, pixel_index = UINT32_MAX;
+    uint32_t compute_crc = 0, pixel_crc = 0, pixel_index = UINT32_MAX, vertex_crc = 0, vertex_index = UINT32_MAX;
     bool is_compute = false;
     for (uint32_t i = 0; i < count; ++i)
     {
@@ -3590,6 +4066,11 @@ void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count, const
             pixel_crc = crc;
             pixel_index = i;
         }
+        else if (subobjects[i].type == pipeline_subobject_type::vertex_shader)
+        {
+            vertex_crc = crc;
+            vertex_index = i;
+        }
     }
     if (!is_compute && pixel_index != UINT32_MAX)
         record_graphics(pipe, pixel_crc, count, subobjects);
@@ -3605,11 +4086,17 @@ void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count, const
     info.graphics = !is_compute;
     info.dev = dev;
     std::vector<uint8_t> code;
+    // (developers: a replacement for the vertex shader, the light points' capture; only on an injected signature,
+    // whose debug buffer it writes)
+    std::vector<uint8_t> vertex_code;
     fs::path lazy_file;
     {
         const std::shared_lock lock(g_mutex);
         if (g_pipelines.contains(pipe.handle))  // init_pipeline repeats for the same handle
             return;
+        if (info.graphics && vertex_index != UINT32_MAX && pixel_index != UINT32_MAX && g_injected.contains(layout.handle))
+            if (const auto it = g_replacements.find(vertex_crc); it != g_replacements.end())
+                vertex_code = it->second;
         if (const auto it = g_names.find(info.crc); it != g_names.end())
             info.entry = it->second;
         if (const auto it = g_injected.find(layout.handle); it != g_injected.end())
@@ -3645,14 +4132,16 @@ void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count, const
             g_replacements.try_emplace(info.crc, code);
         }
     }
-    if (info.graphics && (pixel_index == UINT32_MAX || (code.empty() && !info.watched)))
+    if (info.graphics && (pixel_index == UINT32_MAX || (code.empty() && vertex_code.empty() && !info.watched)))
         return;  // graphics pipelines are tracked only when replaced or watched
 
     if (info.watched || info.graphics)
         log_layout(info.crc, info.entry, layout);
-    if (!code.empty())
+    bool vertex_swapped = false;
+    if (!code.empty() || !vertex_code.empty())
         info.replacement = info.graphics
-            ? create_graphics_replacement(dev, layout, count, subobjects, pixel_index, code, info.crc)
+            ? create_graphics_replacement(dev, layout, count, subobjects, pixel_index, code, info.crc, vertex_index,
+                                          &vertex_code, &vertex_swapped)
             : create_replacement(dev, layout, code, compute_crc);
     if (info.replacement.handle != 0 && info.entry == "ch_deferred_shadows" && info.tlas_param != UINT32_MAX)
         info.lamp_shadows = make_lamp_shadows(dev, layout);
@@ -3674,7 +4163,8 @@ void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count, const
     }
     if (replacement.handle != 0)
         event(reshade::log::level::info, "replacing " + entry + ' ' + hex32(is_compute ? compute_crc : pixel_crc) +
-              (is_compute ? "" : " (graphics pipeline " + hex64(pipe.handle) + ")"));
+              (is_compute ? "" : " (graphics pipeline " + hex64(pipe.handle) + ")") +
+              (vertex_swapped ? ", with its vertex shader " + hex32(vertex_crc) : ""));
 }
 
 void on_destroy_pipeline(device *dev, pipeline pipe)
@@ -5110,6 +5600,35 @@ void on_present(effect_runtime *runtime)
     update_effective_tunables();
     write_cloud_settings();
     upload_anchor_table(runtime, frame);
+    upload_aureole_settings(runtime, frame);
+    {
+        // (developers: what the glow's steps cost this thread, a line a minute in events.log)
+        static double worst = 0.0, sum = 0.0;
+        static int reads = 0, builds = 0;
+        static auto told = std::chrono::steady_clock::now();
+        const GlowState::Step before = g_glow.step;
+        const auto t0 = std::chrono::steady_clock::now();
+        advance_ground_glow(runtime, frame);
+        const auto t1 = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        worst = std::max(worst, ms);
+        sum += ms;
+        reads += before == GlowState::Step::copied && g_glow.step != before;
+        builds += before == GlowState::Step::building && g_glow.step != before;
+        if (std::chrono::duration<double>(t1 - told).count() >= 60.0)
+        {
+            if (reads > 0)
+            {
+                char line[200];
+                snprintf(line, sizeof(line), "ground glow: this minute %d reads, %d finished on the build thread; the "
+                         "present thread %.1f ms in all, %.2f ms its worst frame", reads, builds, sum, worst);
+                event(reshade::log::level::info, line);
+            }
+            worst = sum = 0.0;
+            reads = builds = 0;
+            told = t1;
+        }
+    }
     if (g_developer)
         advance_ab(frame, runtime->get_hwnd());
 }
@@ -5178,6 +5697,11 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
     weather::set_haze_field(load_tunable('T', 15, 1.0f) > 0.0f);
     weather::set_haze_strength(load_tunable('T', 16, 1.0f));
     weather::set_ground_clear(load_tunable('C', 48, float(anchor::kGroundClearM)));  // (developers: the density's clearance)
+    g_glow_strength.store(std::max(load_tunable('C', 49, 0.0f), 0.0f), std::memory_order_relaxed);  // (developers: the airport glow)
+    g_glow_lamps.store(std::max(load_tunable('C', 53, 1.0f), 0.0f), std::memory_order_relaxed);
+    g_aureole_strength.store(std::max(load_tunable('C', 50, 0.0f), 0.0f), std::memory_order_relaxed);  // (developers: the lights' aureoles)
+    g_aureole_width.store(std::clamp(load_tunable('C', 51, 1.5f), 0.1f, 20.0f), std::memory_order_relaxed);
+    g_aureole_reach.store(std::clamp(load_tunable('C', 52, 4.0f), 0.0f, 20.0f), std::memory_order_relaxed);
     g_cloud_tilt_view.store(load_tunable('T', 17, 0.0f) > 0.0f, std::memory_order_relaxed);
     g_cloud_plane_light.store(std::clamp(load_tunable('C', 36, 0.0f), 0.0f, 1.0f), std::memory_order_relaxed);
     g_cloud_tops.store(std::clamp(int(load_tunable('C', 37, 2.0f)), 0, 2), std::memory_order_relaxed);

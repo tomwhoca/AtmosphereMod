@@ -113,3 +113,10 @@ target_compile_definitions(cloud_constants_test PRIVATE NOMINMAX)
 target_compile_options(cloud_constants_test PRIVATE /W4 /permissive- /utf-8)
 target_include_directories(cloud_constants_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../addon/src)
 set_target_properties(cloud_constants_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/../../build/lab)
+
+# The airport glow map's builder (tools/test_glow_map.py).
+add_executable(glow_map_test glow_map_test.cpp)
+target_compile_features(glow_map_test PRIVATE cxx_std_20)
+target_compile_definitions(glow_map_test PRIVATE NOMINMAX)
+target_compile_options(glow_map_test PRIVATE /W4 /permissive- /utf-8)
+set_target_properties(glow_map_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_SOURCE_DIR}/../../build/lab)

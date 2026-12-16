@@ -626,6 +626,10 @@ def finish(ir: Ir, cloud: bool = False, debug_uav: bool = False) -> str:
                 need(store_attr, "no store declaration to borrow attributes from")
                 extra.append(f"declare void @dx.op.rawBufferStore.{kind}(i32, %dx.types.Handle, i32, i32, {ty}, {ty}, "
                              f"{ty}, {ty}, i8, i32) {store_attr}")
+        if "dx.op.atomicBinOp.i32" not in attrs and "@dx.op.atomicBinOp.i32(" in text:
+            need(store_attr, "no store declaration to borrow attributes from")
+            extra.append("declare i32 @dx.op.atomicBinOp.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32) "
+                         f"{store_attr}")
     ray_query = "@dx.op.rayQuery_TraceRayInline(" in text
     if ray_query:
         nounwind = next((a for op, a in attrs.items() if "Store" in op), None)
@@ -735,7 +739,9 @@ def finish(ir: Ir, cloud: bool = False, debug_uav: bool = False) -> str:
         flags = list(re.finditer(r"!\{i32 0, i64 (\d+)", text))
         need(len(flags) == 1, f"{len(flags)} shader-flag entries")
         f = flags[0]
-        text = text[:f.start(1)] + str(int(f[1]) | 0x10) + text[f.end(1):]
+        # ... and, outside the pixel and compute stages, UAVs at every stage (the light points' capture)
+        every = 0 if re.search(r'^!\d+ = !\{!"(ps|cs)", i32 6, i32 \d+\}$', text, re.M) else 0x10000
+        text = text[:f.start(1)] + str(int(f[1]) | 0x10 | every) + text[f.end(1):]
 
     if ray_query:
         # MSFS's TLAS as t0 space50 (RaytracingAccelerationStructure, resource kind 16)
@@ -3701,7 +3707,8 @@ def light_distance(ir: Ir) -> str:
     return found[0]
 
 
-def patch_forward_fog(text: str, world_only: bool = True, distance: str = "view") -> tuple[str, str]:
+def patch_forward_fog(text: str, world_only: bool = True, distance: str = "view",
+                      aureole: bool = False) -> tuple[str, str]:
     """ph_base, ph_particle, ph_billboard_lights, ph_macro_lights (drawn after
     the clouds: glass, fan and propeller discs, light glows, particles, light
     points): the fog around the camera on their output, by the fragment's
@@ -3750,6 +3757,11 @@ def patch_forward_fog(text: str, world_only: bool = True, distance: str = "view"
         raise SkipPatch("not in the world: no cloud fade (screen glare, flares, masks)")
     glob = {h for h, (_, size) in ir.cbs.items() if size == 4800}
     light_d = light_distance(ir) if distance == "light" else None
+    # (aureole: the lights' aureoles in fog, LIGHT_AUREOLE's comment; the sprite's inputs it reads)
+    au_in = ({name: input_usage(ir, name, mask) for name, mask in
+              (("SV_Position", 3), ("LightPos", 15), ("Color", 7), ("FlareUV", 3), ("EnergyConservation", 1))}
+             if aureole and light_d is not None else None)
+    need(not aureole or (light_d is not None and glob), "aureole: a light shader with the Global cbuffer")
     position = position_w(ir) if light_d is None else None
     # the Global cbuffer: the fragment's place on the screen (the ray's length, the fog's colour)
     g = min(glob, key=lambda h: ir.defs[h]) if glob and light_d is None else None
@@ -3915,6 +3927,62 @@ def patch_forward_fog(text: str, world_only: bool = True, distance: str = "view"
             T = em.select(pfresh, em.exp2(em.mul(ptau, -1.4426950408889634)), T)
         haze = em.sub(1.0, T)
         foggy = em.cmp("ogt", haze, 0.0)  # (no fog: exactly T src, whatever L)
+        aur, inside = None, None
+        if au_in is not None:
+            def inp(name, c):
+                return em.new(f"call float @dx.op.loadInput.f32(i32 4, i32 {au_in[name]}, i32 0, i8 {c}, i32 undef)")
+            gh = min(glob, key=lambda h: ir.defs[h])
+            lx, ly, lz, rq2 = (inp("LightPos", c) for c in range(4))
+            r105 = em.load(gh, 105)
+            iw, ih = em.ext(r105, 2), em.ext(r105, 3)
+            p00, p11 = em.ext(em.load(gh, 170), 0), em.ext(em.load(gh, 171), 1)
+            # the pixel's view ray (x right, y up, z ahead: the light's position is in the same frame)
+            tx = em.div(em.mad(em.mul(inp("SV_Position", 0), iw), 2.0, -1.0), p00)
+            ty = em.div(em.sub(1.0, em.mul(em.mul(inp("SV_Position", 1), ih), 2.0)), p11)
+            # the angle to the light, squared (by the cross product: 1 - cos loses a tenth of a degree)
+            cx, cy, cz = em.sub(em.mul(ty, lz), ly), em.sub(lx, em.mul(tx, lz)), em.sub(em.mul(tx, ly), em.mul(ty, lx))
+            c2 = em.mad(cx, cx, em.mad(cy, cy, em.mul(cz, cz)))
+            s2 = em.div(c2, em.max(em.mul(em.mad(tx, tx, em.mad(ty, ty, 1.0)), em.mul(dist, dist)), 1e-12))
+            # the settings (with the add-on's 32 MB buffer, DebugCapture bit 7; else the fog record's start, unused)
+            big = em.new(f"icmp ne i32 {em.new(f'and i32 {flags}, 128')}, 0")
+            ar = em.new(f"call %dx.types.ResRet.f32 @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle {u}, i32 "
+                        f"{em.new(f'select i1 {big}, i32 {LIGHT_AUREOLE}, i32 {FOG_REGION}')}, i32 undef, i8 15, i32 4)")
+            k_, w0, f_ = (em.new(f"extractvalue %dx.types.ResRet.f32 {ar}, {c}") for c in (0, 1, 3))
+            k_ = em.select(big, em.max(k_, 0.0), 0.0)
+            # (named: tools/test_light_aureole.py seeds the fog's part and reads the result)
+            # (the fog's extinction over the light's whole distance: the sprite's own fog stops at NEAR_FOG_OUT_M, where
+            # the sim's takes over; an aureole of a light a kilometre off in fog would stay)
+            em.lines.append(f"  %mod.au{n}.tau = fmul fast float {sigma}, {em.max(em.add(dist, -NEAR_FOG_INNER_M), 0.0)}")
+            em.lines.append(f"  %mod.au{n}.t = fadd fast float {em.exp2(em.mul(f'%mod.au{n}.tau', -1.4426950408889634))}, 0.000000e+00")
+            tau, t_au = f"%mod.au{n}.tau", f"%mod.au{n}.t"
+            w2 = em.mul(em.mul(em.max(w0, 1e-4), em.max(w0, 1e-4)), em.add(tau, 1.0))
+            q = em.add(em.div(s2, w2), 1.0)
+            shape = em.div(1.0 / (2.0 * math.pi), em.mul(w2, em.mul(q, em.sqrt(q))))
+            ratio = em.max(em.sub(em.exp2(em.mul(em.mul(tau, em.sub(1.0, em.sat(f_))), -1.4426950408889634)), t_au), 0.0)
+            # the sprite's flux: its colour x pi / 4 x its core's angular radius squared (FlareUV 1: by its slope)
+            uvx, uvy = inp("FlareUV", 0), inp("FlareUV", 1)
+            a_uv = em.div(em.div(em.mul(iw, 2.0), p00), em.max(em.unary(6, em.unary(83, uvx)), 1e-6))
+            flux = em.mul(em.mul(a_uv, a_uv), math.pi / 4.0)
+            # inside the quad: square, of the radius LightPos.w's root, at that much before the light
+            rq = em.sqrt(em.max(rq2, 0.0))
+            zq = em.max(em.sub(lz, rq), 0.01)
+            ilz = em.div(1.0, em.max(lz, 1e-3))
+            ox, oy = em.mul(em.sub(tx, em.mul(lx, ilz)), zq), em.mul(em.sub(ty, em.mul(ly, ilz)), zq)
+            rho = em.sqrt(em.mad(ox, ox, em.mul(oy, oy)))
+            wv = em.sat(em.div(em.sub(rq, rho), em.max(em.mul(rq, AUREOLE_EDGE), 1e-4)))
+            win = em.mul(em.mul(wv, wv), em.mad(wv, -2.0, 3.0))
+            amount = em.mul(em.mul(em.mul(k_, flux), em.mul(ratio, shape)), win)
+            g86 = em.ext(em.load(gh, 86), 0)
+            base = em.mul(em.mul(inp("EnergyConservation", 0), g86), amount)
+            aur = []
+            for c in range(3):
+                em.lines.append(f"  %mod.au{n}.c{c} = fmul fast float {inp('Color', c)}, {base}")
+                aur.append(f"%mod.au{n}.c{c}")
+            # (the sim's flare texture spans the stock quad: no copies of it on the widened one)
+            tex = em.mul(em.max(em.unary(6, uvx), em.unary(6, uvy)),
+                         em.mul(em.add(em.div(1.0, em.mad(dist, 0.04, 0.2)), 1.0), 0.01))
+            em.lines.append(f"  %mod.au{n}.in = select i1 {em.cmp('ole', tex, 0.5)}, float 1.000000e+00, float 0.000000e+00")
+            inside = f"%mod.au{n}.in"
         alpha = stores.get((0, 3), (0, "1.000000e+00"))[1]
         is_ = {k: em.new(f"icmp eq i32 {mode}, {k}") for k in (FOG_DUAL, FOG_ALPHA, FOG_PREMULTIPLIED, FOG_REFRACTION)}
         marked = em.new(f"icmp ne i32 {em.new(f'and i32 {flags}, {FOG_TINT_BIT}')}, 0")
@@ -3925,11 +3993,15 @@ def patch_forward_fog(text: str, world_only: bool = True, distance: str = "view"
             tint = stores.get((1, c), (0, "0.000000e+00"))[1]
             fog = em.select(foggy, em.mul(light[c], haze), 0.0)
             kept = em.mul(T, src)  # (additive, and the refraction buffer)
+            if inside is not None:
+                kept = em.mul(kept, inside)
             dual = em.mad(fog, em.sub(1.0, tint), kept)
             plain = em.add(kept, fog)
             pre = em.mad(fog, alpha, kept)
             v = em.select(is_[FOG_DUAL], dual, em.select(is_[FOG_ALPHA], plain,
                                                           em.select(is_[FOG_PREMULTIPLIED], pre, kept)))
+            if aur is not None:
+                v = em.add(v, aur[c])
             outs.append(em.select(marked, mark[c], v))
         if (0, 3) in stores:  # the refraction buffer's coverage fades too
             outs.append(em.select(is_[FOG_REFRACTION], em.mul(T, alpha), alpha))
@@ -3944,7 +4016,8 @@ def patch_forward_fog(text: str, world_only: bool = True, distance: str = "view"
         edits += [(first, before.lines + lines)] + [(i, new, 1) for i, new in phi_edits]
     for j, new_lines, *replaced in sorted(edits, key=lambda e: -e[0]):
         ir.lines[j:j + (replaced[0] if replaced else 0)] = new_lines
-    how = ("the light's distance" if light_d is not None else
+    how = ("the light's distance, with its aureole" if au_in is not None else
+           "the light's distance" if light_d is not None else
            "view depth along the ray, colour by screen position" if g is not None else "view depth, one colour")
     return finish(ir, debug_uav=True), f"forward fog: {how}, {len(sites)} output site(s)"
 
@@ -4066,6 +4139,34 @@ def patch_fog_scale(text: str, lamps: bool = False) -> tuple[str, str]:
     if lamps:
         what += "; " + apply_lamp_merge(ir)
     return finish(ir, debug_uav=True), what
+
+
+def input_usage(ir: Ir, semantic: str, mask: int) -> int:
+    """A shader's input `semantic`: its signature element id, with `mask` (components, bit 0 = x) added to the
+    element's usage mask. SkipPatch without it."""
+    elem = None
+    for i, line in enumerate(ir.lines):
+        m = re.match(rf'(!\d+) = !\{{i32 (\d+), !"{semantic}", i8 \d+, i8 \d+, !\d+, i8 \d+, i32 \d+, i8 (\d+), '
+                     r"i32 \d+, i8 \d+, (!\d+|null)\}$", line)
+        if m and elem is None:  # (the inputs come first)
+            elem = (i, int(m[2]), m[4])
+    if elem is None:
+        raise SkipPatch(f"no input {semantic}")
+    i, ident, props = elem
+    pairs = []
+    if props != "null":
+        node = next(l for l in ir.lines if l.startswith(f"{props} = !{{"))
+        nums = [int(x) for x in re.findall(r"i32 (-?\d+)", node)]
+        pairs = list(zip(nums[0::2], nums[1::2]))
+    have = dict(pairs).get(3, 0)
+    if have & mask == mask:
+        return ident
+    pairs = [(tag, val) for tag, val in pairs if tag != 3] + [(3, have | mask)]
+    top = max(int(m[1]) for line in ir.lines if (m := re.match(r"!(\d+) = ", line)))
+    new = f"!{top + 1}"
+    ir.lines.append(f"{new} = !{{{', '.join(f'i32 {tag}, i32 {val}' for tag, val in pairs)}}}")
+    ir.lines[i] = ir.lines[i][:ir.lines[i].rindex(props)] + new + "}"
+    return ident
 
 
 def position_w(ir: Ir, w: bool = True) -> int:
@@ -9938,6 +10039,374 @@ def light_list_capture_lines(tid: dict, lists: list) -> list[str]:
     return lines + ["  br label %mod.ll.end", "", "mod.ll.end:"]
 
 
+# ---- The sim's light points, on capture (developers only; from 14 Dec 2026, for the ground lighting: notes/
+# ground-lighting.md). vh_billboard_lights and vh_macro_lights draw every light point as a quad, 4 vertices a light:
+# the light's record comes from a StructuredBuffer (float3 position first) at base + SV_VertexID / 4. While a capture
+# is armed (graphics DebugCapture LIGHT_POINT_BITS: armed, the buffer bound, the add-on's 32 MB buffer) a light's first
+# vertex takes the next slot (an atomic count at LIGHT_POINT_REGION + 4, kept across captures: the records carry the
+# capture's stamp) and writes LIGHT_POINT_BYTES there:
+#   words 0-4    the stamp, the slot's count, the light's index in the sim's buffer, the frame (DebugCapture's
+#                bits 16-31: a capture is armed for many frames), stride | outputs << 8 | (1 << 16 for vh_macro_lights)
+#   words 5-16   the sim's record as it is (up to 48 bytes)
+#   words 17-28  the vertex's outputs in the order the shader stores them (light_point_outputs), their bits
+#   words 29-31  the light's place as the shader first transforms it (light_point_place: the draw's matrix times
+#                the record's position; the records' positions are in frames of their own, a runway's or a tile's)
+# The shader's own output unchanged. The add-on swaps these vertex shaders in only from a developers' build
+# (shaders/manifest.json "developer"); tools/light_points_view.py reads <id>_light_points.bin.
+LIGHT_POINT_REGION = 0x1800000
+LIGHT_POINT_BYTES = 128
+LIGHT_POINT_SLOTS = 65535  # (+ the header's record: 8 MB)
+LIGHT_POINT_BITS = 1 | 64 | 128
+LIGHT_POINT_RAW_WORDS = 12
+LIGHT_POINT_OUT_WORDS = 3
+LIGHT_POINT_TURN_WORDS = 9   # (the first transform's 3 x 3: the object's turn, for the record's direction)
+LIGHT_POINT_TURN_BIT = 1 << 17
+# The airport glow map (ground lighting, 16 Dec; developers; notes/ground-lighting.md, addon/src/glow_map.h). The
+# add-on reads the airport list's lights (records of LIGHT_AIRPORT_STRIDE bytes) without a capture: graphics
+# DebugCapture LIGHT_READ_BIT for a frame makes their vertex shaders write the records as on capture. From them it
+# builds the map (the light the lamps put into fog, on a lattice around the camera at that read) and uploads it to
+# GLOW_REGION: a header, (GLOW_MAGIC, serial, strength, 0), the anchor's key (4 words: a light's position bits and
+# 0: the turn's bits change as the camera moves), the lights' plane (y = a + b x + c z), the anchor's place at the
+# read; the serial word's high half and the three spare words: the serial and the place at the read of the anchor
+# before, when the map changed its anchor for a nearer one (accepted until the new one writes); then GLOW_SLICES
+# x GLOW_N x GLOW_N cells of 4 words (a cell's value and its three neighbours': a bilinear lookup in one load; a
+# value: 9 bits of red, green, blue times 2^(bits 27-31 - GLOW_PACK_BIAS)), cells of GLOW_CELL_M, slice k
+# GLOW_HEIGHT0 (GLOW_HEIGHT_BASE^k - 1) m above the plane. The map stays on the ground by its anchor: while
+# GROUND_GLOW_BIT is set, the light whose position and turn are the key writes its place (camera-relative, as the
+# record's) and serial << 16 | frame to LIGHT_ANCHOR every frame; a point p by the camera is at p - that place + the
+# anchor's place at the read in the map's frame. The merge (apply_ground_glow) reads it.
+LIGHT_AIRPORT_STRIDE = 48
+# The lamps (17 Dec): vh_macro_lights' records of LIGHT_LAMP_STRIDE bytes are the sim's other ground lights (the
+# aprons' floodlights, street lamps, obstruction lights, signs): float3 position, halves: direction x y | z, turning
+# speed | two more words of the turning | colour bytes r g b | intensity / 64, the cone's cosine (-1: all around) |
+# flashing rate, . | flags. Their vertex shaders write on the add-on's read too (never an anchor: the airport's).
+LIGHT_LAMP_STRIDE = 44
+LIGHT_READ_BIT = 1 << 3
+GROUND_GLOW_BIT = 1 << 4
+LIGHT_ANCHOR = LIGHT_POINT_REGION + 32
+# The lights' aureoles in fog (developers; patch_forward_fog's aureole, patch_light_points' airport variants). The fog
+# scatters most of a light's beam forward, within a few degrees: around the light a disc that widens and takes over
+# from the point as the fog between thickens. Per light, in its sprite (ph_billboard_lights, the airport list's
+# variant): radiance = the sprite's flux x (T^(1 - f) - T) x p(angle), p = (1 + a^2 / w^2)^-1.5 / (2 pi w^2), the
+# small-angle shape of a forward peak, w^2 = w0^2 (1 + tau). The flux: the sprite's colour x pi / 4 x its core's
+# angular radius squared (the far shape's (1 - r^2)^3 over the disc FlareUV < 1). The sprite's quad (the sim's: 6 m
+# around the light, within 1200 m) is too small for it at a distance, so the vertex shader widens it in fog to
+# reach x distance (the quad's radius squared goes to the pixel shader as LightPos.w, the sim's own).
+# The add-on's settings at LIGHT_AUREOLE (the light region's header): float strength (0: off), w0 (radians),
+# reach (the tangent of the widened quad's angle), f.
+LIGHT_AUREOLE = LIGHT_POINT_REGION + 64
+AUREOLE_FAR_M = 1500.0     # no widened quads beyond (fading over AUREOLE_FAR_FADE_M before)
+AUREOLE_FAR_FADE_M = 300.0
+AUREOLE_FLOOR = 0.0005     # the aureole's radiance (the scene's units, exposed) under which its quad ends
+AUREOLE_CORE = 14.15       # the sim's EnergyConservation at full (vh_billboard_lights), x the core's area
+AUREOLE_CORE_M = 0.15      # the core's radius
+AUREOLE_EDGE = 0.3         # the aureole fades to 0 over this share of the quad's radius
+GLOW_REGION = 0x2000000
+GLOW_MAGIC = 0x574F4C47
+GLOW_HEADER = 64
+GLOW_N = 256
+GLOW_SLICES = 7
+GLOW_CELL_M = 15.625
+GLOW_HEIGHT0, GLOW_HEIGHT_BASE = 2.0, 2.3
+GLOW_PACK_BIAS = 15     # (exponents 0-14: no word is a NaN's pattern)
+GLOW_FRESH_FRAMES = 64    # the anchor's place older than this many presents: no glow (a rendered frame is ~3 with
+                          # frame generation, more in a stutter: 8 let the glow drop out)
+GLOW_VIEW_SAMPLES = 12    # the map's points along a view (the lamps' glow's 4 showed as level bands: rows of
+                          # lights near the ground pass between few points as the view tilts; 6-7 % steps, 12: under 1 %)
+GLOW_VIEW_PIECES = GLOW_VIEW_SAMPLES + GLOW_SLICES - 1   # the view cut at its shares and where it crosses a slice's
+                          # height: a piece lies between two slices, where the map is linear in k. (Points at the
+                          # shares' middles alone stand at fixed distances from the camera: seen from above each
+                          # crossed the bright layer over the lights on a ring around the camera, capture 1566; the
+                          # lab on that map: 5-22 % off the fine sum from 150-400 m up, cut 1-5 %.)
+GLOW_EDGE_CELLS = 8.0     # the map fades out over its outer cells
+
+
+def light_point_outputs(text: str) -> list[tuple]:
+    """A light vertex shader's outputs in the order it stores them, before its only return:
+    (signature element, row, column, "f32" or "i32", value)."""
+    lines = text.split("\n")
+    rets = [i for i, l in enumerate(lines) if l.strip() == "ret void"]
+    need(len(rets) == 1, f"{len(rets)} returns")
+    outs = []
+    i = rets[0] - 1
+    while i >= 0 and not re.match(r"\s*(; <label>|[\w.]+:)", lines[i]):
+        m = re.match(r"\s+call void @dx\.op\.storeOutput\.(f32|i32)\(i32 5, i32 (\d+), i32 (\d+), i8 (\d+), "
+                     r"(?:float|i32) ([^)]+)\)", lines[i])
+        if m:
+            outs.append((int(m[2]), int(m[3]), int(m[4]), m[1], m[5].strip()))
+        i -= 1
+    need(outs, "no outputs stored before the return")
+    return outs[::-1]
+
+
+def light_point_place(text: str, position: str) -> tuple[list[str], list[str], list[str]]:
+    """The three values a light vertex shader first makes of a record's position (the float3 load `position`):
+    row . p + row.w, i.e. m0 * x, FMad(y, m1, .), FMad(z, m2, .), + m3; and the nine m0, m1, m2 (row by row)."""
+    p = []
+    for c in range(3):
+        m = re.search(rf"^\s+({V}) = extractvalue %dx\.types\.ResRet\.f32 {re.escape(position)}, {c}$", text, re.M)
+        need(m, f"{position}: no component {c}")
+        p.append(m[1])
+    rows, turns = [], []
+    for m in re.finditer(rf"^\s+({V}) = fmul fast float ({V}), ({V})$", text, re.M):
+        if p[0] not in (m[2], m[3]):
+            continue
+        value = m[1]
+        turn = [m[3] if m[2] == p[0] else m[2]]
+        for comp in p[1:]:
+            n = re.search(rf"^\s+({V}) = call float @dx\.op\.tertiary\.f32\(i32 46, float ({V}), float ({V}), "
+                          rf"float {re.escape(value)}\)", text, re.M)
+            value = n[1] if n and comp in (n[2], n[3]) else None
+            if value is None:
+                break
+            turn.append(n[3] if n[2] == comp else n[2])
+        if value is None:
+            continue
+        d = re.search(rf"^\s+({V}) = fadd fast float (?:{re.escape(value)}, {V}|{V}, {re.escape(value)})$", text, re.M)
+        if d:
+            rows.append(d[1])
+            turns += turn
+    need(len(rows) >= 3, f"{len(rows)} rows of the position's first transform")
+    return rows[:3], turns[:9], p
+
+
+def widen_light_quads(text: str) -> str:
+    """The airport list's vertex shader: the sprite's quad wide enough for the light's aureole in fog
+    (LIGHT_AUREOLE's comment). The sim's radius (6 m and a little by the light's power within 1200 m, 0.15 m beyond)
+    becomes max(it, min(what the aureole needs, distance x reach x the far fade)): the aureole's own formula solved
+    for where it falls under AUREOLE_FLOOR (16 Dec: every light widened to the reach cost 7 ms a frame at 12 degrees),
+    tau the fog record's strongest fresh extinction x the distance. With DebugCapture bits 6 and 7 (the add-on's 32 MB buffer);
+    exactly stock without, and with reach 0."""
+    lines = text.split("\n")
+    phi = [i for i, l in enumerate(lines)
+           if re.fullmatch(r"  %\d+ = phi float \[ %\d+, %\d+ \], \[ 0x3FC3333340000000, %\d+ \]", l)]
+    need(len(phi) == 1, f"{len(phi)} radius phis")
+    i = phi[0]
+    name = lines[i].split(" = ")[0].strip()
+    label = next(m[1] for j in range(i, 0, -1) if (m := re.match(r"; <label>:(\d+)", lines[j])))
+    d2 = re.findall(r"^  %\d+ = fcmp fast olt float (%\d+), 1\.440000e\+06$", text, re.M)
+    need(len(d2) == 1, f"{len(d2)} distance tests")
+    # the light's colour (x its intensity): what the sim weighs for its own radius; the Global cbuffer
+    colour = re.findall(r"^  %\d+ = call float @dx\.op\.dot3\.f32\(i32 55, float (%\d+), float (%\d+), float (%\d+), "
+                        r"float 0x3FCB367A00000000, ", "\n".join(lines[:i]), re.M)
+    need(colour, "no luminance sum before the radius")  # (the last: the radius' own, of the colour x the intensity)
+    colour = colour[-1]
+    glob = re.findall(r"^  (%\d+) = call %dx\.types\.Handle @dx\.op\.annotateHandle\(i32 216, %dx\.types\.Handle %\d+, "
+                      r"%dx\.types\.ResourceProperties \{ i32 13, i32 4800 \}\)", text, re.M)
+    need(len(glob) == 1, f"{len(glob)} Global cbuffers")
+    glob = glob[0]
+    t_, r_ = "%dx.types.CBufRet.f32", "%dx.types.ResRet.f32"
+    new = [lines[i].replace(f"  {name} = ", "  %mod.au.r0 = ", 1),
+           f"  %mod.au.c0 = call {t_} @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %mod.ah, i32 0)",
+           f"  %mod.au.f0 = extractvalue {t_} %mod.au.c0, 0",
+           "  %mod.au.flags = bitcast float %mod.au.f0 to i32",
+           "  %mod.au.b = and i32 %mod.au.flags, 192",
+           "  %mod.au.ok = icmp eq i32 %mod.au.b, 192",
+           "  br i1 %mod.au.ok, label %mod.au.go, label %mod.au.join", "",
+           "mod.au.go:", *capture_uav_lines("au"),
+           f"  %mod.au.pr = call {r_} @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle %mod.au.u, i32 "
+           f"{LIGHT_AUREOLE}, i32 undef, i8 15, i32 4)",
+           f"  %mod.au.reach = extractvalue {r_} %mod.au.pr, 2",
+           "  %mod.au.frame = lshr i32 %mod.au.flags, 16"]
+    smax = "0.000000e+00"
+    for p_ in range(len(FOG_POINTS)):
+        a = FOG_REGION + p_ * FOG_POINT_BYTES
+        new += [f"  %mod.au.v{p_} = call {r_} @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle %mod.au.u, i32 {a}, "
+                "i32 undef, i8 1, i32 4)",
+                f"  %mod.au.w{p_} = call {r_} @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle %mod.au.u, i32 {a + 16}, "
+                "i32 undef, i8 1, i32 4)",
+                f"  %mod.au.s{p_} = extractvalue {r_} %mod.au.v{p_}, 0",
+                f"  %mod.au.wf{p_} = extractvalue {r_} %mod.au.w{p_}, 0",
+                f"  %mod.au.st{p_} = bitcast float %mod.au.wf{p_} to i32",
+                f"  %mod.au.wb{p_} = and i32 %mod.au.st{p_}, 65536",
+                f"  %mod.au.wr{p_} = icmp ne i32 %mod.au.wb{p_}, 0",
+                f"  %mod.au.at{p_} = and i32 %mod.au.st{p_}, 65535",
+                f"  %mod.au.ag{p_} = sub i32 %mod.au.frame, %mod.au.at{p_}",
+                f"  %mod.au.am{p_} = and i32 %mod.au.ag{p_}, 65535",
+                f"  %mod.au.fr{p_} = icmp ule i32 %mod.au.am{p_}, {FOG_FRESH_FRAMES}",
+                f"  %mod.au.fs{p_} = and i1 %mod.au.wr{p_}, %mod.au.fr{p_}",
+                f"  %mod.au.sv{p_} = select i1 %mod.au.fs{p_}, float %mod.au.s{p_}, float 0.000000e+00",
+                f"  %mod.au.sm{p_} = call float @dx.op.binary.f32(i32 35, float {smax}, float %mod.au.sv{p_})"]
+        smax = f"%mod.au.sm{p_}"
+    # the radius the aureole needs: where it falls under AUREOLE_FLOOR, by the pixel shader's own formula with the
+    # light's strongest colour and the core's true size (0.15 m: the sim's EnergyConservation, AUREOLE_CORE x its
+    # area, makes up for the least pixel size), the window's fade before it
+    d = "%mod.au.d"
+    new += [f"  {d} = call float @dx.op.unary.f32(i32 24, float {d2[0]})",
+            f"  %mod.au.tau = fmul fast float {smax}, {d}",
+            f"  %mod.au.k0 = extractvalue {r_} %mod.au.pr, 0",
+            "  %mod.au.k = call float @dx.op.binary.f32(i32 35, float %mod.au.k0, float 0.000000e+00)",
+            f"  %mod.au.wa = extractvalue {r_} %mod.au.pr, 1",
+            f"  %mod.au.wb = call float @dx.op.binary.f32(i32 35, float %mod.au.wa, float {f32(1e-4)})",
+            f"  %mod.au.fa = extractvalue {r_} %mod.au.pr, 3",
+            "  %mod.au.f = call float @dx.op.unary.f32(i32 7, float %mod.au.fa)",
+            "  %mod.au.nf1 = fsub fast float 1.000000e+00, %mod.au.f",
+            "  %mod.au.e1a = fmul fast float %mod.au.tau, %mod.au.nf1",
+            f"  %mod.au.e1b = fmul fast float %mod.au.e1a, {f32(-1.4426950408889634)}",  # (DXIL's Exp is 2^x)
+            "  %mod.au.e1 = call float @dx.op.unary.f32(i32 21, float %mod.au.e1b)",
+            f"  %mod.au.e0b = fmul fast float %mod.au.tau, {f32(-1.4426950408889634)}",
+            "  %mod.au.e0 = call float @dx.op.unary.f32(i32 21, float %mod.au.e0b)",
+            "  %mod.au.ra = fsub fast float %mod.au.e1, %mod.au.e0",
+            "  %mod.au.ratio = call float @dx.op.binary.f32(i32 35, float %mod.au.ra, float 0.000000e+00)",
+            f"  %mod.au.l0 = call float @dx.op.binary.f32(i32 35, float {colour[1]}, float {colour[2]})",
+            f"  %mod.au.lum = call float @dx.op.binary.f32(i32 35, float {colour[0]}, float %mod.au.l0)",
+            f"  %mod.au.g = call {t_} @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle {glob}, i32 86)",
+            f"  %mod.au.g86 = extractvalue {t_} %mod.au.g, 0",
+            "  %mod.au.t1 = fadd fast float %mod.au.tau, 1.000000e+00",
+            "  %mod.au.ww = fmul fast float %mod.au.wb, %mod.au.wb",
+            "  %mod.au.wq = fmul fast float %mod.au.ww, %mod.au.t1",
+            "  %mod.au.p0 = fmul fast float %mod.au.lum, %mod.au.g86",
+            "  %mod.au.p1 = fmul fast float %mod.au.k, %mod.au.ratio",
+            "  %mod.au.p2 = fmul fast float %mod.au.p0, %mod.au.p1",
+            f"  %mod.au.p3 = fmul fast float %mod.au.p2, {f32(AUREOLE_CORE * AUREOLE_CORE_M ** 2 / 8.0 / AUREOLE_FLOOR)}",
+            f"  %mod.au.dm = call float @dx.op.binary.f32(i32 35, float {d2[0]}, float 1.000000e+00)",
+            "  %mod.au.dw = fmul fast float %mod.au.dm, %mod.au.wq",
+            "  %mod.au.x = fdiv fast float %mod.au.p3, %mod.au.dw",
+            f"  %mod.au.xm = call float @dx.op.binary.f32(i32 35, float %mod.au.x, float {f32(1e-20)})",
+            "  %mod.au.xl = call float @dx.op.unary.f32(i32 23, float %mod.au.xm)",
+            f"  %mod.au.xs = fmul fast float %mod.au.xl, {f32(2.0 / 3.0)}",
+            "  %mod.au.y = call float @dx.op.unary.f32(i32 21, float %mod.au.xs)",
+            "  %mod.au.y1 = fadd fast float %mod.au.y, -1.000000e+00",
+            "  %mod.au.y0 = call float @dx.op.binary.f32(i32 35, float %mod.au.y1, float 0.000000e+00)",
+            "  %mod.au.th2 = fmul fast float %mod.au.y0, %mod.au.wq",
+            "  %mod.au.th = call float @dx.op.unary.f32(i32 24, float %mod.au.th2)",
+            "  %mod.au.rn0 = fmul fast float %mod.au.d, %mod.au.th",
+            f"  %mod.au.rn = fmul fast float %mod.au.rn0, {f32(1.0 / (1.0 - AUREOLE_EDGE))}",
+            f"  %mod.au.nd = fsub fast float {f32(AUREOLE_FAR_M)}, {d}",
+            f"  %mod.au.nf = fmul fast float %mod.au.nd, {f32(1.0 / AUREOLE_FAR_FADE_M)}",
+            "  %mod.au.near = call float @dx.op.unary.f32(i32 7, float %mod.au.nf)",
+            "  %mod.au.rc = call float @dx.op.binary.f32(i32 35, float %mod.au.reach, float 0.000000e+00)",
+            "  %mod.au.q1 = fmul fast float %mod.au.d, %mod.au.rc",
+            "  %mod.au.q2 = fmul fast float %mod.au.q1, %mod.au.near",
+            "  %mod.au.q3 = call float @dx.op.binary.f32(i32 36, float %mod.au.rn, float %mod.au.q2)",
+            "  %mod.au.wide = call float @dx.op.binary.f32(i32 35, float %mod.au.r0, float %mod.au.q3)",
+            "  br label %mod.au.join", "",
+            "mod.au.join:",
+            f"  {name} = phi float [ %mod.au.wide, %mod.au.go ], [ %mod.au.r0, %{label} ]"]
+    rest = [re.sub(rf", %{label} \]", ", %mod.au.join ]", l) if " = phi " in l else l for l in lines[i + 1:]]
+    return "\n".join(lines[:i] + new + rest)
+
+
+def patch_light_points(text: str) -> tuple[str, str]:
+    """vh_billboard_lights, vh_macro_lights (developers): on capture every light's record and outputs to the debug
+    buffer (LIGHT_POINT_REGION), from its first vertex; nothing else changes."""
+    need(re.search(r'^!\d+ = !\{!"vs", i32 6, i32 \d+\}$', text, re.M), "not a vertex shader")
+    widened = False
+    if f"i32 524, i32 {LIGHT_AIRPORT_STRIDE} }}" in text and not re.search(r"^; SV_InstanceID ", text, re.M):
+        text, widened = widen_light_quads(text), True
+    ir = Ir(text)
+    rets = [i for i, l in enumerate(ir.lines) if l.strip() == "ret void"]
+    need(len(rets) == 1, f"{len(rets)} returns")
+    pos = re.findall(rf"^\s+({V}) = call %dx\.types\.ResRet\.f32 @dx\.op\.rawBufferLoad\.f32\(i32 139, %dx\.types\.Handle "
+                     rf"({V}), i32 ({V}), i32 0, i8 7, i32 4\)", text, re.M)
+    need(len(pos) == 1, f"{len(pos)} float3 loads at a record's start")
+    position, handle, index = pos[0]
+    place, turn, comps = light_point_place(text, position)
+    stride = re.search(rf"^\s+{re.escape(handle)} = call %dx\.types\.Handle @dx\.op\.annotateHandle\(i32 216, "
+                       rf"%dx\.types\.Handle {V}, %dx\.types\.ResourceProperties \{{ i32 524, i32 (\d+) \}}\)", text, re.M)
+    need(stride, f"{handle}: not a StructuredBuffer")
+    stride = int(stride[1])
+    need(stride % 4 == 0 and stride // 4 <= LIGHT_POINT_RAW_WORDS, f"a record of {stride} bytes")
+    add = re.search(rf"^\s+{re.escape(index)} = add i32 ({V}), ({V})$", text, re.M)
+    need(add, f"{index}: not base + vertex / 4")
+    vid = None
+    for quad in add.groups():
+        m = re.search(rf"^\s+{re.escape(quad)} = lshr i32 ({V}), 2$", text, re.M)
+        if m and re.search(rf"^\s+{re.escape(m[1])} = call i32 @dx\.op\.loadInput\.i32\(i32 4, i32 0, i32 0, i8 0, "
+                           r"i32 undef\)", text, re.M):
+            vid = m[1]
+    need(vid, f"{index}: no SV_VertexID / 4")
+    need("@dx.op.rawBufferLoad.i32(" in text, "no rawBufferLoad.i32 declaration")
+    outs = light_point_outputs(text)
+    macro = bool(re.search(r"^; SV_InstanceID ", text, re.M))
+    airport = stride == LIGHT_AIRPORT_STRIDE and not macro
+    lamp = stride == LIGHT_LAMP_STRIDE and macro
+    lines = capture_flag_lines("pt", LIGHT_POINT_BITS) + [
+        f"  %mod.pt.v3 = and i32 {vid}, 3",
+        "  %mod.pt.v0 = icmp eq i32 %mod.pt.v3, 0"]
+    if airport or lamp:  # (also on the add-on's read)
+        lines += [f"  %mod.pt.rb = and i32 %mod.pt.flags, {64 | LIGHT_READ_BIT}",
+                  f"  %mod.pt.rd = icmp eq i32 %mod.pt.rb, {64 | LIGHT_READ_BIT}",
+                  "  %mod.pt.any = or i1 %mod.pt.on, %mod.pt.rd",
+                  "  %mod.pt.go = and i1 %mod.pt.any, %mod.pt.v0"]
+    else:
+        lines.append("  %mod.pt.go = and i1 %mod.pt.on, %mod.pt.v0")
+    after = "%mod.pt.j" if airport else "%mod.pt.end"
+    lines += [
+        f"  br i1 %mod.pt.go, label %mod.pt.dump, label {after}",
+        "",
+        "mod.pt.dump:",
+        *capture_uav_lines("pt"),
+        f"  %mod.pt.slot = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle %mod.pt.u, i32 0, "
+        f"i32 {LIGHT_POINT_REGION + 4}, i32 undef, i32 undef, i32 1)",
+        f"  %mod.pt.s = urem i32 %mod.pt.slot, {LIGHT_POINT_SLOTS}",
+        "  %mod.pt.s1 = add i32 %mod.pt.s, 1",
+        f"  %mod.pt.a0 = mul i32 %mod.pt.s1, {LIGHT_POINT_BYTES}",
+        f"  %mod.pt.a = add i32 %mod.pt.a0, {LIGHT_POINT_REGION}",
+    ]
+    lines.append("  %mod.pt.frame = lshr i32 %mod.pt.flags, 16")
+    words = ["%mod.pt.stamp", "%mod.pt.slot", index, "%mod.pt.frame",
+             str(stride | len(outs) << 8 | (1 << 16 if macro else 0) | LIGHT_POINT_TURN_BIT)]
+    for k in range(0, stride, 16):
+        n = min(4, (stride - k) // 4)
+        lines.append(f"  %mod.pt.raw{k} = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle "
+                     f"{handle}, i32 {index}, i32 {k}, i8 {(1 << n) - 1}, i32 4)")
+        for c in range(n):
+            lines.append(f"  %mod.pt.raw{k}.{c} = extractvalue %dx.types.ResRet.i32 %mod.pt.raw{k}, {c}")
+            words.append(f"%mod.pt.raw{k}.{c}")
+    words += ["0"] * (5 + LIGHT_POINT_RAW_WORDS - len(words))
+    for k, (_, _, _, ty, value) in enumerate(outs[:LIGHT_POINT_OUT_WORDS]):
+        if ty == "f32":
+            lines.append(f"  %mod.pt.o{k} = bitcast float {value} to i32")
+            words.append(f"%mod.pt.o{k}")
+        else:
+            words.append(value)
+    for k, value in enumerate(turn):
+        lines.append(f"  %mod.pt.t{k} = bitcast float {value} to i32")
+        words.append(f"%mod.pt.t{k}")
+    words += ["0"] * (LIGHT_POINT_BYTES // 4 - 3 - len(words))
+    for k, value in enumerate(place):
+        lines.append(f"  %mod.pt.p{k} = bitcast float {value} to i32")
+        words.append(f"%mod.pt.p{k}")
+    store_words("%mod.pt.u", "%mod.pt.a", words, lines, "pt.")
+    lines += [f"  br label {after}", ""]
+    if airport:  # the glow map's anchor: its place, every frame
+        lines += ["mod.pt.j:",
+                  f"  %mod.pt.gb = and i32 %mod.pt.flags, {64 | GROUND_GLOW_BIT}",
+                  f"  %mod.pt.gq = icmp eq i32 %mod.pt.gb, {64 | GROUND_GLOW_BIT}",
+                  "  %mod.pt.ag = and i1 %mod.pt.gq, %mod.pt.v0",
+                  "  br i1 %mod.pt.ag, label %mod.pt.an, label %mod.pt.end", "",
+                  "mod.pt.an:", *capture_uav_lines("pa"),
+                  f"  %mod.pa.key = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle "
+                  f"%mod.pa.u, i32 {GLOW_REGION + 16}, i32 undef, i8 15, i32 4)"]
+        # (the key: the record's position, and a fourth word 0. Not the turn: its last bits change as the camera
+        # moves, the sim's frame turns with the place on the globe, and the anchor was lost for seconds)
+        mine = [f"%mod.pa.c{c}" for c in range(3)] + ["0"]
+        lines += [f"  %mod.pa.c{c} = bitcast float {comps[c]} to i32" for c in range(3)]
+        for c in range(4):
+            lines += [f"  %mod.pa.k{c} = extractvalue %dx.types.ResRet.i32 %mod.pa.key, {c}",
+                      f"  %mod.pa.e{c} = icmp eq i32 %mod.pa.k{c}, {mine[c]}"]
+        lines += ["  %mod.pa.e01 = and i1 %mod.pa.e0, %mod.pa.e1", "  %mod.pa.e23 = and i1 %mod.pa.e2, %mod.pa.e3",
+                  "  %mod.pa.is = and i1 %mod.pa.e01, %mod.pa.e23",
+                  "  br i1 %mod.pa.is, label %mod.pt.as, label %mod.pt.end", "",
+                  "mod.pt.as:",
+                  f"  %mod.pa.hd = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle "
+                  f"%mod.pa.u, i32 {GLOW_REGION}, i32 undef, i8 3, i32 4)",
+                  "  %mod.pa.serial = extractvalue %dx.types.ResRet.i32 %mod.pa.hd, 1",
+                  "  %mod.pa.s16 = shl i32 %mod.pa.serial, 16",
+                  "  %mod.pa.f16 = lshr i32 %mod.pt.flags, 16",
+                  "  %mod.pa.mark = or i32 %mod.pa.s16, %mod.pa.f16"]
+        lines += [f"  %mod.pa.p{c} = bitcast float {place[c]} to i32" for c in range(3)]
+        store_words("%mod.pa.u", str(LIGHT_ANCHOR), [f"%mod.pa.p{c}" for c in range(3)] + ["%mod.pa.mark"], lines, "pa.")
+        lines += ["  br label %mod.pt.end", ""]
+    ir.lines[rets[0]:rets[0] + 1] = lines + ["mod.pt.end:", "  ret void"]
+    ir.reindex()
+    return finish(ir, debug_uav=True), (f"on capture the light points at {LIGHT_POINT_REGION:#x} (records of {stride} "
+                                        f"bytes, {len(outs)} outputs{', macro lights' if macro else ''}"
+                                        f"{', also on the read' if lamp else ''})"
+                                        f"{'; the quads widened in fog (aureoles)' if widened else ''}")
+
+
 # ---- Aircraft lights in cloud, the mod's own (started over on 24 Nov 2026: notes/aircraft-lights.md, "Start over"
 # and "Step 3"). One switch, C39 (the add-on sets the bits below while it's on, and skips the sim's own beams):
 #   1. the lamps' copy: every frame the first thread of cs_ApplyLights copies the sim's exterior lights (bit 24 of a
@@ -11105,6 +11574,76 @@ def find_merge_colour(ir: Ir) -> dict:
     return {"bases": bases, "pos": (pos[0], pos[1]), "t0": t0[0], "glob": glob[0]}
 
 
+def glow_frame(gg: Emitter, uav: str, anchor: list, before: tuple | None = None) -> tuple[list, list]:
+    """The glow map's plane (a, b, c: y = a + b x + c z in the map's frame) and the offset from a camera-relative
+    place to the map's frame (the anchor's place at the read less its place now; before: emit_ground_glow's)."""
+    def row(offset):
+        return gg.new(f"call %dx.types.ResRet.f32 @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle {uav}, "
+                      f"i32 {offset}, i32 undef, i8 15, i32 4)")
+    pr, ar = row(GLOW_REGION + 32), row(GLOW_REGION + 48)
+    plane = [gg.new(f"extractvalue %dx.types.ResRet.f32 {pr}, {c}") for c in range(3)]
+    read = [gg.new(f"extractvalue %dx.types.ResRet.f32 {ar}, {c}") for c in range(3)]
+    if before is not None:
+        old = [before[1], gg.new(f"extractvalue %dx.types.ResRet.f32 {pr}, 3"), gg.new(f"extractvalue %dx.types.ResRet.f32 {ar}, 3")]
+        read = [gg.new(f"select i1 {before[0]}, float {read[c]}, float {old[c]}") for c in range(3)]
+    return plane, [gg.sub(read[c], anchor[c]) for c in range(3)]
+
+
+def emit_ground_glow(gg: Emitter, uav: str, points: list, lost: str, anchor: list, strength: str,
+                     before: tuple | None = None, weights: list | None = None, frame: tuple | None = None) -> list[str]:
+    """The airport glow map's light in the fog along a view (GLOW_*, LIGHT_POINT's comment): at each of `points`
+    (camera-relative, placed by the view's transmittance: each an equal share of what the fog scatters toward the
+    eye) the map's value, bilinear in its cell and between its two slices (in k = log(1 + h / GLOW_HEIGHT0) /
+    log(GLOW_HEIGHT_BASE); above the top slice falling as 1 / h^2; below the plane as on it), 0 beyond the map
+    (fading over its outer GLOW_EDGE_CELLS); their mean times lost (1 - the view's transmittance) times strength
+    / 4 pi. Every index is clamped into the map: no read outside GLOW_REGION's cells.
+    before (an i1, the header's fourth word): while that i1 is false the anchor's place is the map's anchor before's
+    (its place at the read in the header's spare words: the map changed its anchor, the new one hasn't written yet).
+    weights: each point's share of the view (they sum to 1) in place of equal shares. frame: glow_frame's, when the
+    caller has read it."""
+    plane, off = frame if frame is not None else glow_frame(gg, uav, anchor, before)
+    n, top = GLOW_N, GLOW_HEIGHT0 * (GLOW_HEIGHT_BASE ** (GLOW_SLICES - 1) - 1.0)
+    total = [None] * 3
+    for i_p, p in enumerate(points):
+        q = [gg.add(p[c], off[c]) for c in range(3)]
+        f = [gg.mad(q[c], 1.0 / GLOW_CELL_M, n / 2 - 0.5) for c in (0, 2)]
+        edge = gg.sat(gg.mul(gg.min(gg.min(f[0], gg.sub(n - 1.0, f[0])), gg.min(f[1], gg.sub(n - 1.0, f[1]))),
+                             1.0 / GLOW_EDGE_CELLS))
+        cl = [gg.min(gg.max(x, 0.0), n - 1.0) for x in f]
+        ic = [gg.new(f"fptoui float {x} to i32") for x in cl]
+        fr = [gg.sub(cl[c], gg.new(f"uitofp i32 {ic[c]} to float")) for c in range(2)]
+        hp = gg.max(gg.sub(q[1], gg.mad(plane[2], q[2], gg.mad(plane[1], q[0], plane[0]))), 0.0)
+        uc = gg.min(gg.mul(gg.unary(23, gg.mad(hp, 1.0 / GLOW_HEIGHT0, 1.0)), 1.0 / math.log2(GLOW_HEIGHT_BASE)),
+                    GLOW_SLICES - 1.0)
+        k0 = gg.new(f"fptoui float {uc} to i32")
+        k = gg.new(f"select i1 {gg.new(f'icmp ugt i32 {k0}, {GLOW_SLICES - 2}')}, i32 {GLOW_SLICES - 2}, i32 {k0}")
+        fk = gg.sub(uc, gg.new(f"uitofp i32 {k} to float"))
+        over = gg.div(top, gg.max(hp, top))
+        wp = gg.mul(edge, gg.mul(over, over))
+        if weights is not None:
+            wp = gg.mul(wp, weights[i_p])
+        row = gg.new(f"add i32 {gg.new(f'mul i32 {k}, {n}')}, {ic[0]}")
+        cell = gg.new(f"add i32 {gg.new(f'mul i32 {row}, {n}')}, {ic[1]}")
+        addr = gg.new(f"add i32 {gg.new(f'shl i32 {cell}, 4')}, {GLOW_REGION + GLOW_HEADER}")
+        gu, gv = gg.sub(1.0, fr[0]), gg.sub(1.0, fr[1])
+        bil = [gg.mul(gu, gv), gg.mul(fr[0], gv), gg.mul(gu, fr[1]), gg.mul(fr[0], fr[1])]
+        for s, ws in ((0, gg.mul(gg.sub(1.0, fk), wp)), (1, gg.mul(fk, wp))):
+            a = addr if s == 0 else gg.new(f"add i32 {addr}, {16 * n * n}")
+            quad = gg.new(f"call %dx.types.ResRet.f32 @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle {uav}, "
+                          f"i32 {a}, i32 undef, i8 15, i32 4)")
+            for c in range(4):
+                w = gg.new(f"bitcast float {gg.new(f'extractvalue %dx.types.ResRet.f32 {quad}, {c}')} to i32")
+                ex = gg.new(f"lshr i32 {w}, 27")
+                e = gg.new(f"shl i32 {gg.new(f'add i32 {ex}, {127 - GLOW_PACK_BIAS}')}, 23")
+                wt = gg.mul(gg.mul(bil[c], ws), gg.new(f"bitcast i32 {e} to float"))
+                for ch in range(3):
+                    sh = w if ch == 0 else gg.new(f"lshr i32 {w}, {9 * ch}")
+                    v = gg.new(f"uitofp i32 {gg.new(f'and i32 {sh}, 511')} to float")
+                    total[ch] = gg.mul(v, wt) if total[ch] is None else gg.mad(v, wt, total[ch])
+    scale = gg.mul(gg.mul(strength, lost), 1.0 / ((len(points) if weights is None else 1.0) * 4.0 * math.pi))
+    return [gg.mul(total[c], scale) for c in range(3)]
+
+
 def patch_lamp_merge(text: str) -> tuple[str, str]:
     """ph_volumetric_clouds_merge with the aircraft's lights alone (apply_lamp_merge; the build applies them
     through patch_fog_scale's lamps, the one patch of the merge)."""
@@ -11183,6 +11722,36 @@ def apply_lamp_merge(ir: Ir) -> str:
     n = hd.new(f"select i1 {big}, i32 {LAMP_MAX}, i32 {count}")
     some = hd.new(f"icmp ne i32 {n}, 0")
     hd.lines.append(f"  %mod.lmn.has = and i1 {fresh}, {some}")
+    # the airport glow map: on, uploaded, its anchor's place fresh and of this map
+    # (read only with the bit set: an add-on without the map has a smaller buffer; else the lamps' header again)
+    g_bit = hd.new(f"icmp ne i32 {hd.new(f'and i32 {flags}, {GROUND_GLOW_BIT}')}, 0")
+    gh = hd.new(f"call %dx.types.ResRet.f32 @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle {U}, "
+                f"i32 {hd.new(f'select i1 {g_bit}, i32 {GLOW_REGION}, i32 {LAMP_REGION}')}, i32 undef, i8 15, i32 4)")
+    ga = hd.new(f"call %dx.types.ResRet.f32 @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle {U}, "
+                f"i32 {hd.new(f'select i1 {g_bit}, i32 {LIGHT_ANCHOR}, i32 {LAMP_REGION}')}, i32 undef, i8 15, i32 4)")
+    g_magic = hd.new(f"bitcast float {hd.new(f'extractvalue %dx.types.ResRet.f32 {gh}, 0')} to i32")
+    g_serial = hd.new(f"bitcast float {hd.new(f'extractvalue %dx.types.ResRet.f32 {gh}, 1')} to i32")
+    g_strength = hd.max(hd.new(f"extractvalue %dx.types.ResRet.f32 {gh}, 2"), 0.0)
+    g_anchor = [hd.new(f"extractvalue %dx.types.ResRet.f32 {ga}, {c}") for c in range(3)]
+    g_mark = hd.new(f"bitcast float {hd.new(f'extractvalue %dx.types.ResRet.f32 {ga}, 3')} to i32")
+    g_age = hd.new(f"and i32 {hd.new(f'sub i32 {frame}, {g_mark}')}, 65535")
+    # (the anchor's mark: this map's serial, or the one before's while the new anchor hasn't written: the header's
+    # serial word holds both, the map before's in its high half, 0 for none)
+    g_m16 = hd.new(f"lshr i32 {g_mark}, 16")
+    g_was = hd.new(f"lshr i32 {g_serial}, 16")
+    hd.lines.append(f"  %mod.lmn.gnew = icmp eq i32 {g_m16}, {hd.new(f'and i32 {g_serial}, 65535')}")
+    g_old = hd.new(f"and i1 {hd.new(f'icmp eq i32 {g_m16}, {g_was}')}, {hd.new(f'icmp ne i32 {g_was}, 0')}")
+    hd.lines.append(f"  %mod.lmn.gser = or i1 %mod.lmn.gnew, {g_old}")
+    g_h3 = hd.new(f"extractvalue %dx.types.ResRet.f32 {gh}, 3")
+    g_ok = [g_bit,
+            hd.new(f"icmp eq i32 {g_magic}, {GLOW_MAGIC}"),
+            "%mod.lmn.gser",
+            hd.new(f"icmp ule i32 {g_age}, {GLOW_FRESH_FRAMES}"), hd.cmp("ogt", g_strength, 0.0)]
+    g_all = g_ok[0]
+    for x in g_ok[1:-1]:
+        g_all = hd.new(f"and i1 {g_all}, {x}")
+    hd.lines.append(f"  %mod.lmn.gmap = and i1 {g_all}, {g_ok[-1]}")
+    hd.lines.append("  %mod.lmn.any = or i1 %mod.lmn.has, %mod.lmn.gmap")
     # ---- per pixel: the ray, the scene's depth, the fog
     pg = Emitter("lm.p.")
     h1 = header(pg, 1)
@@ -11301,6 +11870,14 @@ def apply_lamp_merge(ir: Ir) -> str:
             past = em.cmp("oge", target, tk[kk])
             sig, tb, kb = em.select(past, slopes[kk], sig), em.select(past, tk[kk], tb), em.select(past, knots[kk], kb)
         return em.mad(em.sub(target, tb), em.div(1.0, em.max(sig, 1e-6)), kb)
+
+    def fog_linear(em, s):
+        """The optical depth at s that fog_inverse inverts: linear between the knots."""
+        sig, tb, kb = slopes[0], 0.0, 0.0
+        for kk in range(1, 4):
+            past = em.cmp("oge", s, knots[kk])
+            sig, tb, kb = em.select(past, slopes[kk], sig), em.select(past, tk[kk], tb), em.select(past, knots[kk], kb)
+        return em.max(em.mad(sig, em.sub(s, kb), tb), 0.0)
     # the glow's per-pixel part: the cloud's extinction near the camera, the diffusion length, the points
     # (the cloud's start along the view, where its optical depth reaches LAMP_GLOW_ENTRY, and its extinction over
     # the LAMP_GLOW_SIGMA_M past it: in cloud, at the camera; a cloud bank ahead, there; at least the fog record's
@@ -11567,7 +12144,57 @@ def apply_lamp_merge(ir: Ir) -> str:
     amount = fin.add(fin.add("%mod.lmn.msb", "%mod.lmn.oa"), "%mod.lmn.ga")
     contrib = [fin.mul(col[c], amount) for c in range(3)]
     lamp_lines, mid_lines = lm.lines[:lm_glow_end], lm.lines[lm_glow_end:]
+    # (the airport glow's points and the fog's share, named: its test seeds them)
+    pg.lines.append(f"  %mod.lmn.lost = fadd fast float {lost}, {zero}")
     px_lines, pf_lines = pg.lines[:px_end], pg.lines[px_end:]
+    gg = Emitter("gg.")
+    # (its own pieces of the view, GLOW_VIEW_PIECES. In u, the share of what the fog scatters toward the eye that
+    # lies before a place (0 at the camera, 1 at the view's end): cut at i / GLOW_VIEW_SAMPLES and where the view
+    # crosses a slice's height above the lights' plane; a piece from each cut to the next one after it (of equal
+    # cuts the shares' first, then the slices' in their order: every piece once, the pieces' shares sum to 1), its
+    # point at its middle in u, its weight its length in u. The names: the test seeds and reads them.)
+    g_frame = glow_frame(gg, U, g_anchor, before=("%mod.lmn.gnew", g_h3))
+    g_plane, g_off = g_frame
+    gg.lines.append(f"  %mod.lmn.gend = fadd fast float {s1}, 0.000000e+00")
+    eye_h = gg.sub(g_off[1], gg.mad(g_plane[2], g_off[2], gg.mad(g_plane[1], g_off[0], g_plane[0])))
+    gg.lines.append(f"  %mod.lmn.ghe = fadd fast float {eye_h}, 0.000000e+00")
+    rise = gg.sub(d[1], gg.mad(g_plane[2], d[2], gg.mul(g_plane[1], d[0])))
+    gg.lines.append(f"  %mod.lmn.grise = fadd fast float {rise}, 0.000000e+00")
+    rise = gg.select(gg.cmp("olt", gg.mul("%mod.lmn.grise", "%mod.lmn.grise"), 1e-12), 1e-6, "%mod.lmn.grise")
+    irise = gg.div(1.0, rise)
+    ilost = gg.div(1.0, gg.max("%mod.lmn.lost", 1e-30))
+    cuts = []
+    for k_ in range(1, GLOW_SLICES):
+        sk = gg.min(gg.max(gg.mul(gg.sub(GLOW_HEIGHT0 * (GLOW_HEIGHT_BASE ** k_ - 1.0), "%mod.lmn.ghe"), irise), 0.0),
+                    "%mod.lmn.gend")
+        cuts.append(gg.sat(gg.mul(gg.sub(1.0, gg.exp2(gg.mul(fog_linear(gg, sk), NEG_LOG2E))), ilost)))
+    pieces = []
+    for i_ in range(GLOW_VIEW_SAMPLES):
+        b, nx = i_ / GLOW_VIEW_SAMPLES, (i_ + 1) / GLOW_VIEW_SAMPLES
+        for u_ in cuts:
+            nx = gg.min(nx, gg.select(gg.cmp("oge", u_, b), u_, 1.0))
+        pieces.append((b, nx))
+    for a_, u_ in enumerate(cuts):
+        nx = 1.0
+        for i_ in range(1, GLOW_VIEW_SAMPLES):
+            nx = gg.min(nx, gg.select(gg.cmp("olt", u_, i_ / GLOW_VIEW_SAMPLES), i_ / GLOW_VIEW_SAMPLES, 1.0))
+        for c_, w_ in enumerate(cuts):
+            if c_ != a_:
+                nx = gg.min(nx, gg.select(gg.cmp("ogt" if c_ < a_ else "oge", w_, u_), w_, 1.0))
+        pieces.append((u_, nx))
+    need(len(pieces) == GLOW_VIEW_PIECES, "the glow's pieces")
+    for i_, (b, nx) in enumerate(pieces):
+        gg.lines.append(f"  %mod.lmn.gw{i_} = fsub fast float {gg.lit(nx)}, {gg.lit(b)}")
+        um = gg.mul(gg.add(nx, b), 0.5)
+        ti = gg.mul(gg.unary(23, gg.max(gg.sub(1.0, gg.mul("%mod.lmn.lost", um)), 1e-30)), -math.log(2.0))
+        gg.lines.append(f"  %mod.lmn.gs{i_} = call float @dx.op.binary.f32(i32 36, float "
+                        f"{gg.max(fog_inverse(gg, ti), 0.0)}, float %mod.lmn.gend)")
+        for c in range(3):
+            gg.lines.append(f"  %mod.lmn.gp{i_}{c} = fmul fast float %mod.lmn.gs{i_}, {d[c]}")
+    ground = emit_ground_glow(gg, U, [[f"%mod.lmn.gp{i_}{c}" for c in range(3)] for i_ in range(GLOW_VIEW_PIECES)],
+                              "%mod.lmn.lost", g_anchor, g_strength, before=("%mod.lmn.gnew", g_h3),
+                              weights=[f"%mod.lmn.gw{i_}" for i_ in range(GLOW_VIEW_PIECES)], frame=g_frame)
+    GG, PFJ = "%mod.gg.go", "%mod.lm.pfj"
     # ---- the blocks: head -> go (the header) -> px (the pixel: cloud or fog there?) -> pf (the profile) -> loop ->
     # lamp -> lmg.go (the glow) -> mid -> lmm.go (the widened stretch's points and bound) -> lmf.go (its light) ->
     # mjoin -> lmo.go (the cone's stretch's points and bound) -> lmp.go (its light) -> lend -> next -> done -> join
@@ -11577,11 +12204,15 @@ def apply_lamp_merge(ir: Ir) -> str:
         "%mod.lmm.go", "%mod.lmf.go", "%mod.lm.mjoin", "%mod.lmo.go", "%mod.lmp.go", "%mod.lm.lend", "%mod.lm.next",
         "%mod.lm.done", "%mod.lm.join")
     out = em.lines + [f"  br i1 {go}, label {G}, label {JOIN}", "", f"{G[1:]}:"] + hd.lines + [
-        f"  br i1 %mod.lmn.has, label {PX}, label {DONE}", "", f"{PX[1:]}:"] + px_lines + [
+        f"  br i1 %mod.lmn.any, label {PX}, label {DONE}", "", f"{PX[1:]}:"] + px_lines + [
         f"  br i1 %mod.lmn.mist, label {PF}, label {DONE}", "", f"{PF[1:]}:"] + pf_lines + [
-        f"  br i1 %mod.lmn.fog, label {LOOP}, label {DONE}", "", f"{LOOP[1:]}:",
-        f"  {j} = phi i32 [ 0, {PF} ], [ %mod.lmn.j1, {NEXT} ]",
-        *[f"  {acc[c]} = phi float [ {zero}, {PF} ], [ %mod.lmn.b{c}, {NEXT} ]" for c in range(3)],
+        f"  br i1 %mod.lmn.gmap, label {GG}, label {PFJ}", "", f"{GG[1:]}:"] + gg.lines + [
+        f"  br label {PFJ}", "", f"{PFJ[1:]}:",
+        *[f"  %mod.lmn.gg{c} = phi float [ {ground[c]}, {GG} ], [ {zero}, {PF} ]" for c in range(3)],
+        "  %mod.lmn.lgo = and i1 %mod.lmn.fog, %mod.lmn.has",
+        f"  br i1 %mod.lmn.lgo, label {LOOP}, label {DONE}", "", f"{LOOP[1:]}:",
+        f"  {j} = phi i32 [ 0, {PFJ} ], [ %mod.lmn.j1, {NEXT} ]",
+        *[f"  {acc[c]} = phi float [ {zero}, {PFJ} ], [ %mod.lmn.b{c}, {NEXT} ]" for c in range(3)],
     ] + lp.lines + [f"  br i1 %mod.lmn.reach, label {LAMP}, label {NEXT}", "", f"{LAMP[1:]}:"] + lamp_lines + [
         f"  br i1 %mod.lmn.gon, label {GLOW}, label {MID}", "", f"{GLOW[1:]}:"] + gl.lines + [
         f"  br label {MID}", "", f"{MID[1:]}:",
@@ -11603,8 +12234,11 @@ def apply_lamp_merge(ir: Ir) -> str:
         f"  %mod.lmn.j1 = add i32 {j}, 1",
         f"  %mod.lmn.more = icmp ult i32 %mod.lmn.j1, {n}",
         f"  br i1 %mod.lmn.more, label {LOOP}, label {DONE}", "", f"{DONE[1:]}:",
-        *[f"  %mod.lmn.l{c} = phi float [ %mod.lmn.b{c}, {NEXT} ], [ {zero}, {PF} ], [ {zero}, {PX} ], [ {zero}, {G} ]"
+        *[f"  %mod.lmn.la{c} = phi float [ %mod.lmn.b{c}, {NEXT} ], [ {zero}, {PFJ} ], [ {zero}, {PX} ], [ {zero}, {G} ]"
           for c in range(3)],
+        *[f"  %mod.lmn.gd{c} = phi float [ %mod.lmn.gg{c}, {NEXT} ], [ %mod.lmn.gg{c}, {PFJ} ], [ {zero}, {PX} ], "
+          f"[ {zero}, {G} ]" for c in range(3)],
+        *[f"  %mod.lmn.l{c} = fadd fast float %mod.lmn.la{c}, %mod.lmn.gd{c}" for c in range(3)],
         f"  br label {JOIN}", "", f"{JOIN[1:]}:",
         *[f"  %mod.lmn.f{c} = phi float [ %mod.lmn.l{c}, {DONE} ], [ {zero}, {head} ]" for c in range(3)],
     ]
@@ -11698,7 +12332,7 @@ PATCHES = {"medium": patch_medium, "cloud_ap": patch_cloud_ap, "clouds": patch_c
            "fog_scale": patch_fog_scale, "cloud_frustum": patch_cloud_frustum,
            "cloud_reproject": patch_cloud_reproject,
            "cloud_light_map": patch_cloud_light_map, "light_list": patch_light_list,
-           "beam_own": patch_beam_own}
+           "beam_own": patch_beam_own, "light_points": patch_light_points}
 PARALLEL_MIN_JOBS = 64  # fewer variants are patched in this process
 BELOW_NORMAL_PRIORITY_CLASS = 0x4000
 

@@ -153,6 +153,20 @@
       "note": "the aircraft lights in cloud (C39, compute DebugCapture bit 10): every frame the sim's lights the mod stands in for (exterior, within 300 m of the camera, every kind but ortho and no-falloff lights) to the debug buffer (LAMP_RAW_REGION) for the tracer; the developers' build also copies the whole light list on capture (tools/light_list_view.py); the pass's own output unchanged"
     },
     {
+      "entry": "vh_billboard_lights",
+      "kind": "light_points",
+      "crcs": "all",
+      "developer": true,
+      "note": "the light points' quads (aircraft, runway, approach and other lights): developers only (the ground lighting's study): on capture every light point the sim draws (its record in the sim's buffer and the vertex shader's outputs) to the debug buffer (LIGHT_POINT_REGION, graphics DebugCapture bits 0, 6, 7), from each light's first vertex; the shader's own output unchanged (tools/light_points_view.py)"
+    },
+    {
+      "entry": "vh_macro_lights",
+      "kind": "light_points",
+      "crcs": "all",
+      "developer": true,
+      "note": "the ground's light points seen from afar: developers only (the ground lighting's study): on capture every light point the sim draws (its record in the sim's buffer and the vertex shader's outputs) to the debug buffer (LIGHT_POINT_REGION, graphics DebugCapture bits 0, 6, 7), from each light's first vertex; the shader's own output unchanged (tools/light_points_view.py)"
+    },
+    {
       "entry": "ph_deferred_omni_volumetric_spot",
       "kind": "beam_own",
       "crcs": "all",
@@ -234,12 +248,25 @@
     {
       "entry": "ph_billboard_lights",
       "kind": "forward_fog",
-      "crcs": "all",
+      "crcs": ["0x21a40a13", "0x5f481dca", "0x91b648b1", "0xbbc25183"],
       "args": {
         "world_only": false,
         "distance": "light"
       },
-      "note": "light points (aircraft, runway and approach lights), drawn after the clouds: dimmed by the fog over the light's own distance (additive)"
+      "note": "light points (aircraft and scenery lights), drawn after the clouds: dimmed by the fog over the light's own distance (additive)"
+    },
+    {
+      "entry": "ph_billboard_lights",
+      "kind": "forward_fog",
+      "crcs": ["0x5317b8af"],
+      "args": {
+        "world_only": false,
+        "distance": "light"
+      },
+      "developer_args": {
+        "aureole": true
+      },
+      "note": "the airport list's light points (runway, taxiway and approach lights): dimmed by the fog over the light's own distance; developers: with their aureoles in fog (LIGHT_AUREOLE)"
     },
     {
       "entry": "ph_macro_lights",
