@@ -33,6 +33,25 @@
           ]
         }
       ]
+    },
+    {
+      "source": "glow_lattice.hlsl",
+      "entry": "main",
+      "profile": "cs_6_5",
+      "developer": true,
+      "note": "ground lighting (developers; patch_dxil.py GLOW_LAT_*): our own compute shader, not a replacement; the add-on dispatches it after ch_volumetric_clouds_render: the airport glow gathered along the views on a lattice of 160 x 90 x 49 nodes, which the clouds' merge reads at its pixel's depth; the file for its register space",
+      "targets": [
+        {
+          "crc32": "glow_lattice",
+          "defines": []
+        },
+        {
+          "crc32": "glow_lattice_space51",
+          "defines": [
+            "SPACE=space51"
+          ]
+        }
+      ]
     }
   ],
   "patches": [

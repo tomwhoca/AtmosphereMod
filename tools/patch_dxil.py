@@ -10123,6 +10123,34 @@ GLOW_SHARE_M = 0.5        # a view shorter than GLOW_VIEW_SAMPLES of these has a
                           # cockpit's walls a metre off: 2-3 passes for 12. The lab on capture 1583's map, views of
                           # 0.5-18 m: within 0.9 % of the fine sum, 12 shares 0.5 %; a share per 3 m was up to 6 % off)
 GLOW_EDGE_CELLS = 8.0     # the map fades out over its outer cells
+# The glow along the views, on a lattice (16 Dec; shaders/src/glow_lattice.hlsl, the add-on dispatches it right after
+# the cloud renderer). The merge walked each pixel's view through the map, 2-18 passes at full resolution, most of
+# its time. A node is a fog profile cell's centre on the screen and a depth along its view; it holds the light the
+# fog scatters toward the camera from there to the camera, rgb (strength / 4 pi in it), and the fog's share lost up to
+# there, U: 16 bytes, a node's depths in a row. The merge reads the four nodes about its pixel at the two depths
+# about its own (8 loads), and the light ends with the cloud the camera sees there: times min(1, the clouds' alpha
+# / U).
+# The depths' coordinate q along a view (a node at each whole number, GLOW_LAT_K of them, 0 the camera):
+#   q(s) = GLOW_LAT_K1 ln(1 + s / GLOW_LAT_S0) / ln(1 + LAMP_S_END / GLOW_LAT_S0)
+#          + GLOW_LAT_BETA |k(h(s)) - k(h(0))|,   k(h) = sign(h) log(1 + |h| / GLOW_HEIGHT0) / log(GLOW_HEIGHT_BASE)
+# h the height above the lights' plane, below it no farther than GLOW_LAT_BELOW_M: by the distance, and by the map's
+# slices the view passes, so that the thin bright layer over the lights has nodes wherever a view crosses it (the
+# rings' cause, GLOW_VIEW_PIECES) and a surface's depth falls between nodes with nearly the same light. The lab
+# (scratchpad lattice_lab.py, capture 1583's map, views to 250 m against 3000 points a view): by distance only, up
+# to 60 % off from above (a node past the ground gathers the plane's light under it); with the slices' term and the
+# mirror below the plane, 99 % of the pixels within 0.2-0.9 % of the image's brightest, as the 12 shares before.
+# q's largest: 20 + 3 (k(250) + k(30)) = 47.4 (a view from 250 m straight down), under GLOW_LAT_K - 1.
+GLOW_LAT_REGION = 0x2800000
+GLOW_LAT_HEADER = 64      # word 0: GLOW_LAT_MAGIC16 << 16 | the frame it was written in; 1: the camera's height above
+                          # the plane; 2, 3: the plane's slopes (GLOW_REGION's words 9, 10): the merge needs no more
+GLOW_LAT_MAGIC16 = 0x4C56
+GLOW_LAT_K = 49
+GLOW_LAT_K1 = 20.0
+GLOW_LAT_S0 = 2.0
+GLOW_LAT_BETA = 3.0
+GLOW_LAT_BELOW_M = 30.0
+GLOW_LAT_SUB = 2          # the map's points a step, at the middles of equal shares of the step's scattered light
+GLOW_LAT_FRESH_FRAMES = 12  # (presents, as LAMP_FRESH_FRAMES; older: the merge walks the view itself)
 
 
 def light_point_outputs(text: str) -> list[tuple]:
@@ -11639,6 +11667,51 @@ def glow_point(gg: Emitter, uav: str, p: list, frame: tuple, weight: str) -> lis
     return total
 
 
+def glow_lattice_read(em: Emitter, uav: str, head: list, uv: tuple, d: list, s1: str, alpha: str) -> list[str]:
+    """The airport glow at a pixel from the lattice (GLOW_LAT_*; shaders/src/glow_lattice.hlsl wrote it this frame):
+    the four nodes about screen place uv at the two depths about the pixel's own, s1 along its ray d, times min(1,
+    alpha / the fog's share there) (alpha: the clouds' at the pixel). head: the lattice's header's words 1-3 (the
+    camera above the plane, the plane's slopes). Every index is clamped into the lattice."""
+    eye_h, pb, pc = head
+    nx, ny, kn = FOG_PROFILE_N[0], FOG_PROFILE_N[1], GLOW_LAT_K
+    rise = em.sub(d[1], em.mad(pc, d[2], em.mul(pb, d[0])))
+
+    def slices(h):
+        x = em.max(h, -GLOW_LAT_BELOW_M)
+        mag = em.mul(em.unary(23, em.mad(em.unary(6, x), 1.0 / GLOW_HEIGHT0, 1.0)), 1.0 / math.log2(GLOW_HEIGHT_BASE))
+        return em.select(em.cmp("olt", x, 0.0), em.sub(0.0, mag), mag)
+    by_distance = em.mul(em.unary(23, em.mad(s1, 1.0 / GLOW_LAT_S0, 1.0)),
+                         GLOW_LAT_K1 * math.log(2.0) / math.log(1.0 + LAMP_S_END / GLOW_LAT_S0))
+    q = em.mad(em.unary(6, em.sub(slices(em.mad(s1, rise, eye_h)), slices(eye_h))), GLOW_LAT_BETA, by_distance)
+    qc = em.min(em.max(q, 0.0), kn - 1.0)
+    k0 = em.new(f"fptoui float {em.min(qc, kn - 2.0)} to i32")
+    fk = em.sub(qc, em.new(f"uitofp i32 {k0} to float"))
+    cells, fr = [], []
+    for x, n in zip(uv, (nx, ny)):
+        gc = em.max(em.min(em.mad(x, float(n), -0.5), n - 1.0), 0.0)
+        i0 = em.new(f"fptoui float {gc} to i32")
+        i1 = em.new(f"select i1 {em.new(f'icmp ult i32 {i0}, {n - 1}')}, i32 {em.new(f'add i32 {i0}, 1')}, i32 {i0}")
+        cells.append((i0, i1))
+        fr.append(em.sub(gc, em.new(f"uitofp i32 {i0} to float")))
+    gu, gv = em.sub(1.0, fr[0]), em.sub(1.0, fr[1])
+    bil = [em.mul(gu, gv), em.mul(fr[0], gv), em.mul(gu, fr[1]), em.mul(fr[0], fr[1])]
+    w_near = em.sub(1.0, fk)
+    koff = em.new(f"add i32 {em.new(f'shl i32 {k0}, 4')}, {GLOW_LAT_REGION + GLOW_LAT_HEADER}")
+    total = [None] * 4
+    for n_, (jy, ix) in enumerate(((0, 0), (0, 1), (1, 0), (1, 1))):
+        node = em.new(f"add i32 {em.new(f'mul i32 {cells[1][jy]}, {nx}')}, {cells[0][ix]}")
+        a = em.new(f"add i32 {em.new(f'mul i32 {node}, {kn * 16}')}, {koff}")
+        for step, wk in ((0, em.mul(bil[n_], w_near)), (16, em.mul(bil[n_], fk))):
+            at = a if step == 0 else em.new(f"add i32 {a}, {step}")
+            r = em.new(f"call %dx.types.ResRet.f32 @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle {uav}, "
+                       f"i32 {at}, i32 undef, i8 15, i32 4)")
+            for c in range(4):
+                v = em.new(f"extractvalue %dx.types.ResRet.f32 {r}, {c}")
+                total[c] = em.mul(v, wk) if total[c] is None else em.mad(v, wk, total[c])
+    part = em.min(em.div(em.max(em.min(alpha, 1.0 - 1e-6), 0.0), em.max(total[3], 1e-6)), 1.0)
+    return [em.mul(total[c], part) for c in range(3)]
+
+
 def patch_lamp_merge(text: str) -> tuple[str, str]:
     """ph_volumetric_clouds_merge with the aircraft's lights alone (apply_lamp_merge; the build applies them
     through patch_fog_scale's lamps, the one patch of the merge)."""
@@ -11676,6 +11749,7 @@ def apply_lamp_merge(ir: Ir) -> str:
     the clouds' alpha can't overstate it: a surface in front of the scene takes it times its own fog, at most that
     alpha.)"""
     assert LAMP_SAMPLES == 4
+    f_lshr = lambda w: f"lshr i32 {w}, 16"  # noqa: E731
     site = find_merge_colour(ir)
     g, bases = site["glob"], site["bases"]
     at = max(ir.defs[b] for b in bases) + 1
@@ -11747,6 +11821,17 @@ def apply_lamp_merge(ir: Ir) -> str:
         g_all = hd.new(f"and i1 {g_all}, {x}")
     hd.lines.append(f"  %mod.lmn.gmap = and i1 {g_all}, {g_ok[-1]}")
     hd.lines.append("  %mod.lmn.any = or i1 %mod.lmn.has, %mod.lmn.gmap")
+    # the glow's lattice: written lately (GLOW_LAT_*; without it the view is walked through the map, as before it)
+    lh = hd.new(f"call %dx.types.ResRet.f32 @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle {U}, "
+                f"i32 {hd.new(f'select i1 {g_bit}, i32 {GLOW_LAT_REGION}, i32 {LAMP_REGION}')}, i32 undef, i8 15, i32 4)")
+    l_w0 = hd.new(f"bitcast float {hd.new(f'extractvalue %dx.types.ResRet.f32 {lh}, 0')} to i32")
+    l_head = [hd.new(f"extractvalue %dx.types.ResRet.f32 {lh}, {c}") for c in range(1, 4)]
+    l_age = hd.new(f"and i32 {hd.new(f'sub i32 {frame}, {l_w0}')}, 65535")
+    l_ok = hd.new(f"and i1 {hd.new(f'icmp eq i32 {hd.new(f_lshr(l_w0))}, {GLOW_LAT_MAGIC16}')}, "
+                  f"{hd.new(f'icmp ule i32 {l_age}, {GLOW_LAT_FRESH_FRAMES}')}")
+    hd.lines.append(f"  %mod.lmn.glat = and i1 %mod.lmn.gmap, {l_ok}")
+    hd.lines.append("  %mod.lmn.gnl = xor i1 %mod.lmn.glat, true")
+    hd.lines.append("  %mod.lmn.gwalk = and i1 %mod.lmn.gmap, %mod.lmn.gnl")
     # ---- per pixel: the ray, the scene's depth, the fog
     pg = Emitter("lm.p.")
     h1 = header(pg, 1)
@@ -11789,6 +11874,14 @@ def apply_lamp_merge(ir: Ir) -> str:
     tau_px = pg.max(tau_px, pg.mul(near_sigma, pg.min(s1, FOG_NEAR_FILL_M)))
     pg.lines.append(f"  %mod.lmn.mist = fcmp fast ogt float {tau_px}, {f32(LAMP_TAU_MIN)}")
     px_end = len(pg.lines)
+    vl = Emitter("vl.")
+    # (named: the test seeds them)
+    for nm, x in (("lu", u), ("lv", v), ("ls", s1), ("lal", cloud_alpha), *[(f"ld{c}", d[c]) for c in range(3)],
+                  *[(f"lh{c}", l_head[c]) for c in range(3)]):
+        vl.lines.append(f"  %mod.lmn.{nm} = fadd fast float {x}, 0.000000e+00")
+    for c, x in enumerate(glow_lattice_read(vl, U, [f"%mod.lmn.lh{c}" for c in range(3)], ("%mod.lmn.lu", "%mod.lmn.lv"),
+                                            [f"%mod.lmn.ld{c}" for c in range(3)], "%mod.lmn.ls", "%mod.lmn.lal")):
+        vl.lines.append(f"  %mod.lmn.vl{c} = fadd fast float {x}, 0.000000e+00")
     taus, _ = emit_profile_taus(pg, U, (u, v), s1, frame, near_sigma, FOG_PROFILE_SMOOTH)
     # ... at most the clouds' own optical depth at this pixel, -ln(1 - alpha) (the merge's: the cloud renderer's at
     # its full resolution, in front of the scene's surface): where a cloud bank or a wisp ends between the profile's
@@ -12197,7 +12290,9 @@ def apply_lamp_merge(ir: Ir) -> str:
     for c in range(3):
         gx.lines.append(f"  %mod.lmn.vx{c} = fmul fast float %mod.lmn.vq{c}, {g_scale}")
     GG, GL, GX, PFJ = "%mod.gg.go", "%mod.gg.loop", "%mod.gg.end", "%mod.lm.pfj"
-    # ---- the blocks: head -> go (the header) -> px (the pixel: cloud or fog there?) -> pf (the profile) -> loop ->
+    PV, VL = "%mod.lm.pv", "%mod.vl.go"
+    # ---- the blocks: head -> go (the header) -> px (the pixel: cloud or fog there?) -> pv (the glow's lattice
+    # there?) -> vl.go (its light; no lamps: done) -> pf (the profile) -> gg.go (no lattice: the view walked) ->
     # lamp -> lmg.go (the glow) -> mid -> lmm.go (the widened stretch's points and bound) -> lmf.go (its light) ->
     # mjoin -> lmo.go (the cone's stretch's points and bound) -> lmp.go (its light) -> lend -> next -> done -> join
     # (the rest of head)
@@ -12207,8 +12302,12 @@ def apply_lamp_merge(ir: Ir) -> str:
         "%mod.lm.done", "%mod.lm.join")
     out = em.lines + [f"  br i1 {go}, label {G}, label {JOIN}", "", f"{G[1:]}:"] + hd.lines + [
         f"  br i1 %mod.lmn.any, label {PX}, label {DONE}", "", f"{PX[1:]}:"] + px_lines + [
-        f"  br i1 %mod.lmn.mist, label {PF}, label {DONE}", "", f"{PF[1:]}:"] + pf_lines + [
-        f"  br i1 %mod.lmn.gmap, label {GG}, label {PFJ}", "", f"{GG[1:]}:"] + gg.lines + [
+        f"  br i1 %mod.lmn.mist, label {PV}, label {DONE}", "", f"{PV[1:]}:",
+        f"  br i1 %mod.lmn.glat, label {VL}, label {PF}", "", f"{VL[1:]}:"] + vl.lines + [
+        f"  br i1 %mod.lmn.has, label {PF}, label {DONE}", "", f"{PF[1:]}:",
+        *[f"  %mod.lmn.vk{c} = phi float [ %mod.lmn.vl{c}, {VL} ], [ {zero}, {PV} ]" for c in range(3)],
+    ] + pf_lines + [
+        f"  br i1 %mod.lmn.gwalk, label {GG}, label {PFJ}", "", f"{GG[1:]}:"] + gg.lines + [
         f"  br label {GL}", "", f"{GL[1:]}:",
         f"  %mod.lmn.vb = phi float [ %mod.lmn.vnx, {GL} ], [ {zero}, {GG} ]",
         f"  %mod.lmn.vfi = phi float [ %mod.lmn.vfi1, {GL} ], [ {f32(1.0)}, {GG} ]",
@@ -12217,7 +12316,7 @@ def apply_lamp_merge(ir: Ir) -> str:
     ] + gv.lines + [
         f"  br i1 %mod.lmn.vmore, label {GL}, label {GX}", "", f"{GX[1:]}:"] + gx.lines + [
         f"  br label {PFJ}", "", f"{PFJ[1:]}:",
-        *[f"  %mod.lmn.gg{c} = phi float [ %mod.lmn.vx{c}, {GX} ], [ {zero}, {PF} ]" for c in range(3)],
+        *[f"  %mod.lmn.gg{c} = phi float [ %mod.lmn.vx{c}, {GX} ], [ %mod.lmn.vk{c}, {PF} ]" for c in range(3)],
         "  %mod.lmn.lgo = and i1 %mod.lmn.fog, %mod.lmn.has",
         f"  br i1 %mod.lmn.lgo, label {LOOP}, label {DONE}", "", f"{LOOP[1:]}:",
         f"  {j} = phi i32 [ 0, {PFJ} ], [ %mod.lmn.j1, {NEXT} ]",
@@ -12243,10 +12342,10 @@ def apply_lamp_merge(ir: Ir) -> str:
         f"  %mod.lmn.j1 = add i32 {j}, 1",
         f"  %mod.lmn.more = icmp ult i32 %mod.lmn.j1, {n}",
         f"  br i1 %mod.lmn.more, label {LOOP}, label {DONE}", "", f"{DONE[1:]}:",
-        *[f"  %mod.lmn.la{c} = phi float [ %mod.lmn.b{c}, {NEXT} ], [ {zero}, {PFJ} ], [ {zero}, {PX} ], [ {zero}, {G} ]"
-          for c in range(3)],
-        *[f"  %mod.lmn.gd{c} = phi float [ %mod.lmn.gg{c}, {NEXT} ], [ %mod.lmn.gg{c}, {PFJ} ], [ {zero}, {PX} ], "
+        *[f"  %mod.lmn.la{c} = phi float [ %mod.lmn.b{c}, {NEXT} ], [ {zero}, {PFJ} ], [ {zero}, {VL} ], [ {zero}, {PX} ], "
           f"[ {zero}, {G} ]" for c in range(3)],
+        *[f"  %mod.lmn.gd{c} = phi float [ %mod.lmn.gg{c}, {NEXT} ], [ %mod.lmn.gg{c}, {PFJ} ], [ %mod.lmn.vl{c}, {VL} ], "
+          f"[ {zero}, {PX} ], [ {zero}, {G} ]" for c in range(3)],
         *[f"  %mod.lmn.l{c} = fadd fast float %mod.lmn.la{c}, %mod.lmn.gd{c}" for c in range(3)],
         f"  br label {JOIN}", "", f"{JOIN[1:]}:",
         *[f"  %mod.lmn.f{c} = phi float [ %mod.lmn.l{c}, {DONE} ], [ {zero}, {head} ]" for c in range(3)],

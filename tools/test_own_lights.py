@@ -1037,9 +1037,11 @@ def check_merge(name: str, text: str, rng) -> None:
         return m[1] if m else None
     check(f"{name}: the branches", br("%mod.lm.go", "%mod.lm.join") is not None
           # (lamps or the airport glow map, tools/test_ground_glow.py; the lamps' loop only with lamps)
-          and br("%mod.lm.px", "%mod.lm.done") == "%mod.lmn.any" and br("%mod.lm.pf", "%mod.lm.done") == "%mod.lmn.mist"
+          and br("%mod.lm.px", "%mod.lm.done") == "%mod.lmn.any" and br("%mod.lm.pv", "%mod.lm.done") == "%mod.lmn.mist"
           and "  %mod.lmn.any = or i1 %mod.lmn.has, %mod.lmn.gmap" in patched
-          and br("%mod.gg.go", "%mod.lm.pfj") == "%mod.lmn.gmap"
+          # (the glow from its lattice, else the view walked through the map: tools/test_ground_glow.py)
+          and br("%mod.vl.go", "%mod.lm.pf") == "%mod.lmn.glat" and br("%mod.lm.pf", "%mod.lm.done") == "%mod.lmn.has"
+          and br("%mod.gg.go", "%mod.lm.pfj") == "%mod.lmn.gwalk"
           and br("%mod.lm.loop", "%mod.lm.done") == "%mod.lmn.lgo"
           and "  %mod.lmn.lgo = and i1 %mod.lmn.fog, %mod.lmn.has" in patched
           and br("%mod.lm.lamp", "%mod.lm.next") == "%mod.lmn.reach" and br("%mod.lmg.go", "%mod.lm.mid") == "%mod.lmn.gon"
@@ -1060,7 +1062,7 @@ def check_merge(name: str, text: str, rng) -> None:
     contrib = [m[1] for m in contrib]
     check(f"{name}: no lamps, no cloud, no fog: no light", all(re.search(
         rf"%mod\.lmn\.la{c} = phi float \[ %mod\.lmn\.b{c}, %mod\.lm\.next \], \[ {zf}, %mod\.lm\.pfj \], "
-        rf"\[ {zf}, %mod\.lm\.px \], \[ {zf}, %mod\.lm\.go \]", patched)
+        rf"\[ {zf}, %mod\.vl\.go \], \[ {zf}, %mod\.lm\.px \], \[ {zf}, %mod\.lm\.go \]", patched)
         and f"  %mod.lmn.l{c} = fadd fast float %mod.lmn.la{c}, %mod.lmn.gd{c}" in patched for c in range(3)))
     check(f"{name}: the loop's sums", all(
         phi_next(patched, f"%mod.lmn.a{c}", "%mod.lm.next") == f"%mod.lmn.b{c}"

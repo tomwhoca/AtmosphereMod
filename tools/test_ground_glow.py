@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import patch_dxil as P  # noqa: E402
 import glow_map_lab as G  # noqa: E402
+import glow_lattice_lab as LAT  # noqa: E402
 from test_own_lights import Ev, mod_params, as_float  # noqa: E402
 
 F = np.float32
@@ -219,8 +220,79 @@ def main():
                   ("vb", "vnx", "float"), ("vfi", "vfi1", "float"), ("vn", "vn1", "i32"), ("va0", "vq0", "float"),
                   ("va1", "vq1", "float"), ("va2", "vq2", "float")))
               and "  br i1 %mod.lmn.vmore, label %mod.gg.loop, label %mod.gg.end" in patched
-              and all(f"  %mod.lmn.gg{c} = phi float [ %mod.lmn.vx{c}, %mod.gg.end ], [ 0.000000e+00, %mod.lm.pf ]" in patched
+              and all(f"  %mod.lmn.gg{c} = phi float [ %mod.lmn.vx{c}, %mod.gg.end ], [ %mod.lmn.vk{c}, %mod.lm.pf ]" in patched
                       for c in range(3)))
+        # the lattice (GLOW_LAT_*): its light instead of the walk while it is fresh
+        check(f"{name}: the lattice's branch: its light when it is fresh (alone without lamps), else the view walked",
+              "  br i1 %mod.lmn.glat, label %mod.vl.go, label %mod.lm.pf" in patched
+              and "  br i1 %mod.lmn.has, label %mod.lm.pf, label %mod.lm.done" in patched
+              and "  br i1 %mod.lmn.gwalk, label %mod.gg.go, label %mod.lm.pfj" in patched
+              and "  %mod.lmn.gwalk = and i1 %mod.lmn.gmap, %mod.lmn.gnl" in patched
+              and "  %mod.lmn.gnl = xor i1 %mod.lmn.glat, true" in patched
+              and all(f"  %mod.lmn.vk{c} = phi float [ %mod.lmn.vl{c}, %mod.vl.go ], [ 0.000000e+00, %mod.lm.pv ]" in patched
+                      and f"[ %mod.lmn.gg{c}, %mod.lm.pfj ], [ %mod.lmn.vl{c}, %mod.vl.go ], [ 0.000000e+00, %mod.lm.px ]" in patched
+                      for c in range(3)))
+        nx_, ny_, kn = P.FOG_PROFILE_N[0], P.FOG_PROFILE_N[1], P.GLOW_LAT_K
+        lrng = np.random.default_rng(49)
+        nodes = np.cumsum(lrng.uniform(0, 1, (ny_, nx_, kn, 4)) * lrng.choice([0.0, 1.0], (ny_, nx_, kn, 1), p=[0.2, 0.8]), 2)
+        nodes[:, :, 0] = 0.0
+        nodes[..., 3] = 1 - np.exp(-nodes[..., 3] * 0.2)
+        nodes = nodes.astype(F)
+        l_eye = lrng.choice([-40.0, 1.5, 25.0, 180.0, 900.0], LANES) * lrng.uniform(0.5, 1, LANES)
+        l_plane = lrng.uniform(-0.02, 0.02, (LANES, 2))
+        l_uv = lrng.uniform(-0.02, 1.02, (LANES, 2))
+        l_uv[:8] = [(0.0, 0.0), (1.0, 1.0), (0.5 / nx_, 0.5 / ny_), (1 - 0.5 / nx_, 1 - 0.5 / ny_)] * 2
+        l_d = lrng.normal(size=(LANES, 3))
+        l_d /= np.linalg.norm(l_d, axis=1, keepdims=True)
+        l_s = lrng.choice([0.3, 4.0, 40.0, P.LAMP_S_END], LANES) * lrng.uniform(0.2, 1, LANES)
+        l_s[:4] = P.LAMP_S_END
+        l_al = lrng.uniform(0, 1, LANES)
+        l_al[::7] = 1.0
+        l_seeds = {"%mod.lmn.lu": l_uv[:, 0].astype(F), "%mod.lmn.lv": l_uv[:, 1].astype(F), "%mod.lmn.ls": l_s.astype(F),
+                   "%mod.lmn.lal": l_al.astype(F), "%mod.lmn.lh0": l_eye.astype(F), "%mod.lmn.lh1": l_plane[:, 0].astype(F),
+                   "%mod.lmn.lh2": l_plane[:, 1].astype(F), **{f"%mod.lmn.ld{c}": l_d[:, c].astype(F) for c in range(3)}}
+
+        def lat_buffer(word0=P.GLOW_LAT_MAGIC16 << 16 | frame, mark=None):
+            w = np.zeros((P.GLOW_LAT_REGION + P.GLOW_LAT_HEADER) // 4 + nodes.size, np.uint32)
+            w[:P.GLOW_REGION // 4 + len(packed)] = buffer(mark).view(np.uint32)
+            w[P.GLOW_LAT_REGION // 4] = word0
+            w[(P.GLOW_LAT_REGION + P.GLOW_LAT_HEADER) // 4:] = nodes.ravel().view(np.uint32)
+            return w.view(F)
+        vblock = patched[patched.index("mod.vl.go:"):patched.index("mod.lm.pf:")]
+        laddrs = re.findall(r"rawBufferLoad\.f32\(i32 139, %dx\.types\.Handle \S+, i32 (%mod\.vl\.\d+), i32 undef, i8 15", vblock)
+        lbuf = lat_buffer()
+        lout = run(on, lbuf, [f"%mod.lmn.vl{c}" for c in range(3)] + laddrs, l_seeds)
+        lgot = np.stack(lout[:3], 1).astype(float)
+        f32 = lambda a: a.astype(F).astype(float)  # noqa: E731
+        lwant = np.stack([LAT.read(nodes.astype(float), f32(l_eye[i:i + 1])[0], f32(l_plane[i]), f32(l_uv[i:i + 1]),
+                                   f32(l_d[i:i + 1]), f32(l_s[i:i + 1]), f32(l_al[i:i + 1]))[0][0] for i in range(LANES)])
+        lerr = np.abs(lgot - lwant) / (np.abs(lwant) + 1e-3 * lwant.max())
+        check(f"{name}: the lattice's light at {LANES} pixels, as the model's", np.isfinite(lgot).all() and lerr.max() < 2e-3,
+              f"worst {lerr.max():.5f}")
+        lvals = np.concatenate([np.ravel(x) for x in lout[3:]]).astype(np.int64)
+        l_lo = P.GLOW_LAT_REGION + P.GLOW_LAT_HEADER
+        l_hi = l_lo + nx_ * ny_ * kn * 16 - 16
+        check(f"{name}: {len(laddrs)} lattice loads, every one inside its nodes; no store",
+              len(laddrs) == 8 and lvals.min() >= l_lo and lvals.max() <= l_hi and (lvals % 16 == 0).all()
+              and "Store" not in vblock and "rawBufferLoad" in vblock
+              and not re.search(r"rawBufferLoad\.f32\(i32 139, %dx\.types\.Handle \S+, i32 \d+,", vblock),
+              f"{lvals.min():#x}..{lvals.max():#x} in {l_lo:#x}..{l_hi:#x}")
+        nan_seeds = dict(l_seeds)
+        nan_seeds["%mod.lmn.ls"] = np.where(np.arange(LANES) % 3 == 0, np.nan, l_s).astype(F)
+        nan_seeds["%mod.lmn.lu"] = np.where(np.arange(LANES) % 5 == 0, np.nan, l_uv[:, 0]).astype(F)
+        nvals = np.concatenate([np.ravel(x) for x in run(on, lbuf, laddrs, nan_seeds)]).astype(np.int64)
+        check(f"{name}: the lattice's loads stay inside for NaN depths and places", nvals.min() >= l_lo and nvals.max() <= l_hi)
+        for what, flags, buf, want_on in (
+                ("fresh", on, lbuf, True),
+                (f"{P.GLOW_LAT_FRESH_FRAMES} frames old", on, lat_buffer(P.GLOW_LAT_MAGIC16 << 16 | (frame - P.GLOW_LAT_FRESH_FRAMES)), True),
+                ("older", on, lat_buffer(P.GLOW_LAT_MAGIC16 << 16 | (frame - P.GLOW_LAT_FRESH_FRAMES - 1)), False),
+                ("never written", on, lat_buffer(0), False), ("another mark", on, lat_buffer(0x4C57 << 16 | frame), False),
+                ("the map's anchor stale", on, lat_buffer(mark=serial << 16 | (frame - P.GLOW_FRESH_FRAMES - 1)), False),
+                ("the bit off", on & ~P.GROUND_GLOW_BIT, lbuf, False)):
+            gl, gw, gm = run(flags, buf, ["%mod.lmn.glat", "%mod.lmn.gwalk", "%mod.lmn.gmap"])
+            gl, gw, gm = (np.asarray(x, bool) for x in (gl, gw, gm))
+            check(f"{name}: the lattice {what}: {'read' if want_on else 'not read'}", gl.all() == want_on and gl.any() == want_on
+                  and (gw == (gm & ~gl)).all())
         block = patched[patched.index("mod.gg.go:"):patched.index("mod.lm.pfj:")]
         addrs = re.findall(r"rawBufferLoad\.f32\(i32 139, %dx\.types\.Handle \S+, i32 (%mod\.gv\.\d+), i32 undef, i8 15", block)
         seen = []
@@ -255,9 +327,10 @@ def main():
             check(f"{name}: {what}: off", not np.asarray(g, bool).any())
         # (with the bit off the header's two loads read the lamps' header: an add-on without the map has a smaller buffer)
         sel = re.findall(rf"= select i1 (%mod\.lm\.h\.\d+), i32 (\d+), i32 {P.LAMP_REGION}$", patched, re.M)
-        check(f"{name}: the map's header and the anchor read only with the bit set",
-              sorted(int(a) for _, a in sel) == [P.LIGHT_ANCHOR, P.GLOW_REGION] and len({c for c, _ in sel}) == 1
-              and f"i32 {P.GLOW_REGION}, i32 undef" not in patched and f"i32 {P.LIGHT_ANCHOR}, i32 undef" not in patched)
+        check(f"{name}: the map's header, the anchor and the lattice's header read only with the bit set",
+              sorted(int(a) for _, a in sel) == [P.LIGHT_ANCHOR, P.GLOW_REGION, P.GLOW_LAT_REGION] and len({c for c, _ in sel}) == 1
+              and f"i32 {P.GLOW_REGION}, i32 undef" not in patched and f"i32 {P.LIGHT_ANCHOR}, i32 undef" not in patched
+              and f"i32 {P.GLOW_LAT_REGION}, i32 undef" not in patched)
         g, = run(on, buffer(mark=serial << 16 | (frame - P.GLOW_FRESH_FRAMES)), ["%mod.lmn.gmap"])
         check(f"{name}: an anchor {P.GLOW_FRESH_FRAMES} frames old still counts", np.asarray(g, bool).all())
         # every load of the map: inside its cells
@@ -280,8 +353,10 @@ def main():
           and const(cpp, "kLightReadBit") == f"1u << {P.LIGHT_READ_BIT.bit_length() - 1}"
           and const(cpp, "kGroundGlowBit") == f"1u << {P.GROUND_GLOW_BIT.bit_length() - 1}"
           and P.GLOW_REGION == P.LIGHT_POINT_REGION + (P.LIGHT_POINT_SLOTS + 1) * P.LIGHT_POINT_BYTES
-          and const(cpp, "kDebugBufferSize") == "40 * 1024 * 1024"
-          and P.GLOW_REGION + P.GLOW_HEADER + P.GLOW_SLICES * P.GLOW_N ** 2 * 16 <= 40 << 20)
+          and const(cpp, "kDebugBufferSize") == "52 * 1024 * 1024"
+          and P.GLOW_REGION + P.GLOW_HEADER + P.GLOW_SLICES * P.GLOW_N ** 2 * 16 <= P.GLOW_LAT_REGION
+          and const(cpp, "kGlowLatticeRegion") == f"{P.GLOW_LAT_REGION:#x}"
+          and P.GLOW_LAT_REGION + P.GLOW_LAT_HEADER + P.FOG_PROFILE_N[0] * P.FOG_PROFILE_N[1] * P.GLOW_LAT_K * 16 <= 52 << 20)
     check("the builder's constants", const(hdr, "kN") == str(P.GLOW_N) and const(hdr, "kCellM") == f"{P.GLOW_CELL_M}f"
           and const(hdr, "kSlices") == str(P.GLOW_SLICES) and const(hdr, "kHeight0") == f"{P.GLOW_HEIGHT0}f"
           and const(hdr, "kHeightBase") == f"{P.GLOW_HEIGHT_BASE}f" and const(hdr, "kMagic") == f"{P.GLOW_MAGIC:#x}".replace("0x", "0x").upper().replace("0X", "0x")

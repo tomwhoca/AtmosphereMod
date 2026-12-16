@@ -198,6 +198,8 @@ def main() -> None:
         if not src.exists() or ignored(src):
             skipped.append(shader["source"])
             continue
+        if shader.get("developer"):  # (developers' own, as the patches marked so: not in a release)
+            continue
         for target in shader["targets"]:
             cso = BUILD / "shaders" / f"{target['crc32']}.cso"
             if not cso.exists():

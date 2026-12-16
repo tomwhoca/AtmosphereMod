@@ -146,7 +146,8 @@ static_assert(cloud_constants::kCbufferBytes <= kCloudSettingsSlotBytes &&
 constexpr uint32_t kDebugMagic = 0x4F4D5441;  // 'ATMO'
 // (bits 6, 7 and 12 below: the weather volume, the cloud types, the in-cloud fog's field)
 // (from 14 Dec 2026 32 MB: the last 8 for the light points' capture, kLightPointRegion)
-constexpr uint32_t kDebugBufferSize = 40 * 1024 * 1024;  // (from 16 Dec 2026 40 MB: the last 8 the airport glow map, kGlowRegion)
+// (from 16 Dec 2026 40 MB: 8 for the airport glow map, kGlowRegion; 52 MB: the last 12 its lattice, kGlowLatticeRegion)
+constexpr uint32_t kDebugBufferSize = 52 * 1024 * 1024;
 // Regions: uint4(stamp, register count, 0, 0) then float4 registers.
 constexpr uint32_t kDebugRegionSkyAtmosphere = 16;  // ch_transmittance_lut, 13 registers
 constexpr uint32_t kDebugRegionCamera = 256;        // ch_camera_volume, 16 registers
@@ -311,6 +312,13 @@ constexpr uint32_t kGroundGlowBit = 1u << 4;  // graphics DebugCapture (GROUND_G
 // drawn once, whole. Presents don't bound a pass: with frame generation ~3 pass while a frame is drawn.)
 static_assert(kGlowRegion == kLightPointRegion + kGlowReadbackBytes && kGlowRegion + kGlowBytes <= kDebugBufferSize &&
               glow_map::kRecordWords * 4 == kLightPointBytes);
+// The glow along the views, on a lattice (developers; shaders/src/glow_lattice.hlsl, patch_dxil.py GLOW_LAT_*): our
+// own compute shader, dispatched right after the cloud renderer (glow_lattice_after) while a map is uploaded and
+// C54 isn't 0; the merge reads it instead of walking each pixel's view through the map. 160 x 90 nodes of 49 depths,
+// 16 bytes each, after a header of 64; a thread a node, groups of 8 x 8. Captures: <id>_glow_lattice.bin.
+constexpr uint32_t kGlowLatticeRegion = 0x2800000, kGlowLatticeBytes = 64 + 160 * 90 * 49 * 16;
+constexpr uint32_t kGlowLatticeGroupsX = 160 / 8, kGlowLatticeGroupsY = (90 + 7) / 8;
+static_assert(kGlowRegion + kGlowBytes <= kGlowLatticeRegion && kGlowLatticeRegion + kGlowLatticeBytes <= kDebugBufferSize);
 constexpr uint32_t kLampsOnBit = 1u << 10;    // compute DebugCapture (LAMPS_ON_BIT)
 constexpr uint32_t kOwnLightsBit = 1u << 14;  // graphics DebugCapture (OWN_LIGHTS_BIT)
 // The clouds' fill-in (patch_dxil.py CLOUD_FILL_BIT): C46 bit 1 (the default 1) with Mod Clouds on (C0 > 0),
@@ -460,6 +468,8 @@ struct TrackedPipeline
     int pass = -1;  // the performance report's pass (perf::pass_of), timed on its own while measuring
     // ch_deferred_shadows': the aircraft lights' shadow maps' tracer on its root signature (dispatched after it)
     pipeline lamp_shadows = {};
+    // ch_volumetric_clouds_render's (developers): the airport glow's lattice on its root signature (dispatched after it)
+    pipeline glow_lattice = {};
 };
 
 struct LayoutParam
@@ -568,6 +578,9 @@ static_assert(cloud_constants::kTunables + cloud_constants::kCount <= kSolidEdge
 // The shadow maps' tracer (lamp_shadows.cso, or lamp_shadows_space<n>.cso for another register space), read at init
 // and on reload; a pipeline of it per ch_deferred_shadows pipeline (TrackedPipeline::lamp_shadows).
 std::vector<uint8_t> g_lamp_shadow_code;  // guarded by g_mutex
+// The airport glow's lattice (glow_lattice.cso, or glow_lattice_space<n>.cso), read at init and on reload by developer
+// installs; a pipeline of it per ch_volumetric_clouds_render pipeline (TrackedPipeline::glow_lattice).
+std::vector<uint8_t> g_glow_lattice_code;  // guarded by g_mutex
 // C40 > 0 (developers): compute DebugCapture bit 11. No shader reads it since 14 Dec (until 13 Dec the in-cloud fog
 // as it was before 24 Nov, for comparison; then, for a day, a probe of MSFS's depth into a cloud).
 constexpr uint32_t kNearFogOldBit = 1u << 11;
@@ -742,6 +755,7 @@ std::atomic<float> g_glow_strength{0.0f};      // C49 (developers): 0 off
 std::atomic<float> g_glow_lamps{1.0f};         // C53 (developers): the lamps' share in the glow map, 0 without them
 std::atomic<uint64_t> g_glow_read_frame{~0ull};  // the rendered frame (g_rendered_frames) whose airport lights are read
 std::atomic<bool> g_glow_on{false};            // a map is uploaded
+std::atomic<bool> g_glow_lattice{true};        // C54 (developers): 0 = no lattice, the merge walks each view itself
 resource g_aureole_upload = {};                // the aureoles' settings on their way to kLightAureole
 std::atomic<float> g_aureole_strength{0.0f};   // C50 (developers): 0 off
 std::atomic<float> g_aureole_width{1.5f};      // C51: the forward peak's width in clear air's limit, degrees
@@ -1232,6 +1246,24 @@ pipeline make_lamp_shadows(device *dev, pipeline_layout layout)
     return code.empty() ? pipeline{} : create_replacement(dev, layout, code, 0);
 }
 
+// The airport glow's lattice's file for the mod's register space.
+fs::path glow_lattice_file()
+{
+    return g_data_dir / "shaders" /
+           (g_mod_space == 50 ? std::string("glow_lattice.cso") : "glow_lattice_space" + std::to_string(g_mod_space) + ".cso");
+}
+
+// The lattice's shader on a ch_volumetric_clouds_render pipeline's root signature (none without its file).
+pipeline make_glow_lattice(device *dev, pipeline_layout layout)
+{
+    std::vector<uint8_t> code;
+    {
+        const std::shared_lock lock(g_mutex);
+        code = g_glow_lattice_code;
+    }
+    return code.empty() ? pipeline{} : create_replacement(dev, layout, code, 0);
+}
+
 std::string entry_name(uint32_t crc)
 {
     const std::shared_lock lock(g_mutex);
@@ -1574,6 +1606,7 @@ void reload(device *dev)
     auto fresh = load_replacements(lazy);
     auto set_files = load_set_files();
     auto lamp_shadow_code = read_file(lamp_shadow_file());
+    auto glow_lattice_code = g_developer ? read_file(glow_lattice_file()) : std::vector<uint8_t>();
     const auto tunables = load_tunables();
     const auto radar_tunables = load_tunables('R');
     const auto cloud_tunables = load_tunables<kCloudTunableCount>('C');
@@ -1583,6 +1616,7 @@ void reload(device *dev)
     weather::set_ground_clear(load_tunable('C', 48, float(anchor::kGroundClearM)));  // (developers: the density's clearance)
     g_glow_strength.store(std::max(load_tunable('C', 49, 0.0f), 0.0f), std::memory_order_relaxed);  // (developers: the airport glow)
     g_glow_lamps.store(std::max(load_tunable('C', 53, 1.0f), 0.0f), std::memory_order_relaxed);
+    g_glow_lattice.store(load_tunable('C', 54, 1.0f) != 0.0f, std::memory_order_relaxed);
     g_aureole_strength.store(std::max(load_tunable('C', 50, 0.0f), 0.0f), std::memory_order_relaxed);  // (developers: the lights' aureoles)
     g_aureole_width.store(std::clamp(load_tunable('C', 51, 1.5f), 0.1f, 20.0f), std::memory_order_relaxed);
     g_aureole_reach.store(std::clamp(load_tunable('C', 52, 4.0f), 0.0f, 20.0f), std::memory_order_relaxed);
@@ -1611,6 +1645,7 @@ void reload(device *dev)
         pipeline_layout layout;
         device *dev;
         bool shadows;  // ch_deferred_shadows with the TLAS's slot: the shadow maps' tracer too
+        bool lattice;  // ch_volumetric_clouds_render: the airport glow's lattice too
     };
     std::vector<Job> jobs;
     size_t graphics = 0;
@@ -1620,6 +1655,7 @@ void reload(device *dev)
         g_lazy_replacements = std::move(lazy);
         g_set_files = std::move(set_files);
         g_lamp_shadow_code = std::move(lamp_shadow_code);
+        g_glow_lattice_code = std::move(glow_lattice_code);
         for (auto &[handle, info] : g_pipelines)  // (made again from the new files when next needed)
         {
             for (pipeline &p : info.sets)
@@ -1636,7 +1672,8 @@ void reload(device *dev)
                 graphics += info.replacement.handle != 0;  // rebuilt only at creation
             else if (info.replacement.handle != 0 || fresh.contains(info.crc))
                 jobs.push_back({ handle, info.crc, info.layout, info.dev != nullptr ? info.dev : dev,
-                                 info.entry == "ch_deferred_shadows" && info.tlas_param != UINT32_MAX });
+                                 info.entry == "ch_deferred_shadows" && info.tlas_param != UINT32_MAX,
+                                 info.entry == "ch_volumetric_clouds_render" && info.mod_param != UINT32_MAX });
         }
     }
 
@@ -1657,12 +1694,15 @@ void reload(device *dev)
                 ++skipped;
         }
         const pipeline tracer = job.shadows && replacement.handle != 0 ? make_lamp_shadows(job.dev, job.layout) : pipeline{};
+        const pipeline lattice = job.lattice && replacement.handle != 0 ? make_glow_lattice(job.dev, job.layout) : pipeline{};
 
         const std::unique_lock lock(g_mutex);
         const auto info = g_pipelines.find(job.handle);
         if (info == g_pipelines.end())
         {
             retire(job.dev, replacement);
+            retire(job.dev, tracer);
+            retire(job.dev, lattice);
             continue;
         }
         retire(job.dev, info->second.replacement);
@@ -1678,6 +1718,15 @@ void reload(device *dev)
         else
         {
             retire(job.dev, tracer);
+        }
+        if (job.lattice)  // (the glow's lattice, from its file again)
+        {
+            retire(job.dev, info->second.glow_lattice);
+            info->second.glow_lattice = lattice;
+        }
+        else
+        {
+            retire(job.dev, lattice);
         }
     }
     event(reshade::log::level::info, "reloaded " + std::to_string(fresh.size()) + " shader(s) and tunables; " +
@@ -2555,6 +2604,9 @@ void write_glow_map(std::ofstream &file, const uint8_t *data, const fs::path &di
     }
     const fs::path path = dir / (std::to_string(g_capture_id) + "_glow_map.bin");
     std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char *>(data + kGlowRegion), kGlowBytes);
+    // (its lattice as the merge last read it, kGlowLatticeRegion: tools/test_glow_lattice.py's layout)
+    std::ofstream(dir / (std::to_string(g_capture_id) + "_glow_lattice.bin"), std::ios::binary)
+        .write(reinterpret_cast<const char *>(data + kGlowLatticeRegion), kGlowLatticeBytes);
     float strength, now[3], built[3];
     std::memcpy(&strength, &header[2], 4);
     std::memcpy(now, anchor, 12);
@@ -4184,10 +4236,12 @@ void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count, const
             : create_replacement(dev, layout, code, compute_crc);
     if (info.replacement.handle != 0 && info.entry == "ch_deferred_shadows" && info.tlas_param != UINT32_MAX)
         info.lamp_shadows = make_lamp_shadows(dev, layout);
+    if (info.replacement.handle != 0 && info.entry == "ch_volumetric_clouds_render" && info.mod_param != UINT32_MAX)
+        info.glow_lattice = make_glow_lattice(dev, layout);
     if (info.graphics && info.replacement.handle == 0 && !info.watched)
         return;
 
-    const pipeline replacement = info.replacement, tracer = info.lamp_shadows;
+    const pipeline replacement = info.replacement, tracer = info.lamp_shadows, lattice = info.glow_lattice;
     const std::string entry = info.entry;
     {
         const std::unique_lock lock(g_mutex);
@@ -4197,6 +4251,7 @@ void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count, const
         {
             retire(dev, replacement);  // another thread registered this pipeline first
             retire(dev, tracer);
+            retire(dev, lattice);
             return;
         }
     }
@@ -4208,7 +4263,7 @@ void on_init_pipeline(device *dev, pipeline_layout layout, uint32_t count, const
 
 void on_destroy_pipeline(device *dev, pipeline pipe)
 {
-    pipeline replacement = {}, tracer = {};
+    pipeline replacement = {}, tracer = {}, lattice = {};
     std::array<pipeline, 4> sets = {};
     std::array<pipeline, 2> ab_pipes = {};
     {
@@ -4221,11 +4276,12 @@ void on_destroy_pipeline(device *dev, pipeline pipe)
         sets = it->second.sets;
         ab_pipes = it->second.ab;
         tracer = it->second.lamp_shadows;
+        lattice = it->second.glow_lattice;
         g_pipelines.erase(it);
     }
     // The game only destroys a pipeline once the GPU is done with it, and the
     // replacement (and the other cloud sets', an A/B test's, the shadow maps' tracer) was only ever used in its place.
-    for (const pipeline p : {replacement, sets[1], sets[2], sets[3], ab_pipes[0], ab_pipes[1], tracer})
+    for (const pipeline p : {replacement, sets[1], sets[2], sets[3], ab_pipes[0], ab_pipes[1], tracer, lattice})
         if (p.handle != 0)
             dev->destroy_pipeline(p);
 }
@@ -4612,6 +4668,46 @@ bool lamp_shadows_after(command_list *cmd_list, uint32_t x, uint32_t y, uint32_t
     return true;
 }
 
+// After ch_volumetric_clouds_render (its own dispatch first, unless the A/B test or the report already made it:
+// done), the airport glow's lattice (glow_lattice.hlsl), on the native list, the same root signature and arguments
+// (the mod's constants, the debug buffer, MSFS's Global constants), then the pass's pipeline again: the cloud renderer
+// has just written the fog profile, and the merge comes later in the same frame. Only while a glow map is uploaded
+// (developers) and C54 isn't 0. Returns whether it ran (ReShade then skips the game's call).
+bool glow_lattice_after(command_list *cmd_list, uint32_t x, uint32_t y, uint32_t z, bool done)
+{
+    if (!g_glow_on.load(std::memory_order_relaxed) || !g_glow_lattice.load(std::memory_order_relaxed) ||
+        g_debug_view.handle == 0 || cmd_list->get_device()->get_api() != device_api::d3d12)
+        return false;
+    auto *state = cmd_list->get_private_data<CommandListState>();
+    if (state == nullptr || state->compute.handle == 0 || state->compute_bound.handle == 0 ||
+        state->compute_bound.handle == state->compute.handle)
+        return false;  // (the pass runs stock: its arguments aren't the mod's)
+    pipeline lattice = {};
+    {
+        const std::shared_lock lock(g_mutex);
+        if (const auto it = g_pipelines.find(state->compute.handle);
+            it != g_pipelines.end() && it->second.mod_param != UINT32_MAX)
+            lattice = it->second.glow_lattice;
+    }
+    if (lattice.handle == 0)
+        return false;
+    auto *native = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd_list->get_native());
+    if (!done)
+        native->Dispatch(x, y, z);
+    D3D12_RESOURCE_BARRIER all_uavs = {};
+    all_uavs.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    all_uavs.UAV.pResource = nullptr;
+    native->ResourceBarrier(1, &all_uavs);
+    log_dispatch_draw_log(cmd_list, "the glow's lattice: " + std::to_string(kGlowLatticeGroupsX) + " x " +
+                                        std::to_string(kGlowLatticeGroupsY) + " x 1 groups");
+    native->SetPipelineState(reinterpret_cast<ID3D12PipelineState *>(lattice.handle));
+    native->Dispatch(kGlowLatticeGroupsX, kGlowLatticeGroupsY, 1);
+    native->ResourceBarrier(1, &all_uavs);
+    native->SetPipelineState(reinterpret_cast<ID3D12PipelineState *>(state->compute_bound.handle));
+    log_dispatch_draw_log(cmd_list, "(after the glow's lattice)");
+    return true;
+}
+
 bool on_dispatch(command_list *cmd_list, uint32_t x, uint32_t y, uint32_t z)
 {
     start_frame_timing(cmd_list);
@@ -4619,7 +4715,7 @@ bool on_dispatch(command_list *cmd_list, uint32_t x, uint32_t y, uint32_t z)
                                         " groups");
     before_dispatch(cmd_list, std::to_string(x) + '\t' + std::to_string(y) + '\t' + std::to_string(z));
     const bool done = ab_timed_dispatch(cmd_list, x, y, z) || pass_timed_dispatch(cmd_list, x, y, z);
-    return lamp_shadows_after(cmd_list, x, y, z, done) || done;
+    return lamp_shadows_after(cmd_list, x, y, z, done) || glow_lattice_after(cmd_list, x, y, z, done) || done;
 }
 
 // Draws with a tracked graphics pipeline bound are logged, and replacements
@@ -5727,6 +5823,8 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
     load_names();
     g_replacements = load_replacements(g_lazy_replacements);
     g_set_files = load_set_files();
+    if (g_developer)
+        g_glow_lattice_code = read_file(glow_lattice_file());
     g_lamp_shadow_code = read_file(lamp_shadow_file());
     if (g_lamp_shadow_code.empty())
         event(reshade::log::level::warning, "no " + lamp_shadow_file().filename().string() +
@@ -5738,6 +5836,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
     weather::set_ground_clear(load_tunable('C', 48, float(anchor::kGroundClearM)));  // (developers: the density's clearance)
     g_glow_strength.store(std::max(load_tunable('C', 49, 0.0f), 0.0f), std::memory_order_relaxed);  // (developers: the airport glow)
     g_glow_lamps.store(std::max(load_tunable('C', 53, 1.0f), 0.0f), std::memory_order_relaxed);
+    g_glow_lattice.store(load_tunable('C', 54, 1.0f) != 0.0f, std::memory_order_relaxed);
     g_aureole_strength.store(std::max(load_tunable('C', 50, 0.0f), 0.0f), std::memory_order_relaxed);  // (developers: the lights' aureoles)
     g_aureole_width.store(std::clamp(load_tunable('C', 51, 1.5f), 0.1f, 20.0f), std::memory_order_relaxed);
     g_aureole_reach.store(std::clamp(load_tunable('C', 52, 4.0f), 0.0f, 20.0f), std::memory_order_relaxed);
