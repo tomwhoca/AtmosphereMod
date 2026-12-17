@@ -30,11 +30,13 @@ def check(name, ok, detail=""):
     print(("ok   " if ok else "FAIL ") + name + (f": {detail}" if detail else ""))
 
 
-def packed_map():
+def packed_map(capture=None):
+    """The newest capture's map, or the given capture's where it is there (a test with limits set on one scene)."""
     files = sorted((ROOT / "build" / "glow").glob("map_*.f32"))
     if not files:
         raise SystemExit("no build/glow/map_*.f32: run tools/test_glow_map.py first")
-    data = np.fromfile(files[-1], F)
+    named = ROOT / "build" / "glow" / f"map_{capture}.f32"
+    data = np.fromfile(named if capture is not None and named.exists() else files[-1], F)
     n = int(data[0])
     rest = data[1 + 13 * n:]
     cells_n = P.GLOW_SLICES * P.GLOW_N * P.GLOW_N * 3

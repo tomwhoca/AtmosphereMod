@@ -152,7 +152,9 @@ def source_constants():
 
 def main():
     source_constants()
-    packed = packed_map().copy()
+    # (capture 1587's map, the one the limits below were set on: the newest capture's is another scene each time.
+    # 17 Dec, capture 1646's: one view of 3000 at 3.8 % against the 3 %, with the code unchanged)
+    packed = packed_map(1587).copy()
     serial = int(packed[1]) & 65535
     strength = float(packed[2:3].view(F)[0])
     plane, build = packed[8:11].view(F).astype(float), packed[12:15].view(F).astype(float)

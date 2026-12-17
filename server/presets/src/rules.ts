@@ -13,11 +13,17 @@ export const MIN_VALUES = 5;
 
 /** The plausible raw range of each shareable setting: the look only (T and C); not C13-C15 (the aircraft's, set by
  * the add-on) nor R (the weather radar's: personal) nor what presets leave out (notInPresets: Aircraft lights in
- * cloud, which depends on the PC). 0 is always allowed: for many settings it means "the sim's". */
+ * cloud, which depends on the PC; the airport lights' two). 0 is always allowed: for many settings it means "the
+ * sim's". */
 const RANGES = new Map<string, [number, number]>();
 for (const tab of TABS) {
   for (const s of tab.settings) {
-    if (s.kind === "switch" && s.notInPresets) {
+    if (s.kind !== "slider" && s.notInPresets) {
+      continue;
+    }
+    if (s.kind === "choice") {
+      const values = s.options.map((o) => o.value);
+      RANGES.set(s.key, [Math.min(0, ...values), Math.max(...values)]);
       continue;
     }
     if (s.kind === "switch") {
