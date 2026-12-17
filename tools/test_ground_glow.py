@@ -371,8 +371,8 @@ def main():
           and const(hdr, "kRecordWords") == str(P.LIGHT_POINT_BYTES // 4) and G.GLOW_HEIGHT0 == P.GLOW_HEIGHT0
           and G.GLOW_HEIGHT_BASE == P.GLOW_HEIGHT_BASE and G.PACK_BIAS == P.GLOW_PACK_BIAS,
           str([const(hdr, n) for n in ("kN", "kCellM", "kSlices", "kHeight0", "kHeightBase", "kMagic", "kHeaderBytes", "kPackBias", "kKindAirport", "kWordTurn", "kRecordWords")]))
-    check("developers only: the add-on's switch", "const bool can = g_developer && strength > 0.0f" in cpp
-          and "load_tunable('C', 49, 0.0f)" in cpp)
+    check("the add-on's switch: the strength (C49), in every build", "const bool can = strength > 0.0f" in cpp
+          and "load_tunable('C', 49, 2.5f)" in cpp)
     print("All good." if not bad else f"{bad} FAILED")
     sys.exit(1 if bad else 0)
 

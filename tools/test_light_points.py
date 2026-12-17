@@ -175,9 +175,16 @@ def test_addon() -> None:
 def test_manifest() -> None:
     manifest = json.loads((ROOT / "shaders" / "manifest.json").read_text(encoding="utf-8"))
     targets = [t for t in manifest["patches"] if t.get("kind") == "light_points"]
-    check("the manifest's targets: both entries, the developers' only",
-          sorted(t["entry"] for t in targets) == ["vh_billboard_lights", "vh_macro_lights"]
-          and all(t.get("developer") is True and t.get("crcs") == "all" for t in targets))
+    airport = ["0xc4f62a43", "0x3c3e6091"]
+    own = [t for t in targets if not t.get("developer")]
+    dev = [t for t in targets if t.get("developer")]
+    check("the manifest's targets: the airport list's two variants and vh_macro_lights (the lamps) in the release, "
+          "whole; vh_billboard_lights' other variants the developers' only",
+          sorted((t["entry"], str(t.get("crcs"))) for t in own)
+          == [("vh_billboard_lights", str(airport)), ("vh_macro_lights", "all")]
+          and not any("args" in t or "developer_args" in t for t in own)
+          and len(dev) == 1 and dev[0]["entry"] == "vh_billboard_lights" and dev[0].get("crcs") == "all"
+          and dev[0].get("except_crcs") == airport)
 
 
 def main() -> None:

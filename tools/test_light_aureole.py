@@ -203,6 +203,33 @@ def vertex_shaders(asm):
         check(f"{crc}: each class its level, 1 where not set", (level(192, b3) == want_lv).all()
               and (level(192, buffer(k_, w0, reach, f_, sigma=sig, frame=frame - 3)) == 1.0).all()
               and min((cls == c).sum() for c in range(3)) > 20, str([int((cls == c).sum()) for c in range(3)]))
+        # the release's: the levels alone (no aureole, no fog, no capture; the sim's radius), with bit 6
+        rel, rel_note = P.patch_light_points(src, capture=False)
+        try:
+            asm.assemble(rel)
+            check(f"{crc}: the release's vertex shader (the levels alone) assembles", True)
+        except Exception as e:  # noqa: BLE001
+            check(f"{crc}: the release's vertex shader (the levels alone) assembles", False, str(e)[:300])
+            rel = None
+        if rel:
+            def rel_level(flag_bits, buf):
+                e = Ev(rel, {"b0 space50": mod_params(flag_bits | frame << 16)},
+                       {"%mod.au.rflags": seeds["%mod.au.rflags"], "%mod.au.rpower": seeds["%mod.au.rpower"]},
+                       buffer=buf, dxil_minmax=True)
+                return np.broadcast_to(np.asarray(e("%mod.au.lvs")), (LANES,)).astype(float)
+            check(f"{crc}: the release's: each class its level, 1 where not set",
+                  (rel_level(192, b3) == want_lv).all() and (rel_level(192, buffer(k_, w0)) == 1.0).all())
+            rphi = re.search(r"^  %\d+ = phi float \[ %mod\.au\.r0, %mod\.au\.go \], \[ %mod\.au\.r0, %\d+ \]$", rel, re.M)
+            rstores = re.findall(r"^  %mod\.au\.oc[012] = fmul fast float %\d+, %mod\.au\.lv$", rel, re.M)
+            check(f"{crc}: the release's: behind bits 6 and 7, the sim's radius, the colour's three outputs times the "
+                  "level, no aureole, fog record or capture",
+                  bool(rphi) and len(rstores) == 3 and "  %mod.au.b = and i32 %mod.au.flags, 192\n" in rel
+                  and "  %mod.au.ok = icmp eq i32 %mod.au.b, 192\n" in rel
+                  and bool(re.search(r"^  %mod\.au\.lv = phi float \[ %mod\.au\.lvs, %mod\.au\.go \], \[ 1\.000000e\+00, %\d+ \]$", rel, re.M))
+                  and not any(x in rel for x in ("%mod.au.wide", "%mod.au.pr ", "%mod.au.tau", "%mod.au.v0", "mod.pt.",
+                                                 "rawBufferStore", "atomicBinOp"))
+                  and rel.count("@dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle %mod.au.u,") == 1
+                  and "levels" in rel_note, rel_note)
         peak3 = peak * want_lv
         theta3 = np.sqrt(np.maximum((np.maximum(peak3 / P.AUREOLE_FLOOR, 1e-20)) ** (2 / 3) - 1, 0) * w2)
         want3 = np.maximum(r0, np.minimum(dist * theta3 / (1 - P.AUREOLE_EDGE), dist * reach * near))

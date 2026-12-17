@@ -10094,7 +10094,8 @@ LIGHT_ANCHOR = LIGHT_POINT_REGION + 32
 # reach x distance (the quad's radius squared goes to the pixel shader as LightPos.w, the sim's own).
 # The add-on's settings at LIGHT_AUREOLE (the light region's header): float strength (0: off), w0 (radians),
 # reach (the tangent of the widened quad's angle), f.
-# The lights' levels (developers, 17 Dec): the airport list's lights brighter or dimmer than the sim's one brightness
+# The lights' levels (17 Dec; in the release from 18 Dec, the app's Airport light brightness: the vertex shader's
+# levels without the aureoles, patch_light_points capture = False): the airport list's lights brighter or dimmer than the sim's one brightness
 # (real ones are set in steps by the tower, by visibility and day or night: FAA JO 7110.65 3-4). Three floats at
 # LIGHT_LEVEL, a class each (0 or less: not set, 1): LIGHT_CLASS_RUNWAY, the strong lights (the record's intensity
 # from LIGHT_STRONG: runway edge, threshold and end lights 312) and the white ones of any strength (the record's
@@ -10218,13 +10219,15 @@ def light_point_place(text: str, position: str) -> tuple[list[str], list[str], l
     return rows[:3], turns[:9], p
 
 
-def widen_light_quads(text: str) -> str:
+def widen_light_quads(text: str, aureole: bool = True) -> str:
     """The airport list's vertex shader: the sprite's quad wide enough for the light's aureole in fog
     (LIGHT_AUREOLE's comment). The sim's radius (6 m and a little by the light's power within 1200 m, 0.15 m beyond)
     becomes max(it, min(what the aureole needs, distance x reach x the far fade)): the aureole's own formula solved
     for where it falls under AUREOLE_FLOOR (16 Dec: every light widened to the reach cost 7 ms a frame at 12 degrees),
     tau the fog record's strongest fresh extinction x the distance. With DebugCapture bits 6 and 7 (the add-on's 32 MB buffer);
-    exactly stock without, and with reach 0."""
+    exactly stock without, and with reach 0. And the sprite's colour times its class's level (LIGHT_LEVEL).
+    aureole = False (the release's): the levels alone, with the same bits (LIGHT_LEVEL lies past 24 MB: bit 7 says
+    the buffer reaches it); the quad the sim's."""
     lines = text.split("\n")
     phi = [i for i, l in enumerate(lines)
            if re.fullmatch(r"  %\d+ = phi float \[ %\d+, %\d+ \], \[ 0x3FC3333340000000, %\d+ \]", l)]
@@ -10291,6 +10294,7 @@ def widen_light_quads(text: str) -> str:
            f"  %mod.au.lp = select i1 %mod.au.papi, float %mod.au.lc{LIGHT_CLASS_PAPI}, float %mod.au.ls",
            "  %mod.au.lset = fcmp fast ogt float %mod.au.lp, 0.000000e+00",
            "  %mod.au.lvs = select i1 %mod.au.lset, float %mod.au.lp, float 1.000000e+00"]
+    levels_end = len(new)
     smax = "0.000000e+00"
     for p_ in range(len(FOG_POINTS)):
         a = FOG_REGION + p_ * FOG_POINT_BYTES
@@ -10368,6 +10372,14 @@ def widen_light_quads(text: str) -> str:
             "mod.au.join:",
             f"  {name} = phi float [ %mod.au.wide, %mod.au.go ], [ %mod.au.r0, %{label} ]",
             f"  %mod.au.lv = phi float [ %mod.au.lvs, %mod.au.go ], [ 1.000000e+00, %{label} ]"]
+    if not aureole:  # the levels alone: no aureole's settings, no fog, the sim's radius
+        own = ("  %mod.au.pr = ", "  %mod.au.reach = ", "  %mod.au.frame = ")
+        need(sum(l.startswith(own) for l in new[:levels_end]) == 3, "the levels' lines aren't as expected")
+        new = [l for l in new[:levels_end] if not l.startswith(own)] + [
+            "  br label %mod.au.join", "",
+            "mod.au.join:",
+            f"  {name} = phi float [ %mod.au.r0, %mod.au.go ], [ %mod.au.r0, %{label} ]",
+            f"  %mod.au.lv = phi float [ %mod.au.lvs, %mod.au.go ], [ 1.000000e+00, %{label} ]"]
     rest = [re.sub(rf", %{label} \]", ", %mod.au.join ]", l) if " = phi " in l else l for l in lines[i + 1:]]
     # the sprite's colour (the output Color's r g b) times the level
     sig = re.search(r"; Output signature:.*?\n;\s*\n(.*?)\n;\s*\n", text, re.S)
@@ -10384,10 +10396,17 @@ def widen_light_quads(text: str) -> str:
     return "\n".join(lines[:i] + new + rest)
 
 
-def patch_light_points(text: str) -> tuple[str, str]:
+def patch_light_points(text: str, capture: bool = True) -> tuple[str, str]:
     """vh_billboard_lights, vh_macro_lights (developers): on capture every light's record and outputs to the debug
-    buffer (LIGHT_POINT_REGION), from its first vertex; nothing else changes."""
+    buffer (LIGHT_POINT_REGION), from its first vertex; nothing else changes.
+    capture = False (the release's, the airport list's variants only): the lights' levels alone (widen_light_quads
+    without the aureole), for the app's Airport light brightness."""
     need(re.search(r'^!\d+ = !\{!"vs", i32 6, i32 \d+\}$', text, re.M), "not a vertex shader")
+    if not capture:
+        need(f"i32 524, i32 {LIGHT_AIRPORT_STRIDE} }}" in text and not re.search(r"^; SV_InstanceID ", text, re.M),
+             "not the airport list's vertex shader")
+        return finish(Ir(widen_light_quads(text, aureole=False)), debug_uav=True), \
+            f"the airport lights' levels by class (at {LIGHT_LEVEL:#x})"
     widened = False
     if f"i32 524, i32 {LIGHT_AIRPORT_STRIDE} }}" in text and not re.search(r"^; SV_InstanceID ", text, re.M):
         text, widened = widen_light_quads(text), True
@@ -12733,10 +12752,12 @@ def patch_all(keep_ir: bool = False, root: Path | None = None, dxc: Path | None 
         entry = target["entry"]
         blobs = sorted({root / "extracted" / row["path"] for row in index if row["entry"] == entry})
         crcs = target.get("crcs", "all")
+        left = target.get("except_crcs", ())  # (variants another entry of this shader patches)
         args = {**target.get("args", {}), **(target.get("developer_args", {}) if developer else {})}
         jobs += [(target, (blob, target.get("kind", "medium"), args, keep_ir, dxc,
                            MOD_SPACE if mod_space is None else mod_space))
-                 for blob in blobs if crcs == "all" or blob.name.split(".")[0] in crcs]
+                 for blob in blobs if (crcs == "all" or blob.name.split(".")[0] in crcs)
+                 and blob.name.split(".")[0] not in left]
     # one patch per output file: two would each write it, and the later one's would win unseen (24 Nov: the
     # aircraft lights' merge, written over by the fog scale's); the cloud renderer's full set goes to its own folder
     seen = {}

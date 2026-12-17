@@ -101,7 +101,7 @@ check(["C46", "T16", "C21"].every((k) => spec(k).reality === false)
       && TABS.flatMap((t) => t.settings).filter((s) => s.reality === false).length === 3,
       "no \"In reality\" for Fix pixelated clouds issue, Haze strength and Station radius only");
 check(spec("C39").kind === "switch" && spec("C39").needs === "C0" && spec("C39").rayTracing && spec("C39").notInPresets
-      && DEFAULTS.C39 === 1 && app.specs.NOT_IN_PRESETS.join() === "C39,C60",
+      && DEFAULTS.C39 === 1 && app.specs.NOT_IN_PRESETS.join() === "C39,C64,C60",
       "Aircraft lights in cloud: off by default, needs Mod Clouds and the sim's ray tracing, kept out of presets");
 
 {
@@ -112,6 +112,10 @@ check(spec("C39").kind === "switch" && spec("C39").needs === "C0" && spec("C39")
         && app.specs.choiceText(c, 6) === "5",
         "Airport light brightness: the sim's own, automatic (the default) or a step of 1 to 5, kept out of presets");
 }
+
+check(spec("C64").kind === "switch" && spec("C64").notInPresets && DEFAULTS.C64 === 1
+      && TABS.find((t) => t.name === "Airport Lights").settings.map((s) => s.key).join() === "C64,C60",
+      "Airport lights in fog: a switch, on by default, kept out of presets, before the brightness");
 
 (async () => {
   // the store (src/ui/model.ts): the add-on's state, and the messages to it
@@ -285,8 +289,8 @@ check(spec("C39").kind === "switch" && spec("C39").needs === "C0" && spec("C39")
           "community: by version(s); search in any case, in author and description");
     // versions: the same settings as this one's, or not
     const { OWN_KEYS, settingsDiff, compatibleVersions, diffShort, diffNote, sameSettings } = app.community;
-    check(OWN_KEYS.length === Object.keys(DEFAULTS).length - 2 && OWN_KEYS.indexOf("C37") >= 0
-          && OWN_KEYS.indexOf("C39") < 0 && OWN_KEYS.indexOf("C60") < 0
+    check(OWN_KEYS.length === Object.keys(DEFAULTS).length - 3 && OWN_KEYS.indexOf("C37") >= 0
+          && OWN_KEYS.indexOf("C39") < 0 && OWN_KEYS.indexOf("C60") < 0 && OWN_KEYS.indexOf("C64") < 0
           && OWN_KEYS.every((k) => /^(T\d+|C(\d|1[0-2]|1[6-9]|[2-9]\d)\d*)$/.test(k)),
           `community: this version's shared settings: every default but the aircraft's, the radar's and Aircraft lights `
           + `in cloud (${OWN_KEYS.length})`);

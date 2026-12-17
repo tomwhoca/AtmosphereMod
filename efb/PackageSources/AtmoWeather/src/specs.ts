@@ -412,6 +412,13 @@ export const TABS: TabSpec[] = [
     name: "Airport Lights",
     settings: [
       {
+        kind: "switch", key: "C64", label: "Airport lights in fog", notInPresets: true,
+        tip: "In fog, every light is scattered by the droplets around it: each one gets a soft halo, and a lit "
+          + "airport fills the fog above it with a glow you can see from far off.\nIn fog and mist, gives runway, "
+          + "taxiway and approach lights a halo, and lets them and the apron's floodlights and lamps light the fog "
+          + "around them. It costs some performance. Off, the sim's own lights.",
+      },
+      {
         kind: "choice", key: "C60", label: "Airport light brightness", notInPresets: true,
         options: [{ value: 0, label: "MSFS default" }, { value: 1, label: "Automatic" }, { value: 2, label: "1" },
                   { value: 3, label: "2" }, { value: 4, label: "3" }, { value: 5, label: "4" },

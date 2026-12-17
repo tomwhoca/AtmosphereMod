@@ -38,8 +38,7 @@
       "source": "glow_lattice.hlsl",
       "entry": "main",
       "profile": "cs_6_5",
-      "developer": true,
-      "note": "ground lighting (developers; patch_dxil.py GLOW_LAT_*): our own compute shader, not a replacement; the add-on dispatches it after ch_volumetric_clouds_render: the airport glow gathered along the views on a lattice of 160 x 90 x 49 nodes, which the clouds' merge reads at its pixel's depth; the file for its register space",
+      "note": "ground lighting (in the release from 18 Dec; patch_dxil.py GLOW_LAT_*): our own compute shader, not a replacement; the add-on dispatches it after ch_volumetric_clouds_render: the airport glow gathered along the views on a lattice of 160 x 90 x 49 nodes, which the clouds' merge reads at its pixel's depth; the file for its register space",
       "targets": [
         {
           "crc32": "glow_lattice",
@@ -174,7 +173,14 @@
     {
       "entry": "vh_billboard_lights",
       "kind": "light_points",
+      "crcs": ["0xc4f62a43", "0x3c3e6091"],
+      "note": "the airport list's light points (runway, taxiway, approach lights, PAPIs): each sprite's colour times its class's level (LIGHT_LEVEL; the app's Airport light brightness, C60) and its quad widened for its aureole in fog, with graphics DebugCapture bits 6 and 7 (the add-on's buffer of 32 MB or more); the lights' records to the debug buffer on the add-on's read for the airport glow map (LIGHT_READ_BIT) and the map's anchor; on capture as the entry below"
+    },
+    {
+      "entry": "vh_billboard_lights",
+      "kind": "light_points",
       "crcs": "all",
+      "except_crcs": ["0xc4f62a43", "0x3c3e6091"],
       "developer": true,
       "note": "the light points' quads (aircraft, runway, approach and other lights): developers only (the ground lighting's study): on capture every light point the sim draws (its record in the sim's buffer and the vertex shader's outputs) to the debug buffer (LIGHT_POINT_REGION, graphics DebugCapture bits 0, 6, 7), from each light's first vertex; the shader's own output unchanged (tools/light_points_view.py)"
     },
@@ -182,8 +188,7 @@
       "entry": "vh_macro_lights",
       "kind": "light_points",
       "crcs": "all",
-      "developer": true,
-      "note": "the ground's light points seen from afar: developers only (the ground lighting's study): on capture every light point the sim draws (its record in the sim's buffer and the vertex shader's outputs) to the debug buffer (LIGHT_POINT_REGION, graphics DebugCapture bits 0, 6, 7), from each light's first vertex; the shader's own output unchanged (tools/light_points_view.py)"
+      "note": "the ground's light points seen from afar (floodlights, street lamps, signs): their records to the debug buffer on the add-on's read for the airport glow map (LIGHT_READ_BIT); on capture every light point the sim draws (its record in the sim's buffer and the vertex shader's outputs) to the debug buffer (LIGHT_POINT_REGION, graphics DebugCapture bits 0, 6, 7), from each light's first vertex; the shader's own output unchanged (tools/light_points_view.py)"
     },
     {
       "entry": "ph_deferred_omni_volumetric_spot",
@@ -280,12 +285,10 @@
       "crcs": ["0x5317b8af"],
       "args": {
         "world_only": false,
-        "distance": "light"
-      },
-      "developer_args": {
+        "distance": "light",
         "aureole": true
       },
-      "note": "the airport list's light points (runway, taxiway and approach lights): dimmed by the fog over the light's own distance; developers: with their aureoles in fog (LIGHT_AUREOLE)"
+      "note": "the airport list's light points (runway, taxiway and approach lights): dimmed by the fog over the light's own distance, with their aureoles in fog (LIGHT_AUREOLE)"
     },
     {
       "entry": "ph_macro_lights",
