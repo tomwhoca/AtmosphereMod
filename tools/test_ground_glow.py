@@ -242,15 +242,18 @@ def main():
         l_plane = lrng.uniform(-0.02, 0.02, (LANES, 2))
         l_uv = lrng.uniform(-0.02, 1.02, (LANES, 2))
         l_uv[:8] = [(0.0, 0.0), (1.0, 1.0), (0.5 / nx_, 0.5 / ny_), (1 - 0.5 / nx_, 1 - 0.5 / ny_)] * 2
-        l_d = lrng.normal(size=(LANES, 3))
-        l_d /= np.linalg.norm(l_d, axis=1, keepdims=True)
+        # (a view: three rows at right angles, the view's row the longest; the projection's scales)
+        l_rot = np.linalg.qr(lrng.normal(size=(3, 3)))[0].astype(F)
+        l_170, l_171 = F(1.21), F(2.15)
         l_s = lrng.choice([0.3, 4.0, 40.0, P.LAMP_S_END], LANES) * lrng.uniform(0.2, 1, LANES)
         l_s[:4] = P.LAMP_S_END
         l_al = lrng.uniform(0, 1, LANES)
         l_al[::7] = 1.0
         l_seeds = {"%mod.lmn.lu": l_uv[:, 0].astype(F), "%mod.lmn.lv": l_uv[:, 1].astype(F), "%mod.lmn.ls": l_s.astype(F),
                    "%mod.lmn.lal": l_al.astype(F), "%mod.lmn.lh0": l_eye.astype(F), "%mod.lmn.lh1": l_plane[:, 0].astype(F),
-                   "%mod.lmn.lh2": l_plane[:, 1].astype(F), **{f"%mod.lmn.ld{c}": l_d[:, c].astype(F) for c in range(3)}}
+                   "%mod.lmn.lh2": l_plane[:, 1].astype(F), "%mod.lmn.l170": np.full(LANES, l_170, F),
+                   "%mod.lmn.l171": np.full(LANES, l_171, F),
+                   **{f"%mod.lmn.lr{r}{c}": np.full(LANES, l_rot[r, c], F) for r in range(3) for c in range(3)}}
 
         def lat_buffer(word0=P.GLOW_LAT_MAGIC16 << 16 | frame, mark=None):
             w = np.zeros((P.GLOW_LAT_REGION + P.GLOW_LAT_HEADER) // 4 + nodes.size, np.uint32)
@@ -265,7 +268,8 @@ def main():
         lgot = np.stack(lout[:3], 1).astype(float)
         f32 = lambda a: a.astype(F).astype(float)  # noqa: E731
         lwant = np.stack([LAT.read(nodes.astype(float), f32(l_eye[i:i + 1])[0], f32(l_plane[i]), f32(l_uv[i:i + 1]),
-                                   f32(l_d[i:i + 1]), f32(l_s[i:i + 1]), f32(l_al[i:i + 1]))[0][0] for i in range(LANES)])
+                                   f32(l_s[i:i + 1]), f32(l_al[i:i + 1]), l_rot.astype(float), float(l_170),
+                                   float(l_171))[0][0] for i in range(LANES)])
         lerr = np.abs(lgot - lwant) / (np.abs(lwant) + 1e-3 * lwant.max())
         check(f"{name}: the lattice's light at {LANES} pixels, as the model's", np.isfinite(lgot).all() and lerr.max() < 2e-3,
               f"worst {lerr.max():.5f}")

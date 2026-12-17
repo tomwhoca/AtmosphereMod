@@ -198,12 +198,12 @@ def main():
             s = np.clip(L.tau_inverse(ptau, -np.log(np.maximum(1 - lost * (i + 0.5) / pieces, 1e-30))), 0, s1)
             fine = fine + field(pd * s[:, None])
         fine = fine * (lost / pieces * strength / (4 * math.pi))[:, None]
-        got, share = L.read(nodes, eye_h, plane[1:], pu, pd, s1, np.ones(m))
+        got, share = L.read(nodes, eye_h, plane[1:], pu, s1, np.ones(m), rows.astype(F).astype(float), float(F(sx)), float(F(sy)))
         err = np.abs(got - fine).max(1) / fine.max()
         check(f"{name}: read at a pixel's depth, the lattice is the light along the pixel's view (the fog between "
-              "the nodes bilinear)", np.percentile(err, 99) < 0.02 and err.max() < 0.12,
+              "the nodes bilinear)", np.percentile(err, 99) < 0.01 and err.max() < 0.03,
               f"99 % of the pixels within {np.percentile(err, 99) * 100:.2f} % of the brightest, the worst {err.max() * 100:.1f} %")
-        half, _ = L.read(nodes, eye_h, plane[1:], pu, pd, s1, 0.5 * share)
+        half, _ = L.read(nodes, eye_h, plane[1:], pu, s1, 0.5 * share, rows.astype(F).astype(float), float(F(sx)), float(F(sy)))
         check(f"{name}: where the clouds' alpha is under the fog's share, the light less by as much",
               np.allclose(half, 0.5 * got, rtol=1e-6, atol=1e-9 * fine.max())
               and np.abs(share - lost).max() < 0.05, f"the lattice's share within {np.abs(share - lost).max():.4f} of the view's")

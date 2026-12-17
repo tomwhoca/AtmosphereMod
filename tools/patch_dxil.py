@@ -11667,14 +11667,18 @@ def glow_point(gg: Emitter, uav: str, p: list, frame: tuple, weight: str) -> lis
     return total
 
 
-def glow_lattice_read(em: Emitter, uav: str, head: list, uv: tuple, d: list, s1: str, alpha: str) -> list[str]:
+def glow_lattice_read(em: Emitter, uav: str, head: list, uv: tuple, view: tuple, s1: str, alpha: str) -> list[str]:
     """The airport glow at a pixel from the lattice (GLOW_LAT_*; shaders/src/glow_lattice.hlsl wrote it this frame):
-    the four nodes about screen place uv at the two depths about the pixel's own, s1 along its ray d, times min(1,
-    alpha / the fog's share there) (alpha: the clouds' at the pixel). head: the lattice's header's words 1-3 (the
-    camera above the plane, the plane's slopes). Every index is clamped into the lattice."""
+    the four nodes about screen place uv, each at the two depths about the pixel's distance s1 along the node's own
+    view, times min(1, alpha / the fog's share there) (alpha: the clouds' at the pixel). head: the lattice's header's
+    words 1-3 (the camera above the plane, the plane's slopes); view: Global's rows [134]-[136] (three values each)
+    and [170].x, [171].y, the merge's ray's. Every index is clamped into the lattice.
+    (Until 17 Dec one depths' coordinate for the four, the pixel's own: the coordinate counts the map's slices a view
+    passes, so by the horizon, where the views' ends differ by many, the neighbours were read short of their ends:
+    dark and bright lines along the horizon, captures 1612-1616.)"""
     eye_h, pb, pc = head
+    rows, r170x, r171y = view
     nx, ny, kn = FOG_PROFILE_N[0], FOG_PROFILE_N[1], GLOW_LAT_K
-    rise = em.sub(d[1], em.mad(pc, d[2], em.mul(pb, d[0])))
 
     def slices(h):
         x = em.max(h, -GLOW_LAT_BELOW_M)
@@ -11682,23 +11686,40 @@ def glow_lattice_read(em: Emitter, uav: str, head: list, uv: tuple, d: list, s1:
         return em.select(em.cmp("olt", x, 0.0), em.sub(0.0, mag), mag)
     by_distance = em.mul(em.unary(23, em.mad(s1, 1.0 / GLOW_LAT_S0, 1.0)),
                          GLOW_LAT_K1 * math.log(2.0) / math.log(1.0 + LAMP_S_END / GLOW_LAT_S0))
-    q = em.mad(em.unary(6, em.sub(slices(em.mad(s1, rise, eye_h)), slices(eye_h))), GLOW_LAT_BETA, by_distance)
-    qc = em.min(em.max(q, 0.0), kn - 1.0)
-    k0 = em.new(f"fptoui float {em.min(qc, kn - 2.0)} to i32")
-    fk = em.sub(qc, em.new(f"uitofp i32 {k0} to float"))
-    cells, fr = [], []
-    for x, n in zip(uv, (nx, ny)):
+    eye_k = slices(eye_h)
+    cells, fr, part_ray = [], [], []
+    for axis, (x, n) in enumerate(zip(uv, (nx, ny))):
         gc = em.max(em.min(em.mad(x, float(n), -0.5), n - 1.0), 0.0)
         i0 = em.new(f"fptoui float {gc} to i32")
         i1 = em.new(f"select i1 {em.new(f'icmp ult i32 {i0}, {n - 1}')}, i32 {em.new(f'add i32 {i0}, 1')}, i32 {i0}")
         cells.append((i0, i1))
         fr.append(em.sub(gc, em.new(f"uitofp i32 {i0} to float")))
+        # the nodes' views' parts: the row's share of the unnormalised ray (the merge's own: rows[0] ax + rows[1] ay
+        # + rows[2]) at the node's centre
+        both = []
+        for i in (i0, i1):
+            centre = em.new(f"uitofp i32 {i} to float")
+            if axis == 0:
+                a_ = em.div(em.mad(centre, 2.0 / n, 1.0 / n - 1.0), r170x)
+                both.append([em.mul(rows[0][c], a_) for c in range(3)])
+            else:
+                a_ = em.div(em.mad(centre, -2.0 / n, 1.0 - 1.0 / n), r171y)
+                both.append([em.mad(rows[1][c], a_, rows[2][c]) for c in range(3)])
+        part_ray.append(both)
     gu, gv = em.sub(1.0, fr[0]), em.sub(1.0, fr[1])
     bil = [em.mul(gu, gv), em.mul(fr[0], gv), em.mul(gu, fr[1]), em.mul(fr[0], fr[1])]
-    w_near = em.sub(1.0, fk)
-    koff = em.new(f"add i32 {em.new(f'shl i32 {k0}, 4')}, {GLOW_LAT_REGION + GLOW_LAT_HEADER}")
     total = [None] * 4
     for n_, (jy, ix) in enumerate(((0, 0), (0, 1), (1, 0), (1, 1))):
+        # the node's view's climb per metre above the plane, the depths' coordinate of the pixel's distance along it
+        du = [em.add(part_ray[0][ix][c], part_ray[1][jy][c]) for c in range(3)]
+        il = em.unary(25, em.max(em.mad(du[2], du[2], em.mad(du[1], du[1], em.mul(du[0], du[0]))), 1e-30))
+        rise = em.mul(em.sub(du[1], em.mad(pc, du[2], em.mul(pb, du[0]))), il)
+        q = em.mad(em.unary(6, em.sub(slices(em.mad(s1, rise, eye_h)), eye_k)), GLOW_LAT_BETA, by_distance)
+        qc = em.min(em.max(q, 0.0), kn - 1.0)
+        k0 = em.new(f"fptoui float {em.min(qc, kn - 2.0)} to i32")
+        fk = em.sub(qc, em.new(f"uitofp i32 {k0} to float"))
+        w_near = em.sub(1.0, fk)
+        koff = em.new(f"add i32 {em.new(f'shl i32 {k0}, 4')}, {GLOW_LAT_REGION + GLOW_LAT_HEADER}")
         node = em.new(f"add i32 {em.new(f'mul i32 {cells[1][jy]}, {nx}')}, {cells[0][ix]}")
         a = em.new(f"add i32 {em.new(f'mul i32 {node}, {kn * 16}')}, {koff}")
         for step, wk in ((0, em.mul(bil[n_], w_near)), (16, em.mul(bil[n_], fk))):
@@ -11876,11 +11897,15 @@ def apply_lamp_merge(ir: Ir) -> str:
     px_end = len(pg.lines)
     vl = Emitter("vl.")
     # (named: the test seeds them)
-    for nm, x in (("lu", u), ("lv", v), ("ls", s1), ("lal", cloud_alpha), *[(f"ld{c}", d[c]) for c in range(3)],
+    for nm, x in (("lu", u), ("lv", v), ("ls", s1), ("lal", cloud_alpha),
+                  *[(f"lr{r}{c}", vl.ext(rows[r], c)) for r in range(3) for c in range(3)],
+                  ("l170", vl.ext(vl.load(g, 170), 0)), ("l171", vl.ext(vl.load(g, 171), 1)),
                   *[(f"lh{c}", l_head[c]) for c in range(3)]):
         vl.lines.append(f"  %mod.lmn.{nm} = fadd fast float {x}, 0.000000e+00")
-    for c, x in enumerate(glow_lattice_read(vl, U, [f"%mod.lmn.lh{c}" for c in range(3)], ("%mod.lmn.lu", "%mod.lmn.lv"),
-                                            [f"%mod.lmn.ld{c}" for c in range(3)], "%mod.lmn.ls", "%mod.lmn.lal")):
+    for c, x in enumerate(glow_lattice_read(
+            vl, U, [f"%mod.lmn.lh{c}" for c in range(3)], ("%mod.lmn.lu", "%mod.lmn.lv"),
+            ([[f"%mod.lmn.lr{r}{c}" for c in range(3)] for r in range(3)], "%mod.lmn.l170", "%mod.lmn.l171"),
+            "%mod.lmn.ls", "%mod.lmn.lal")):
         vl.lines.append(f"  %mod.lmn.vl{c} = fadd fast float {x}, 0.000000e+00")
     taus, _ = emit_profile_taus(pg, U, (u, v), s1, frame, near_sigma, FOG_PROFILE_SMOOTH)
     # ... at most the clouds' own optical depth at this pixel, -ln(1 - alpha) (the merge's: the cloud renderer's at

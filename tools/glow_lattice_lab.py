@@ -117,18 +117,23 @@ def lattice(field, taus, d, eye_h, plane_bc, strength_over_4pi=1.0):
     return out
 
 
-def read(nodes, eye_h, plane_bc, uv, d, s1, alpha):
-    """The merge's light at screen places uv with rays d, depths s1 and the clouds' alpha there: nodes [NY, NX, K, 4]."""
-    rise = d[:, 1] - (plane_bc[0] * d[:, 0] + plane_bc[1] * d[:, 2])
-    q = np.clip(depth_q(s1, eye_h, rise), 0, K - 1)
-    k0 = np.minimum(q.astype(int), K - 2)
-    fk = (q - k0)[:, None]
+def read(nodes, eye_h, plane_bc, uv, s1, alpha, rows, r170x, r171y):
+    """The merge's light at screen places uv, depths s1 (along the pixels' rays) and the clouds' alpha there: nodes
+    [NY, NX, K, 4]. Each of the four nodes about a pixel is read at the pixel's distance along the node's own view
+    (rows, r170x, r171y: rays' arguments): the depths' coordinate of a distance differs from view to view by the
+    heights passed, and one coordinate for the four read the neighbours short of their ends by the horizon (17 Dec,
+    captures 1612-1616: dark and bright lines along it)."""
     gx, gy = np.clip(uv[:, 0] * NX - 0.5, 0, NX - 1), np.clip(uv[:, 1] * NY - 0.5, 0, NY - 1)
     i0, j0 = gx.astype(int), gy.astype(int)
     i1, j1 = np.minimum(i0 + 1, NX - 1), np.minimum(j0 + 1, NY - 1)
     fx, fy = (gx - i0)[:, None], (gy - j0)[:, None]
 
     def at(j, i):
+        d = rays(rows, r170x, r171y, np.stack([(i + 0.5) / NX, (j + 0.5) / NY], 1))
+        rise = d[:, 1] - (plane_bc[0] * d[:, 0] + plane_bc[1] * d[:, 2])
+        q = np.clip(depth_q(s1, eye_h, rise), 0, K - 1)
+        k0 = np.minimum(q.astype(int), K - 2)
+        fk = (q - k0)[:, None]
         return nodes[j, i, k0] * (1 - fk) + nodes[j, i, k0 + 1] * fk
     v = (at(j0, i0) * (1 - fx) + at(j0, i1) * fx) * (1 - fy) + (at(j1, i0) * (1 - fx) + at(j1, i1) * fx) * fy
     return v[:, :3] * np.minimum(1.0, alpha / np.maximum(v[:, 3], 1e-6))[:, None], v[:, 3]
