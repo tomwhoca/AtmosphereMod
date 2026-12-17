@@ -443,6 +443,20 @@ What it can do, inside MSFS's own cloud renderer:
     ray-tracing scene, so it needs the sim's Raytraced Shadows;
   - it takes the place of the sim's light cones. Off, or without Raytraced
     Shadows, the sim's own light cones show and it costs nothing.
+- **Airport lights in fog** (`C64`, on by default):
+  - in fog and mist, each runway, taxiway and approach light gets a soft
+    halo, as the droplets around a real light scatter it;
+  - a lit airport fills the fog around it with a glow you can see from far
+    off, from those lights and from the apron's floodlights, street lamps
+    and signs;
+  - it needs Mod Clouds. Off, the sim's own lights show and it costs
+    nothing but a few steps in the lights' shaders.
+- **Airport light brightness** (`C60`, Automatic by default):
+  - Automatic sets the runway, taxiway and approach lights to a brightness
+    step as a tower would, by day or night and the visibility (after the
+    FAA's tables): low on a clear night, high in fog and by day in poor
+    visibility;
+  - or hold one of five steps, or keep the sim's own lights (MSFS default).
 - **Crisper cloud edges** (`C8`, off by default).
 - **Fix pixelated clouds issue** (`C46`, on by default):
   - MSFS works out one pixel in 16 of its clouds each frame and fills in the
@@ -703,7 +717,8 @@ cloud anchoring.
   running DirectX 12.
 - [ReShade](https://reshade.me) **6.8 or newer, the build "with full add-on
   support"**, installed for `FlightSimulator2024.exe`. The standard ReShade
-  build only loads approved add-ons.
+  build only loads approved add-ons. ReShade 6.9.0 came out on 13 December
+  2026; I haven't tested it yet and don't expect problems with it.
 - Windows 10 or 11 and a DirectX 12 graphics card.
 - Nothing else to download: the installer brings its own Python and
   Microsoft's DirectX Shader Compiler.
@@ -949,6 +964,8 @@ ones you're most likely to touch:
 | `C46` | fix pixelated clouds issue: distant clouds as they come into view (1 = on, 0 = the sim's) |
 | `C34` | structure inside clouds near your aircraft (0 = even) |
 | `C39` | aircraft lights in cloud: 1 = the mod's (needs Raytraced Shadows), 0 = the sim's light cones |
+| `C64` | airport lights in fog: their halos and their glow in the fog (1 = on, 0 = the sim's lights) |
+| `C60` | airport light brightness: 0 = MSFS default, 1 = automatic, 2 to 6 = the steps 1 to 5 held |
 | `C19` | thickness of high, icy clouds (cirrus) |
 | `C20`, `C21` | METAR anchoring: strength (0 = off) and each station's radius (km) |
 | `C23` | cloud types: 0 = every cloud like cumulus, 1 = softer stratiform decks |

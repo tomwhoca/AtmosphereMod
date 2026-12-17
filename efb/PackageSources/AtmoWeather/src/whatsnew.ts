@@ -5,9 +5,41 @@
 /** The release the popup is for, and what it says: change it with every release that has news for the
  * tablet (a release without news leaves it, so nothing shows again). */
 export const WHATS_NEW = {
-  release: "0.9.0",
-  title: "New in AtmosphereMod 0.9.0",
+  release: "0.10.0",
+  title: "New in AtmosphereMod 0.10.0",
   items: [
+    ["Airport lights in fog",
+      "In fog and mist, an airport's lights now light up the fog around them with a soft glow: runway, taxiway "
+      + "and approach lights, the apron's floodlights, street lamps and signs. On by default; you can switch it "
+      + "off under Airport Lights on the Clouds page. It needs Mod Clouds on."],
+    ["Airport light brightness",
+      "The sim has a single brightness for runway, approach and taxiway lights. The mod now sets it by the time "
+      + "of day and the visibility, as a tower would. That happens automatically by default; you can also set "
+      + "one of five brightness steps yourself, or keep the sim's default."],
+    ["Cloud density",
+      "Many of you reported thin clouds turning solid right in front of the aircraft. The cause was two density "
+      + "settings working against each other, so they are now one: Cloud density takes the place of Solid "
+      + "clouds and Visibility inside clouds. You can still get the look you had before by combining Cloud "
+      + "density with Soft cloud edges."],
+    ["In-cloud fog",
+      "Also after many reports: the in-cloud fog no longer reaches the ground, even in very low visibility."],
+    ["Pixelated clouds",
+      "Fix pixelated clouds issue no longer makes distant clouds flicker, and the horizontal cut the sim itself "
+      + "draws just above the horizon is gone as well."],
+    ["Performance",
+      "The more efficient way of working out the airport lights is now used for Aircraft lights in cloud too, "
+      + "so they cost less time."],
+    ["Settings",
+      "Changes made in the app are no longer lost when saving them fails once."],
+  ] as [string, string][],
+};
+
+/** Earlier releases' changes, newest first, folded away under "Changes in previous versions", for those who
+ * skipped a release or two. When WHATS_NEW gets a new release, its items so far go on top here. */
+export const PREVIOUS: { release: string; items: [string, string][] }[] = [
+  {
+    release: "0.9.0",
+    items: [
     ["Aircraft lights in cloud",
       "Your aircraft's lights now light up the cloud and fog around you, with beams shaded by the airframe. "
       + "It's on whenever the sim's Raytraced Shadows are, and you can switch it off under Aircraft Lights on the "
@@ -26,12 +58,8 @@ export const WHATS_NEW = {
       + "you've sent. Thank you for every one of them."],
     ["Faster installer",
       "Installing is several times faster on PCs with four or more cores."],
-  ] as [string, string][],
-};
-
-/** Earlier releases' changes, newest first, folded away under "Changes in previous versions", for those who
- * skipped a release or two. When WHATS_NEW gets a new release, its items so far go on top here. */
-export const PREVIOUS: { release: string; items: [string, string][] }[] = [
+    ],
+  },
   {
     release: "0.8.0",
     items: [
