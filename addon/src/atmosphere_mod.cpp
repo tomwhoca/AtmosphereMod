@@ -346,6 +346,12 @@ std::atomic<float> g_cloud_fill_setting{1.0f};    // C46 as set (the app's switc
 // setting's 0 was off until then); the day's temperature factor (weather::cloud_water_factor) in C33's (until 12 Dec
 // Visibility inside clouds); tunables.ini's C16 and C33 go no further.
 constexpr unsigned kCloudDensityKey = 47;         // C47
+// The lights' steps are kept as steady as a tower keeps them, and as bright as the visibility asks (the user, 17
+// Dec): a higher step after a minute of it asked for (a controller takes his time too, and a pilot who needs
+// more asks: the app's steps), a lower one only once nothing higher has been asked for a good while.
+constexpr float kLightVisSeconds = 20.0f;         // the visibility for the steps: followed over this long
+constexpr float kLightStepUpSeconds = 60.0f;      // a higher step: once asked for this long without a break
+constexpr float kLightStepDownSeconds = 300.0f;   // a lower one: this long, and then the highest asked for in it
 constexpr unsigned kLightModeKey = 60;            // C60 (the app's Airport light brightness; g_light_mode)
 constexpr unsigned kLightFogKey = 64;             // C64 (the app's Airport lights in fog; g_light_fog)
 constexpr float kCloudDensityMax = 3.0f;          // (patch_dxil.py DENSITY_MAX)
@@ -3364,8 +3370,19 @@ void update_light_steps(uint64_t frame)
     if (mode > 0)
     {
         const float sun = weather::sun_elevation_deg(), haze_km = weather::haze_visibility_km();
-        const float sigma = (std::isfinite(haze_km) && haze_km > 0.0f ? 3.0f / (haze_km * 1000.0f) : 0.0f) +
-                            std::max(g_fog_sigma_read.load(std::memory_order_relaxed), 0.0f);
+        // (the extinction followed over kLightVisSeconds: in patchy mist the fog at the camera goes up and down
+        // within seconds. 17 Dec, EDDK at night, 2 to 10 km: the runway's step went 1, 2, 3 and back every half
+        // minute, each change a fade and three or four glow maps: the glow jumped)
+        static float sigma = -1.0f;
+        static int mode_was = -1;
+        static auto then = std::chrono::steady_clock::now();
+        const auto clock = std::chrono::steady_clock::now();
+        const float dt = std::chrono::duration<float>(clock - then).count();
+        then = clock;
+        const float sigma_now = (std::isfinite(haze_km) && haze_km > 0.0f ? 3.0f / (haze_km * 1000.0f) : 0.0f) +
+                                std::max(g_fog_sigma_read.load(std::memory_order_relaxed), 0.0f);
+        const bool fresh = sigma < 0.0f || mode != mode_was || dt > 5.0f;
+        sigma = fresh ? sigma_now : sigma + (sigma_now - sigma) * (1.0f - std::exp(-std::max(dt, 0.0f) / kLightVisSeconds));
         const float vis = sigma > 0.0f ? 3.0f / sigma : 1e6f;
         // (sunset and sunrise with a degree between: no flapping)
         if (std::isfinite(sun))
@@ -3380,6 +3397,42 @@ void update_light_steps(uint64_t frame)
         now[glow_map::kClassPapi] = night ? 3 : 4;
         if (mode > 1)
             now[glow_map::kClassRunway] = now[glow_map::kClassTaxiway] = now[glow_map::kClassPapi] = mode - 1;
+        // (each class by itself; the app's choice, a held step and the first one at once)
+        static std::chrono::steady_clock::time_point up_since[glow_map::kClasses], down_since[glow_map::kClasses];
+        static int down_most[glow_map::kClasses] = {0, 0, 0};
+        const bool at_once = !told || fresh || mode > 1;
+        mode_was = mode;
+        for (int c = 0; c < glow_map::kClasses; ++c)
+        {
+            const auto since = [&](std::chrono::steady_clock::time_point t) { return std::chrono::duration<float>(clock - t).count(); };
+            if (at_once || now[c] == steps[c])
+            {
+                up_since[c] = down_since[c] = clock;
+                down_most[c] = 0;
+            }
+            else if (now[c] > steps[c])
+            {
+                down_since[c] = clock;
+                down_most[c] = 0;
+                if (since(up_since[c]) < kLightStepUpSeconds)
+                    now[c] = steps[c];
+                else
+                    up_since[c] = clock;
+            }
+            else
+            {
+                up_since[c] = clock;
+                down_most[c] = std::max(down_most[c], now[c]);
+                if (since(down_since[c]) < kLightStepDownSeconds)
+                    now[c] = steps[c];
+                else
+                {
+                    now[c] = down_most[c];
+                    down_since[c] = clock;
+                    down_most[c] = 0;
+                }
+            }
+        }
         if (!told || std::memcmp(now, steps, sizeof now) != 0)
         {
             char line[200];
