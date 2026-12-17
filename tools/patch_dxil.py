@@ -10094,7 +10094,23 @@ LIGHT_ANCHOR = LIGHT_POINT_REGION + 32
 # reach x distance (the quad's radius squared goes to the pixel shader as LightPos.w, the sim's own).
 # The add-on's settings at LIGHT_AUREOLE (the light region's header): float strength (0: off), w0 (radians),
 # reach (the tangent of the widened quad's angle), f.
+# The lights' levels (developers, 17 Dec): the airport list's lights brighter or dimmer than the sim's one brightness
+# (real ones are set in steps by the tower, by visibility and day or night: FAA JO 7110.65 3-4). Three floats at
+# LIGHT_LEVEL, a class each (0 or less: not set, 1): LIGHT_CLASS_RUNWAY, the strong lights (the record's intensity
+# from LIGHT_STRONG: runway edge, threshold and end lights 312) and the white ones of any strength (the record's
+# colour bytes r, g from LIGHT_WHITE_RG, b from LIGHT_WHITE_B: a smaller runway's edge lights are 250 250 220 at
+# 16; 17 Dec, captures 1650 / 1651: by strength alone the runway the aircraft stood on was in the taxiways' class),
+# LIGHT_CLASS_TAXIWAY, the others (taxiway centre line green 12, edge lights blue 5, amber 12, red 9-16),
+# LIGHT_CLASS_PAPI, the strong ones with a cut-off plane (kind 0xb, 469: the PAPIs' red and white halves). The
+# vertex shader (widen_light_quads) scales the
+# sprite's colour by its class's: the sprite, its aureole (the pixel shader takes the flux from that colour) and the
+# quad's size follow. The add-on scales the glow map's airport lights alike (glow_map.h light_class).
 LIGHT_AUREOLE = LIGHT_POINT_REGION + 64
+LIGHT_LEVEL = LIGHT_AUREOLE + 16
+LIGHT_CLASS_RUNWAY, LIGHT_CLASS_TAXIWAY, LIGHT_CLASS_PAPI = 0, 1, 2
+LIGHT_STRONG = 100.0
+LIGHT_WHITE_RG, LIGHT_WHITE_B = 200, 128
+LIGHT_KIND_CUT = 0xB
 AUREOLE_FAR_M = 1500.0     # no widened quads beyond (fading over AUREOLE_FAR_FADE_M before)
 AUREOLE_FAR_FADE_M = 300.0
 AUREOLE_FLOOR = 0.0005     # the aureole's radiance (the scene's units, exposed) under which its quad ends
@@ -10228,6 +10244,13 @@ def widen_light_quads(text: str) -> str:
     need(len(glob) == 1, f"{len(glob)} Global cbuffers")
     glob = glob[0]
     t_, r_ = "%dx.types.CBufRet.f32", "%dx.types.ResRet.f32"
+    # the light's record (its position's load: the buffer and the index), for its class
+    rec = [(j, m) for j, l in enumerate(lines[:i]) if (m := re.match(
+        rf"\s+{V} = call %dx\.types\.ResRet\.f32 @dx\.op\.rawBufferLoad\.f32\(i32 139, %dx\.types\.Handle ({V}), "
+        rf"i32 ({V}), i32 0, i8 7, i32 4\)", l))]
+    need(len(rec) == 1, f"{len(rec)} record loads before the radius")
+    rec_h, rec_i = rec[0][1][1], rec[0][1][2]
+    need("@dx.op.rawBufferLoad.i32(" in text, "no rawBufferLoad.i32 declaration")
     new = [lines[i].replace(f"  {name} = ", "  %mod.au.r0 = ", 1),
            f"  %mod.au.c0 = call {t_} @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %mod.ah, i32 0)",
            f"  %mod.au.f0 = extractvalue {t_} %mod.au.c0, 0",
@@ -10239,7 +10262,35 @@ def widen_light_quads(text: str) -> str:
            f"  %mod.au.pr = call {r_} @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle %mod.au.u, i32 "
            f"{LIGHT_AUREOLE}, i32 undef, i8 15, i32 4)",
            f"  %mod.au.reach = extractvalue {r_} %mod.au.pr, 2",
-           "  %mod.au.frame = lshr i32 %mod.au.flags, 16"]
+           "  %mod.au.frame = lshr i32 %mod.au.flags, 16",
+           # the light's class and its level (LIGHT_LEVEL's comment)
+           f"  %mod.au.rw = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle {rec_h}, "
+           f"i32 {rec_i}, i32 12, i8 3, i32 4)",
+           "  %mod.au.rflags = extractvalue %dx.types.ResRet.i32 %mod.au.rw, 0",
+           "  %mod.au.rpower = extractvalue %dx.types.ResRet.i32 %mod.au.rw, 1",
+           "  %mod.au.in = bitcast i32 %mod.au.rpower to float",
+           f"  %mod.au.strong = fcmp fast oge float %mod.au.in, {f32(LIGHT_STRONG)}",
+           "  %mod.au.kind = lshr i32 %mod.au.rflags, 28",
+           f"  %mod.au.cut = icmp eq i32 %mod.au.kind, {LIGHT_KIND_CUT}",
+           "  %mod.au.papi = and i1 %mod.au.strong, %mod.au.cut",
+           f"  %mod.au.lr = call {r_} @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle %mod.au.u, i32 "
+           f"{LIGHT_LEVEL}, i32 undef, i8 7, i32 4)",
+           *[f"  %mod.au.lc{c} = extractvalue {r_} %mod.au.lr, {c}" for c in range(3)],
+           "  %mod.au.cr = and i32 %mod.au.rflags, 255",
+           "  %mod.au.cg0 = lshr i32 %mod.au.rflags, 8",
+           "  %mod.au.cg = and i32 %mod.au.cg0, 255",
+           "  %mod.au.cb0 = lshr i32 %mod.au.rflags, 16",
+           "  %mod.au.cb = and i32 %mod.au.cb0, 255",
+           f"  %mod.au.wr = icmp uge i32 %mod.au.cr, {LIGHT_WHITE_RG}",
+           f"  %mod.au.wg = icmp uge i32 %mod.au.cg, {LIGHT_WHITE_RG}",
+           f"  %mod.au.wbl = icmp uge i32 %mod.au.cb, {LIGHT_WHITE_B}",
+           "  %mod.au.wrg = and i1 %mod.au.wr, %mod.au.wg",
+           "  %mod.au.white = and i1 %mod.au.wrg, %mod.au.wbl",
+           "  %mod.au.rwy = or i1 %mod.au.strong, %mod.au.white",
+           f"  %mod.au.ls = select i1 %mod.au.rwy, float %mod.au.lc{LIGHT_CLASS_RUNWAY}, float %mod.au.lc{LIGHT_CLASS_TAXIWAY}",
+           f"  %mod.au.lp = select i1 %mod.au.papi, float %mod.au.lc{LIGHT_CLASS_PAPI}, float %mod.au.ls",
+           "  %mod.au.lset = fcmp fast ogt float %mod.au.lp, 0.000000e+00",
+           "  %mod.au.lvs = select i1 %mod.au.lset, float %mod.au.lp, float 1.000000e+00"]
     smax = "0.000000e+00"
     for p_ in range(len(FOG_POINTS)):
         a = FOG_REGION + p_ * FOG_POINT_BYTES
@@ -10281,7 +10332,8 @@ def widen_light_quads(text: str) -> str:
             "  %mod.au.ra = fsub fast float %mod.au.e1, %mod.au.e0",
             "  %mod.au.ratio = call float @dx.op.binary.f32(i32 35, float %mod.au.ra, float 0.000000e+00)",
             f"  %mod.au.l0 = call float @dx.op.binary.f32(i32 35, float {colour[1]}, float {colour[2]})",
-            f"  %mod.au.lum = call float @dx.op.binary.f32(i32 35, float {colour[0]}, float %mod.au.l0)",
+            f"  %mod.au.lum0 = call float @dx.op.binary.f32(i32 35, float {colour[0]}, float %mod.au.l0)",
+            "  %mod.au.lum = fmul fast float %mod.au.lum0, %mod.au.lvs",
             f"  %mod.au.g = call {t_} @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle {glob}, i32 86)",
             f"  %mod.au.g86 = extractvalue {t_} %mod.au.g, 0",
             "  %mod.au.t1 = fadd fast float %mod.au.tau, 1.000000e+00",
@@ -10314,8 +10366,21 @@ def widen_light_quads(text: str) -> str:
             "  %mod.au.wide = call float @dx.op.binary.f32(i32 35, float %mod.au.r0, float %mod.au.q3)",
             "  br label %mod.au.join", "",
             "mod.au.join:",
-            f"  {name} = phi float [ %mod.au.wide, %mod.au.go ], [ %mod.au.r0, %{label} ]"]
+            f"  {name} = phi float [ %mod.au.wide, %mod.au.go ], [ %mod.au.r0, %{label} ]",
+            f"  %mod.au.lv = phi float [ %mod.au.lvs, %mod.au.go ], [ 1.000000e+00, %{label} ]"]
     rest = [re.sub(rf", %{label} \]", ", %mod.au.join ]", l) if " = phi " in l else l for l in lines[i + 1:]]
+    # the sprite's colour (the output Color's r g b) times the level
+    sig = re.search(r"; Output signature:.*?\n;\s*\n(.*?)\n;\s*\n", text, re.S)
+    need(sig, "no output signature")
+    col = [int(m[1]) for l in sig[1].split("\n") if (m := re.match(r"; Color\s+0\s+xyzw\s+(\d+)\s+NONE\s+float", l))]
+    need(len(col) == 1, f"{len(col)} Color outputs")
+    done = 0
+    for j, l in enumerate(rest):
+        m = re.match(rf"(\s+call void @dx\.op\.storeOutput\.f32\(i32 5, i32 {col[0]}, i32 0, i8 ([012]), float )([^)]+)(\).*)", l)
+        if m:
+            rest[j] = f"  %mod.au.oc{m[2]} = fmul fast float {m[3]}, %mod.au.lv\n{m[1]}%mod.au.oc{m[2]}{m[4]}"
+            done += 1
+    need(done == 3, f"{done} stores of the colour")
     return "\n".join(lines[:i] + new + rest)
 
 

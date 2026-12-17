@@ -24,6 +24,9 @@ import patch_dxil as P  # noqa: E402
 failures = 0
 
 
+COLOUR = re.compile(r"storeOutput\.f32\(i32 5, i32 1, i32 0, i8 [012], ")  # (the airport list's Color r g b)
+
+
 def check(what: str, ok: bool) -> None:
     global failures
     failures += not ok
@@ -54,6 +57,7 @@ def test_variants() -> None:
             continue
         back = asm.disassemble(code)
         stock, new = code_lines(text), code_lines(ir)
+        widened_colour = "the quads widened" in note
         if "the quads widened" in note:
             # (the airport list's: the radius goes through the aureole's block, tools/test_light_aureole.py's; its phi
             # is renamed, the join takes its name and the block's place in the later phis)
@@ -63,6 +67,12 @@ def test_variants() -> None:
                 new = [l.replace("  %mod.au.r0 = phi", f"  {r[1]} = phi") if l.startswith("  %mod.au.r0 = phi") else
                        l.replace(", %mod.au.join ]", f", {r[2]} ]") if " = phi " in l and "%mod.au." not in l.split(" = ")[0]
                        else l for l in new if l != r[0]]
+                # (and the colour's three outputs go through the lights' level, LIGHT_LEVEL: the sim's values there)
+                was = dict(m.groups() for l in new for m in [re.fullmatch(
+                    r"  (%mod\.au\.oc[012]) = fmul fast float (%\d+), %mod\.au\.lv", l)] if m)
+                check(f"{name}: the colour's three outputs through the level", len(was) == 3)
+                new = [re.sub(r"float (%mod\.au\.oc[012])\)", lambda m: f"float {was[m[1]]})", l) for l in new
+                       if not l.startswith("  %mod.au.oc")]
         k = 0
         for line in new:
             if k < len(stock) and line == stock[k]:
@@ -129,7 +139,9 @@ def test_variants() -> None:
                       for v in turn))
         check(f"{name}: declares UAVs at every stage, outputs as the sim's",
               "UAVs at every shader stage" in back
-              and [l for l in code_lines(back) if "storeOutput" in l] == [l for l in stock if "storeOutput" in l])
+              and [l for l in code_lines(back) if "storeOutput" in l and not (widened_colour and COLOUR.search(l))]
+              == [l for l in stock if "storeOutput" in l and not (widened_colour and COLOUR.search(l))]
+              and (not widened_colour or sum(bool(COLOUR.search(l)) for l in code_lines(back)) == 3))
 
 
 def test_flags() -> None:

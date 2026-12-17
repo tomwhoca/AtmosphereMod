@@ -31,9 +31,10 @@ def check(name, ok, detail=""):
     print(("ok   " if ok else "FAIL ") + name + (f": {detail}" if detail else ""))
 
 
-def buffer(strength=1.5, w0=math.radians(1.5), reach=0.07, f=0.5, sigma=None, frame=0):
+def buffer(strength=1.5, w0=math.radians(1.5), reach=0.07, f=0.5, sigma=None, frame=0, levels=(0.0, 0.0, 0.0)):
     w = np.zeros(P.LIGHT_POINT_REGION // 4 + 32, np.uint32)
     w[P.LIGHT_AUREOLE // 4:P.LIGHT_AUREOLE // 4 + 4] = np.array([strength, w0, reach, f], F).view(np.uint32)
+    w[P.LIGHT_LEVEL // 4:P.LIGHT_LEVEL // 4 + 3] = np.array(levels, F).view(np.uint32)
     for p, s in enumerate(sigma or ()):
         a = (P.FOG_REGION + p * P.FOG_POINT_BYTES) // 4
         w[a] = np.array([s], F).view(np.uint32)[0]
@@ -126,6 +127,7 @@ def pixel_shader(asm):
     tex = np.abs(uv).max(1) * (1 + 1 / (0.04 * d + 0.2)) * 0.01
     check("the stock sprite only inside the flare texture", ((inside > 0) == (tex <= 0.5)).all()
           and 20 < (inside > 0).sum() < LANES - 20)
+    check("no level in the pixel shader (the vertex shader's)", ".lv" not in patched and str(P.LIGHT_LEVEL) not in patched)
 
 
 def vertex_shaders(asm):
@@ -140,18 +142,28 @@ def vertex_shaders(asm):
             continue
         name = re.search(r"^  (%\d+) = phi float \[ %mod\.au\.wide, %mod\.au\.go \], \[ %mod\.au\.r0, %(\d+) \]$", patched, re.M)
         check(f"{crc}: the radius joins the widened and the sim's", bool(name)
-              and f", %{name[2]} ]" not in patched[patched.index("mod.au.join:"):].replace(name[0], "")
+              and f", %{name[2]} ]" not in re.sub(r"\n  %mod\.au\.lv = phi [^\n]*", "", patched[patched.index("mod.au.join:"):].replace(name[0], ""))
               and "the quads widened" in note)
         d2 = re.search(r"^  %mod\.au\.d = call float @dx\.op\.unary\.f32\(i32 24, float (%\d+)\)$", patched, re.M)[1]
         cols = re.search(r"^  %mod\.au\.l0 = call float @dx\.op\.binary\.f32\(i32 35, float (%\d+), float (%\d+)\)$", patched, re.M)
-        col0 = re.search(r"^  %mod\.au\.lum = call float @dx\.op\.binary\.f32\(i32 35, float (%\d+), ", patched, re.M)[1]
+        col0 = re.search(r"^  %mod\.au\.lum0 = call float @dx\.op\.binary\.f32\(i32 35, float (%\d+), ", patched, re.M)[1]
         rng = np.random.default_rng(9)
         dist = rng.uniform(5, 2500, LANES)
         r0 = np.where(dist < 1200, 6.2, 0.15)
         colour = rng.uniform(0, 1, (LANES, 3)) * rng.choice([1.0, 30.0, 2000.0], LANES)[:, None]
         g86, k_, w0, reach, f_ = 0.37, 1.0, math.radians(1.0), math.tan(math.radians(12.0)), 0.5
+        # the records' classes: strong ones (runway), strong with a cut-off plane (PAPI), the others (taxiway)
+        inten = rng.choice([5.0, 12.0, 16.0, 99.0, 100.0, 312.0, 469.0], LANES).astype(F)
+        kind = rng.choice([1, 2, 11], LANES).astype(np.uint32)
+        rgb = rng.choice([[250, 250, 220], [255, 255, 153], [200, 200, 128], [199, 255, 255], [255, 199, 255],
+                          [255, 255, 127], [21, 232, 121], [0, 0, 255], [235, 110, 20], [255, 38, 38]], LANES).astype(np.uint32)
+        white = (rgb[:, 0] >= P.LIGHT_WHITE_RG) & (rgb[:, 1] >= P.LIGHT_WHITE_RG) & (rgb[:, 2] >= P.LIGHT_WHITE_B)
+        cls = np.where(inten >= P.LIGHT_STRONG, np.where(kind == P.LIGHT_KIND_CUT, P.LIGHT_CLASS_PAPI, P.LIGHT_CLASS_RUNWAY),
+                       np.where(white, P.LIGHT_CLASS_RUNWAY, P.LIGHT_CLASS_TAXIWAY))
         seeds = {d2: (dist ** 2).astype(F), "%mod.au.r0": r0.astype(F), "%mod.au.g86": np.full(LANES, g86, F),
-                 col0: colour[:, 0].astype(F), cols[1]: colour[:, 1].astype(F), cols[2]: colour[:, 2].astype(F)}
+                 col0: colour[:, 0].astype(F), cols[1]: colour[:, 1].astype(F), cols[2]: colour[:, 2].astype(F),
+                 "%mod.au.rflags": (kind << 28 | rgb[:, 0] | rgb[:, 1] << 8 | rgb[:, 2] << 16).astype(np.uint32),
+                 "%mod.au.rpower": inten.view(np.uint32)}
         frame = 0x1234
         sig = (0.0, 0.004, 0.012, 0.002)
 
@@ -180,6 +192,29 @@ def vertex_shaders(asm):
               all(np.abs(run(192, b) - r0).max() < 1e-6 for b in (
                   buffer(k_, w0, reach, f_), buffer(k_, w0, reach, f_, sigma=sig, frame=frame - 200),
                   buffer(k_, w0, 0.0, f_, sigma=sig, frame=frame), buffer(0.0, w0, reach, f_, sigma=sig, frame=frame))))
+        # the levels: each class its own, the radius as the model's with the colour times it, 1 where not set
+        lv3 = np.array([3.0, 0.25, 0.0], F)
+
+        def level(flag_bits, buf):
+            e = Ev(patched, {"b0 space50": mod_params(flag_bits | frame << 16)}, dict(seeds), buffer=buf, dxil_minmax=True)
+            return np.broadcast_to(np.asarray(e("%mod.au.lvs")), (LANES,)).astype(float)
+        want_lv = np.where(lv3[cls] > 0, lv3[cls], 1.0)
+        b3 = buffer(k_, w0, reach, f_, sigma=sig, frame=frame - 3, levels=tuple(lv3))
+        check(f"{crc}: each class its level, 1 where not set", (level(192, b3) == want_lv).all()
+              and (level(192, buffer(k_, w0, reach, f_, sigma=sig, frame=frame - 3)) == 1.0).all()
+              and min((cls == c).sum() for c in range(3)) > 20, str([int((cls == c).sum()) for c in range(3)]))
+        peak3 = peak * want_lv
+        theta3 = np.sqrt(np.maximum((np.maximum(peak3 / P.AUREOLE_FLOOR, 1e-20)) ** (2 / 3) - 1, 0) * w2)
+        want3 = np.maximum(r0, np.minimum(dist * theta3 / (1 - P.AUREOLE_EDGE), dist * reach * near))
+        got3 = run(192, b3)
+        check(f"{crc}: the radius with the levels, as the model's", np.abs(got3 - want3).max() < 2e-3 * want3.max()
+              and np.abs(got3 - got).max() > 1.0, f"worst {np.abs(got3 - want3).max():.4f} m")
+        phi = re.search(r"^  %mod\.au\.lv = phi float \[ %mod\.au\.lvs, %mod\.au\.go \], \[ 1\.000000e\+00, %\d+ \]$", patched, re.M)
+        stores = re.findall(r"^  (%mod\.au\.oc[012]) = fmul fast float %\d+, %mod\.au\.lv\n\s+call void @dx\.op\.storeOutput\.f32\("
+                            r"i32 5, i32 1, i32 0, i8 [012], float (%mod\.au\.oc[012])\)", patched, re.M)
+        check(f"{crc}: the colour's three outputs times the level (1 without the buffer), nothing else", bool(phi)
+              and len(stores) == 3 and all(a == b for a, b in stores) and patched.count("%mod.au.lv\n") == 3
+              and patched.count("%mod.au.lv,") == 0, f"{len(stores)} stores")
         go = patched[patched.index("mod.au.go:"):patched.index("mod.au.join:")]
         check(f"{crc}: the buffer read only behind bits 6 and 7, and no write",
               "  br i1 %mod.au.ok, label %mod.au.go, label %mod.au.join" in patched

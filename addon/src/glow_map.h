@@ -90,8 +90,24 @@ inline float half_to_float(uint16_t h)
 // lamps: the lamps' share (kKindLamp records; 0: without them). A lamp's key is 0: never the anchor.
 inline bool is_airport_kind(uint32_t kind) { return (kind & 0xFFu) == kKindAirport && !(kind & kKindMacroBit); }
 inline bool is_lamp_kind(uint32_t kind) { return (kind & 0xFFu) == kKindLamp && (kind & kKindMacroBit); }
+// The airport list's lights' classes, each with its own level (patch_dxil.py LIGHT_LEVEL's comment; the vertex
+// shader's test is this one): the strong lights (runway edge, threshold and end) and the white ones of any strength
+// (a smaller runway's edge lights), the others (taxiway centre lines and edge lights, coloured), and the strong ones
+// with a cut-off plane (the PAPIs).
+constexpr int kClassRunway = 0, kClassTaxiway = 1, kClassPapi = 2, kClasses = 3;
+constexpr float kStrong = 100.0f;
+constexpr uint32_t kKindCut = 0xBu, kWhiteRg = 200, kWhiteB = 128;
+inline int light_class(uint32_t flags, float intensity)
+{
+    if (intensity >= kStrong)
+        return (flags >> 28) == kKindCut ? kClassPapi : kClassRunway;
+    const bool white = (flags & 0xFFu) >= kWhiteRg && ((flags >> 8) & 0xFFu) >= kWhiteRg && ((flags >> 16) & 0xFFu) >= kWhiteB;
+    return white ? kClassRunway : kClassTaxiway;
+}
+
+// levels: the airport lights' power times their class's (nullptr: 1).
 inline std::vector<Light> lights_from_records(const uint32_t *records, size_t count, int frame0 = -1, int frames = 0,
-                                              uint32_t after = 0, float lamps = 1.0f)
+                                              uint32_t after = 0, float lamps = 1.0f, const float *levels = nullptr)
 {
     std::vector<const uint32_t *> rows, lamp_rows;
     std::map<uint32_t, size_t> per_frame;
@@ -141,13 +157,15 @@ inline std::vector<Light> lights_from_records(const uint32_t *records, size_t co
             continue;
         const uint32_t flags = r[kWordRaw + 3];
         const bool flashing = timing[0] != 0.0f || timing[1] != 0.0f || timing[2] != 0.0f;
+        const float level = levels != nullptr ? levels[light_class(flags, intensity)] : 1.0f;
         for (int c = 0; c < 3; ++c)
-            l.power[c] = std::pow(float((flags >> (8 * c)) & 0xFFu) / 255.0f, kGamma) * intensity * (flashing ? 0.5f : 1.0f);
+            l.power[c] = std::pow(float((flags >> (8 * c)) & 0xFFu) / 255.0f, kGamma) * intensity * level *
+                         (flashing ? 0.5f : 1.0f);
         const float dx = half_to_float(uint16_t(r[kWordRaw + 8])), dz = half_to_float(uint16_t(r[kWordRaw + 9]));
-        const float level = std::hypot(dx, dz);
-        if ((flags >> 28) != 1u && level > 0.5f)  // (1: all around)
+        const float flat = std::hypot(dx, dz);
+        if ((flags >> 28) != 1u && flat > 0.5f)  // (1: all around)
         {
-            const float d[3] = {dx / level, 0.2f, dz / level};
+            const float d[3] = {dx / flat, 0.2f, dz / flat};
             float len = 0.0f;
             for (int k = 0; k < 3; ++k)
             {

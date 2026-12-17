@@ -170,6 +170,7 @@ RadarKnobs g_knobs = {};
 bool g_have_knobs = false;
 RadarKnobs g_logged_knobs = { -1.0, -1.0, -1.0, -1.0 };
 AircraftShadow g_shadow;
+float g_sun_elevation_deg = NAN, g_haze_visibility_km = NAN;  // (sun_elevation_deg, haze_visibility_km)
 double g_logged_camera = -1.0;
 ULONGLONG g_shadow_logged = 0;
 double g_ozone_du = NAN;  // the climatology at the aircraft (ozone_climatology.h)
@@ -296,6 +297,7 @@ void update_shadow(const ShadowVars &v)
 {
     double azimuth = 0.0, elevation = 0.0;
     sun_position(v.year, v.day_of_year, v.zulu_s, v.lat, v.lon, azimuth, elevation);
+    g_sun_elevation_deg = static_cast<float>(elevation * 180.0 / kPi);
     // The sim's clock dates the METARs. Set to another time, back or forward (live weather to yesterday's
     // historical, historical back to live, another hour of it), the weather is another: the newest report starts
     // over, and the anchor stations too, and the METARs are asked for again, as after a jump to another place.
@@ -370,6 +372,7 @@ std::string recompute()
     char from[64] = "";
     if (g_haze_stations > 1)
         snprintf(from, sizeof(from), " (+%zu)", g_haze_stations - 1);
+    g_haze_visibility_km = static_cast<float>(3.0 / (sigma + haze::kRayleigh550));
     char summary[160];
     snprintf(summary, sizeof(summary), "%s%s: %s, visibility ~%.0f km, humidity %.0f%%", g_inputs.metar.icao.c_str(),
              from, kinds[static_cast<int>(t.air)], 3.0 / (sigma + haze::kRayleigh550), 100.0 * t.rh);
@@ -1170,6 +1173,18 @@ float cloud_water_factor()
 {
     const std::lock_guard lock(g_mutex);
     return static_cast<float>(cloud_water_factor_locked());
+}
+
+float sun_elevation_deg()
+{
+    const std::lock_guard lock(g_mutex);
+    return g_sun_elevation_deg;
+}
+
+float haze_visibility_km()
+{
+    const std::lock_guard lock(g_mutex);
+    return g_haze_visibility_km;
 }
 
 float ozone_du()

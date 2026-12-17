@@ -49,7 +49,30 @@ export interface SwitchSpec {
   notInPresets?: boolean;
 }
 
-export type Spec = SliderSpec | SwitchSpec;
+/** One of a few named values: a row of buttons, one lit. */
+export interface ChoiceSpec {
+  kind: "choice";
+  key: string;
+  label: string;
+  /** The values in the buttons' order, each with its button's text. */
+  options: { value: number; label: string }[];
+  /** Its description, in paragraphs split at line breaks: what happens in reality, then what the setting does. */
+  tip: string;
+  /** As SliderSpec's. */
+  reality?: boolean;
+  needs?: string;
+  experimental?: boolean;
+  liveWeather?: boolean;
+  /** As SwitchSpec's. */
+  notInPresets?: boolean;
+}
+
+/** A choice's value in words: its option's text (the nearest option's for a value between). */
+export function choiceText(spec: ChoiceSpec, raw: number): string {
+  return spec.options.reduce((best, o) => (Math.abs(o.value - raw) < Math.abs(best.value - raw) ? o : best)).label;
+}
+
+export type Spec = SliderSpec | SwitchSpec | ChoiceSpec;
 
 export interface TabSpec {
   name: string;
@@ -386,6 +409,22 @@ export const TABS: TabSpec[] = [
     ],
   },
   {
+    name: "Airport Lights",
+    settings: [
+      {
+        kind: "choice", key: "C60", label: "Airport light brightness", notInPresets: true,
+        options: [{ value: 0, label: "MSFS default" }, { value: 1, label: "Automatic" }, { value: 2, label: "1" },
+                  { value: 3, label: "2" }, { value: 4, label: "3" }, { value: 5, label: "4" },
+                  { value: 6, label: "5" }],
+        tip: "An airport's lights aren't always equally bright: the tower sets runway, taxiway and approach lights "
+          + "to one of up to five steps. High steps by day and in fog, so the lights show through; low steps on a "
+          + "clear night, so they don't dazzle.\nAutomatic sets the steps as a tower would, from the time of day and "
+          + "the visibility at your aircraft. 1 to 5 hold one step for all airport lights, from the dimmest to the "
+          + "brightest. MSFS default leaves the sim's own lights, equally bright at all times.",
+      },
+    ],
+  },
+  {
     name: "Weather",
     settings: [
       percent("C20", "Clouds follow the METARs",
@@ -415,4 +454,4 @@ export const TABS: TabSpec[] = [
 
 /** The settings presets leave out (notInPresets): the add-on's known_tunable doesn't take them either. */
 export const NOT_IN_PRESETS: readonly string[] = TABS.reduce<string[]>(
-  (all, t) => all.concat(t.settings.filter((s) => s.kind === "switch" && s.notInPresets).map((s) => s.key)), []);
+  (all, t) => all.concat(t.settings.filter((s) => s.kind !== "slider" && s.notInPresets).map((s) => s.key)), []);

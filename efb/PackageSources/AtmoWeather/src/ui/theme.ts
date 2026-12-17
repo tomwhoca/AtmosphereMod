@@ -316,6 +316,13 @@ export const UI_CSS = units(`
   background: var(--knob-off); box-shadow: 0 1u 3u rgba(0, 0, 0, 0.2); }
 .atmo-ui .switch.on { background: rgb(var(--acc)); }
 .atmo-ui .switch.on::after { left: 21u; background: #ffffff; }
+/* a choice: its options in one rounded bar, the chosen one lit; on a line of its own under the setting's name (seven
+   options don't fit beside it on the small tablet) */
+.atmo-ui .row .choicectl { flex: 1 1 100%; max-width: 100%; margin-top: 6u; }
+.atmo-ui .choice { display: flex; flex: 1 1 auto; box-sizing: border-box; max-width: 100%; border-radius: 15u; padding: 3u; background: var(--switch-off); }
+.atmo-ui .choice .opt { flex: 1 1 auto; padding: 6u 6u; border-radius: 12u; font-size: 13u; line-height: 14u;
+  text-align: center; white-space: nowrap; cursor: pointer; color: var(--text); }
+.atmo-ui .choice .opt.on { background: rgb(var(--acc)); color: #ffffff; }
 /* (the mod's own switch: always the sky's cerulean, whatever the page's colour) */
 .atmo-ui .modrow .switch.on { background: rgb(var(--sky)); }
 /* the value bar: minus | the bar, a pill filled to the value, the value written inside it, ticks behind | plus */

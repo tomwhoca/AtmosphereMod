@@ -67,6 +67,12 @@ float freezing_level_m();
 // NAN until a METAR with a temperature arrives. Any thread.
 float cloud_water_factor();
 
+// For the airport lights' steps (developers): the sun's height at the aircraft (degrees, from the sim's UTC and
+// position; NAN until the feed has the aircraft) and the haze's visibility there as drawn (km, 3 / the surface
+// extinction, the app's weather line's; NAN until a METAR counts). Any thread.
+float sun_elevation_deg();
+float haze_visibility_km();
+
 // Total ozone (Dobson units) over the aircraft, from the climatology
 // (ozone_climatology.h) at its latitude and the sim's date. NAN until the feed
 // has the aircraft. Any thread.

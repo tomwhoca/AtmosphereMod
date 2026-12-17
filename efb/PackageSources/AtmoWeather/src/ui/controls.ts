@@ -3,7 +3,7 @@
 // setting's row (its name, its help on request, its control, a reset to the shipped default). Mouse events only:
 // the tablet's engine has no pointer events.
 
-import { SliderSpec, Spec, TABS } from "../specs";
+import { ChoiceSpec, SliderSpec, Spec, TABS } from "../specs";
 import { h, Scope, Value } from "./dom";
 import { Host } from "./host";
 import { icon } from "./icons";
@@ -21,6 +21,27 @@ export function switchEl(scope: Scope, on: Value<boolean>, toggle: () => void): 
     toggle();
   });
   return el;
+}
+
+/** A choice: a row of buttons, the one at `value` lit; `pick` on a click on another. */
+export function choiceEl(scope: Scope, spec: ChoiceSpec, value: Value<number>, pick: (v: number) => void): HTMLElement {
+  const opts = spec.options.map((o) => {
+    const el = h("div", { class: "opt", text: o.label });
+    scope.listen(el, "click", (e) => {
+      e.stopPropagation();
+      if (value.get() !== o.value) {
+        pick(o.value);
+      }
+    });
+    return el;
+  });
+  scope.add(value.watch((v) => opts.forEach((el, i) => {
+    const cls = `opt${spec.options[i].value === v ? " on" : ""}`;
+    if (el.className !== cls) {
+      el.className = cls;
+    }
+  })));
+  return h("div", { class: "choice" }, ...opts);
 }
 
 /** A button; `enabled` greys it out and ignores clicks while false. */
@@ -476,6 +497,11 @@ export function settingRow(scope: Scope, store: Store, spec: Spec): HTMLElement 
     row.appendChild(h("div", { class: "control switchctl" },
                       switchEl(scope, on, () => store.set(spec.key, on.get() ? 0 : 1))));
     refresh.push(() => on.set(store.raw(spec.key) > 0));
+  } else if (spec.kind === "choice") {
+    const value = new Value(Math.round(store.raw(spec.key)));
+    row.appendChild(h("div", { class: "control choicectl" },
+                      choiceEl(scope, spec, value, (v) => store.set(spec.key, v))));
+    refresh.push(() => value.set(Math.round(store.raw(spec.key))));
   } else {
     const s = spec as SliderSpec;
     const display = new Value(s.toDisplay(store.raw(s.key)));

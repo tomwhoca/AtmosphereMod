@@ -305,6 +305,7 @@ constexpr uint32_t kLightAnchor = kLightPointRegion + 32;
 // The lights' aureoles in fog (developers; patch_dxil.py LIGHT_AUREOLE): float strength, width (radians), reach (the
 // widened quad's angle's tangent), forward share
 constexpr uint32_t kLightAureole = kLightPointRegion + 64;
+constexpr uint32_t kLightLevel = kLightAureole + 16;  // (patch_dxil.py LIGHT_LEVEL; uploaded with the aureoles' settings)
 constexpr uint32_t kGlowReadbackBytes = (kLightPointSlots + 1) * kLightPointBytes;
 constexpr uint32_t kLightReadBit = 1u << 3;   // graphics DebugCapture (LIGHT_READ_BIT)
 constexpr uint32_t kGroundGlowBit = 1u << 4;  // graphics DebugCapture (GROUND_GLOW_BIT)
@@ -345,6 +346,7 @@ std::atomic<float> g_cloud_fill_setting{1.0f};    // C46 as set (the app's switc
 // setting's 0 was off until then); the day's temperature factor (weather::cloud_water_factor) in C33's (until 12 Dec
 // Visibility inside clouds); tunables.ini's C16 and C33 go no further.
 constexpr unsigned kCloudDensityKey = 47;         // C47
+constexpr unsigned kLightModeKey = 60;            // C60 (the app's Airport light brightness; g_light_mode)
 constexpr float kCloudDensityMax = 3.0f;          // (patch_dxil.py DENSITY_MAX)
 constexpr float kCloudDensityLeast = 1.0e-4f;     // (a shell of RIM_SHELL_MAX (1 - 1e-4): the thickest)
 std::atomic<float> g_cloud_density{1.0f};
@@ -766,6 +768,27 @@ resource g_aureole_upload = {};                // the aureoles' settings on thei
 std::atomic<float> g_aureole_strength{0.0f};   // C50 (developers): 0 off
 std::atomic<float> g_aureole_width{1.5f};      // C51: the forward peak's width in clear air's limit, degrees
 std::atomic<float> g_aureole_reach{4.0f};      // C52: how far around a light its quad reaches in fog, degrees
+// C57, C58, C59 (developers, 17 Dec): the airport list's lights' levels, factors on the sim's one brightness (real
+// ones are set in steps; to find the steps' look), by class (glow_map.h light_class): the runway's strong lights,
+// the taxiways' and the other weak ones, the PAPIs. The floats at kLightLevel: the lights' vertex shader scales the
+// sprite's colour (the aureole and the quad follow); the glow map's airport lights are built with them.
+std::atomic<float> g_light_levels[glow_map::kClasses] = {1.0f, 1.0f, 1.0f};
+// The lights' steps by themselves (developers; update_light_steps): C60 = 1 sets each class's step as a tower would,
+// by day or night and the visibility (FAA JO 7110.65 3-4: TBL 3-4-8 runway lights, 3-4-12 taxiway lights, 3-4-4 PAPI),
+// a level of C61 ^ (the step - C62) each, times C57-C59. C61: a step's factor (the real lamps' is about 5; a screen
+// holds less), C62: the step the sim's own brightness stands for at night. By day times C63 (the sim's lights are
+// set for the night: by day in fog they are all but gone; 17 Dec, captures 1656-1658: 5 faint, 10 there, 25 right
+// for step 5), coming in from the sun at the horizon to kLightDayFull up, and at most kLightDayMax (the user: more and the
+// approach lights' glow is too strong).
+// C60, the app's Airport light brightness: 0 the sim's own lights, 1 the steps by themselves, 2-6 the steps 1-5 held
+// for every class (by day with the day's boost too). Under a step of C62 a step's factor is kLightStepDown (17 Dec,
+// capture 1677: a clear night's runway lights at 0.2 were fainter than the taxiway's; the user: 0.5 looks better).
+std::atomic<int> g_light_mode{0};
+constexpr float kLightStepDown = 1.4142f;
+std::atomic<float> g_light_step_factor{2.236f}, g_light_step_ref{3.0f}, g_light_day_boost{5.0f};
+constexpr float kLightDayMax = 25.0f, kLightDayFull = 2.0f;
+std::atomic<float> g_light_now[glow_map::kClasses] = {1.0f, 1.0f, 1.0f};  // the levels in use (the present thread's)
+std::atomic<float> g_fog_sigma_read{0.0f};  // the fog's extinction at the camera (1/m), of the glow's last read
 device *g_debug_device = nullptr;  // the debug resources belong to it (the game's device)
 // The cloud tunables' ring (upload heap, mapped while it exists) and the GPU address of the slot written last:
 // 0 until the first write, and then compute replacements stay unbound (their shaders would read an unset CBV).
@@ -1627,6 +1650,12 @@ void reload(device *dev)
     g_aureole_strength.store(std::max(load_tunable('C', 50, 0.0f), 0.0f), std::memory_order_relaxed);  // (developers: the lights' aureoles)
     g_aureole_width.store(std::clamp(load_tunable('C', 51, 1.5f), 0.1f, 20.0f), std::memory_order_relaxed);
     g_aureole_reach.store(std::clamp(load_tunable('C', 52, 4.0f), 0.0f, 20.0f), std::memory_order_relaxed);
+    for (int c = 0; c < glow_map::kClasses; ++c)
+        g_light_levels[c].store(std::clamp(load_tunable('C', 57 + c, 1.0f), 0.01f, 100.0f), std::memory_order_relaxed);
+    g_light_mode.store(std::clamp(int(std::lround(load_tunable('C', 60, 0.0f))), 0, 6), std::memory_order_relaxed);
+    g_light_step_factor.store(std::clamp(load_tunable('C', 61, 2.236f), 1.0f, 5.0f), std::memory_order_relaxed);
+    g_light_day_boost.store(std::clamp(load_tunable('C', 63, 5.0f), 1.0f, 25.0f), std::memory_order_relaxed);
+    g_light_step_ref.store(std::clamp(load_tunable('C', 62, 3.0f), 1.0f, 5.0f), std::memory_order_relaxed);
     g_cloud_tilt_view.store(load_tunable('T', 17, 0.0f) > 0.0f, std::memory_order_relaxed);
     g_cloud_plane_light.store(std::clamp(load_tunable('C', 36, 0.0f), 0.0f, 1.0f), std::memory_order_relaxed);
     g_cloud_tops.store(std::clamp(int(load_tunable('C', 37, 2.0f)), 0, 2), std::memory_order_relaxed);
@@ -2924,6 +2953,7 @@ struct GlowJob
     uint64_t print = 0;
     uint32_t serial = 0;
     float strength = 0.0f, moved = 0.0f, lamps = 1.0f;
+    std::array<float, glow_map::kClasses> levels{1.0f, 1.0f, 1.0f};
     size_t lamp_count = 0;
     glow_map::Light anchor{};
     std::vector<uint32_t> words;
@@ -2942,6 +2972,7 @@ struct GlowState  // (the present thread's)
     size_t count = 0, lamp_count = 0;
     uint32_t serial = 0;
     float strength = 0.0f, lamps = 1.0f;
+    std::array<float, glow_map::kClasses> levels{1.0f, 1.0f, 1.0f};  // the lights' levels of the last map
     glow_map::Light anchor{};
     std::future<GlowJob> job;
 } g_glow;
@@ -2949,7 +2980,7 @@ struct GlowState  // (the present thread's)
 GlowJob build_glow_map(std::vector<uint32_t> records, int frame0, int frames, uint32_t after, size_t read_before,
                        bool have, size_t count, uint32_t serial,
                        float old_strength, glow_map::Light old_anchor, float strength, float old_lamps, float lamps,
-                       size_t old_lamp_count)
+                       size_t old_lamp_count, std::array<float, glow_map::kClasses> levels)
 {
     static glow_map::LampMemory memory;  // (one job at a time: the present thread waits for it)
     // The last map, to take lamps the sim shows later without building it anew: its anchor's place when it was
@@ -2959,12 +2990,19 @@ GlowJob build_glow_map(std::vector<uint32_t> records, int frame0, int frames, ui
     static size_t kept_lamps = 0;
     static uint32_t kept_epoch = 0;
     static bool kept_ok = false;
+    // (the lights' levels are in the map's airport lights: other levels, a whole new map)
+    static std::array<float, glow_map::kClasses> built_levels{1.0f, 1.0f, 1.0f};
+    const bool relevelled = levels != built_levels;
+    if (relevelled)
+        kept_ok = false;
     GlowJob job;
+    job.levels = levels;
     const auto t0 = std::chrono::steady_clock::now();
     // (the airport list's lights, all drawn every frame: they decide. The lamps the sim draws only in or near the
     // view: the read's go to the memory)
     std::vector<glow_map::Light> lights =
-        glow_map::lights_from_records(records.data(), records.size() / glow_map::kRecordWords, frame0, frames, after, lamps);
+        glow_map::lights_from_records(records.data(), records.size() / glow_map::kRecordWords, frame0, frames, after, lamps,
+                                      levels.data());
     const auto first_lamp = std::stable_partition(lights.begin(), lights.end(), glow_map::has_key);
     const std::vector<glow_map::Light> read_lamps(first_lamp, lights.end());
     lights.erase(first_lamp, lights.end());
@@ -3003,10 +3041,11 @@ GlowJob build_glow_map(std::vector<uint32_t> records, int frame0, int frames, ui
             const bool others = other_lights ||
                                 float(more_lamps) > kGlowChangedShare * float(std::max(old_lamp_count, size_t(30)));
             const bool set = strength != old_strength || lamps != old_lamps;
-            if (job.moved < kGlowRecentreM && !set && !others)
+            if (job.moved < kGlowRecentreM && !set && !others && !relevelled)
                 return job;
             job.serial = serial;
-            job.why = set ? "the strength changed" : others ? "the lights changed" : "the camera moved";
+            job.why = relevelled ? "the lights' levels changed" : set ? "the strength changed" : others ? "the lights changed"
+                                                                                                      : "the camera moved";
             // (17 Dec: the lamps come in as the camera turns, a few hundred a read, and each time the whole map
             // was built anew, 2.6-4.5 s of 9700 lights at Lyon. The map is the same where it stands, with the
             // same airport lights and every lamp it had: the new lamps are added to it, and a new strength is
@@ -3069,6 +3108,7 @@ GlowJob build_glow_map(std::vector<uint32_t> records, int frame0, int frames, ui
     // (a whole map: shared among a few threads, the sim keeps most of the cores)
     const unsigned cores = std::thread::hardware_concurrency();
     glow_map::build(all, 0.0f, 0.0f, kept, cores >= 12 ? 4 : cores >= 6 ? 2 : 1);
+    built_levels = levels;
     kept_anchor = *anchor;
     kept_lamps = all_lamps.size();
     kept_epoch = memory.epoch;
@@ -3086,6 +3126,9 @@ void advance_ground_glow(effect_runtime *runtime, uint64_t frame)
     using Step = GlowState::Step;
     const float strength = g_glow_strength.load(std::memory_order_relaxed);
     const float lamps = g_glow_lamps.load(std::memory_order_relaxed);
+    std::array<float, glow_map::kClasses> levels;
+    for (int c = 0; c < glow_map::kClasses; ++c)
+        levels[size_t(c)] = g_light_now[c].load(std::memory_order_relaxed);
     const bool can = g_developer && strength > 0.0f && g_debug_buffer.handle != 0 && g_glow_upload.handle != 0 &&
                      g_glow_readback.handle != 0;
     device *dev = runtime->get_device();
@@ -3098,7 +3141,7 @@ void advance_ground_glow(effect_runtime *runtime, uint64_t frame)
             return;
         }
         const auto now = std::chrono::steady_clock::now();
-        if (g_glow.read_once && strength == g_glow.strength && lamps == g_glow.lamps && std::chrono::duration<double>(now - g_glow.last_read).count() <
+        if (g_glow.read_once && strength == g_glow.strength && lamps == g_glow.lamps && levels == g_glow.levels && std::chrono::duration<double>(now - g_glow.last_read).count() <
                                                                    (g_glow.settled ? kGlowReadSeconds : kGlowUnsettledSeconds))
             return;
         g_glow.read_once = true;
@@ -3126,6 +3169,8 @@ void advance_ground_glow(effect_runtime *runtime, uint64_t frame)
         command_list *cmd = queue->get_immediate_command_list();
         cmd->barrier(g_debug_buffer, resource_usage::unordered_access, resource_usage::copy_source);
         cmd->copy_buffer_region(g_debug_buffer, kLightPointRegion, g_glow_readback, 0, kGlowReadbackBytes);
+        // (and the fog record, for the lights' steps: update_light_steps)
+        cmd->copy_buffer_region(g_debug_buffer, kFogRegion, g_glow_readback, kGlowReadbackBytes, kFogPoints * kFogPointBytes);
         cmd->barrier(g_debug_buffer, resource_usage::copy_source, resource_usage::unordered_access);
         queue->flush_immediate_command_list();
         g_glow.at = frame;
@@ -3138,8 +3183,27 @@ void advance_ground_glow(effect_runtime *runtime, uint64_t frame)
             return;
         g_glow.step = Step::idle;
         void *mapped = nullptr;
-        if (!dev->map_buffer_region(g_glow_readback, 0, kGlowReadbackBytes, map_access::read_only, &mapped) || !mapped)
+        if (!dev->map_buffer_region(g_glow_readback, 0, kGlowReadbackBytes + kFogPoints * kFogPointBytes,
+                                    map_access::read_only, &mapped) || !mapped)
             return;
+        {
+            // the fog at the camera: the strongest of the record's points written in the last 300 presents (without
+            // fog there the record isn't written: 17 Dec, capture 1676, at 2000 a cleared night kept the fog's
+            // step for half a minute)
+            float sigma = 0.0f;
+            const uint32_t now16 = uint32_t(g_frame.load(std::memory_order_relaxed) & 0xFFFF);
+            for (uint32_t p = 0; p < kFogPoints; ++p)
+            {
+                const uint8_t *at = static_cast<const uint8_t *>(mapped) + kGlowReadbackBytes + p * kFogPointBytes;
+                float s;
+                uint32_t stamp;
+                std::memcpy(&s, at, sizeof s);
+                std::memcpy(&stamp, at + 16, sizeof stamp);
+                if ((stamp & 0x10000u) != 0 && ((now16 - (stamp & 0xFFFFu)) & 0xFFFFu) < 300u && std::isfinite(s))
+                    sigma = std::max(sigma, s);
+            }
+            g_fog_sigma_read.store(sigma, std::memory_order_relaxed);
+        }
         // (this read's airport records only: a few thousand of the 65535)
         const uint32_t frame0 = uint32_t(g_glow.read_frame & 0xFFFF), after = g_glow.last_count;
         const uint32_t window = uint32_t(std::min<uint64_t>(g_glow.at - g_glow.read_frame + 1, 0xFFFF));
@@ -3158,7 +3222,7 @@ void advance_ground_glow(effect_runtime *runtime, uint64_t frame)
         dev->unmap_buffer_region(g_glow_readback);
         g_glow.job = std::async(std::launch::async, build_glow_map, std::move(records), int(frame0), int(window),
                                 after, g_glow.read_lights, g_glow.have, g_glow.count, g_glow.serial, g_glow.strength, g_glow.anchor, strength,
-                                g_glow.lamps, lamps, g_glow.have ? g_glow.lamp_count : size_t(0));
+                                g_glow.lamps, lamps, g_glow.have ? g_glow.lamp_count : size_t(0), levels);
         g_glow.step = Step::building;
         return;
     }
@@ -3172,6 +3236,7 @@ void advance_ground_glow(effect_runtime *runtime, uint64_t frame)
     {
         g_glow.strength = job.strength;
         g_glow.lamps = job.lamps;
+        g_glow.levels = job.levels;
     }
     if (!job.lights)
     {
@@ -3216,11 +3281,102 @@ void advance_ground_glow(effect_runtime *runtime, uint64_t frame)
     event(reshade::log::level::info, line);
 }
 
+// The airport lights' steps (developers, C60): each class's step by day or night and the visibility, as the FAA's
+// tables set them (JO 7110.65 ch. 3 s. 4; "when requested" steps aren't used, and by day in good visibility, where
+// a tower has the runway lights off, the lowest step it uses stays). The visibility: 3 / (the haze's extinction as
+// drawn + the fog's at the camera, of the glow's last read; so the fog counts only with the glow on, C49).
+// A step holds until the visibility is 10 % past its limit (no flapping at a limit); the levels move to their
+// step's over about two seconds, in steps of 3 % (each is an upload, and a new glow map at the end).
+void update_light_steps(uint64_t frame)
+{
+    static int steps[glow_map::kClasses] = {0, 0, 0};
+    static bool night = true, told = false;
+    static float vis_held = -1.0f;
+    static uint64_t last = 0;
+    constexpr float kMile = 1609.344f;
+    float target[glow_map::kClasses];
+    for (int c = 0; c < glow_map::kClasses; ++c)
+        target[c] = g_light_levels[c].load(std::memory_order_relaxed);
+    const int mode = g_developer ? g_light_mode.load(std::memory_order_relaxed) : 0;
+    if (mode > 0)
+    {
+        const float sun = weather::sun_elevation_deg(), haze_km = weather::haze_visibility_km();
+        const float sigma = (std::isfinite(haze_km) && haze_km > 0.0f ? 3.0f / (haze_km * 1000.0f) : 0.0f) +
+                            std::max(g_fog_sigma_read.load(std::memory_order_relaxed), 0.0f);
+        const float vis = sigma > 0.0f ? 3.0f / sigma : 1e6f;
+        // (sunset and sunrise with a degree between: no flapping)
+        if (std::isfinite(sun))
+            night = night ? sun < 0.5f : sun < -0.5f;
+        if (vis_held < 0.0f || vis > vis_held * 1.1f || vis < vis_held / 1.1f)
+            vis_held = vis;
+        const float miles = vis_held / kMile;
+        int now[glow_map::kClasses];
+        now[glow_map::kClassRunway] = night ? (miles < 1.0f ? 4 : miles < 3.0f ? 3 : miles <= 5.0f ? 2 : 1)
+                                            : (miles < 1.0f ? 5 : miles < 2.0f ? 4 : 3);
+        now[glow_map::kClassTaxiway] = night ? (miles < 1.0f ? 4 : 3) : (miles < 1.0f ? 5 : 3);
+        now[glow_map::kClassPapi] = night ? 3 : 4;
+        if (mode > 1)
+            now[glow_map::kClassRunway] = now[glow_map::kClassTaxiway] = now[glow_map::kClassPapi] = mode - 1;
+        if (!told || std::memcmp(now, steps, sizeof now) != 0)
+        {
+            char line[200];
+            snprintf(line, sizeof(line), "the lights' steps: runway %d, taxiway %d, PAPI %d (%s, visibility %.0f m: haze "
+                     "%.1f km, fog %.4g /m)", now[glow_map::kClassRunway], now[glow_map::kClassTaxiway],
+                     now[glow_map::kClassPapi], night ? "night" : "day", double(vis_held), double(haze_km),
+                     double(g_fog_sigma_read.load(std::memory_order_relaxed)));
+            event(reshade::log::level::info, line);
+            std::memcpy(steps, now, sizeof now);
+            told = true;
+        }
+        const float factor = g_light_step_factor.load(std::memory_order_relaxed);
+        const float ref = g_light_step_ref.load(std::memory_order_relaxed);
+        // (the day's share: 0 with the sun under the horizon, 1 from kLightDayFull up. 17 Dec, capture 1660: coming
+        // in from 6 degrees under it, dusk in fog had the lights at 8.8, the aureoles flat white discs; captures
+        // 1665 / 1669: full only at 6 degrees up, the picture was a day's with the share still a quarter)
+        // in quarters, each held for half a degree past its limit: every change of a level is an upload and a new
+        // glow map (17 Dec: followed smoothly, 79 maps in five minutes of dusk)
+        static float day = 0.0f;
+        if (std::isfinite(sun))
+        {
+            const float share = std::clamp(sun / kLightDayFull, 0.0f, 1.0f);
+            const float quarter = std::round(share * 4.0f) / 4.0f;
+            if (quarter != day && (std::fabs(share - day) > 0.125f + 0.1f / kLightDayFull || share == 0.0f || share == 1.0f))
+            {
+                day = quarter;
+                char line[120];
+                snprintf(line, sizeof(line), "the lights' steps: the day's share %.2f (the sun %.2f deg up)", double(day),
+                         double(sun));
+                event(reshade::log::level::info, line);
+            }
+        }
+        const float boost = std::pow(g_light_day_boost.load(std::memory_order_relaxed), day);
+        for (int c = 0; c < glow_map::kClasses; ++c)
+        {
+            const float up = float(steps[c]) - ref;
+            const float level = boost * std::pow(up < 0.0f ? kLightStepDown : factor, up);
+            target[c] *= day > 0.0f ? std::min(level, kLightDayMax) : level;
+        }
+    }
+    else
+        told = false;
+    // (towards the target by at most 3 % every 4 presents: a factor of 2 in about 1.5 s at 60 presents a second)
+    if (frame - last < 4)
+        return;
+    last = frame;
+    for (int c = 0; c < glow_map::kClasses; ++c)
+    {
+        const float t = std::clamp(target[c], 0.01f, 100.0f), was = g_light_now[c].load(std::memory_order_relaxed);
+        const float next = t > was ? std::min(was * 1.03f, t) : std::max(was / 1.03f, t);
+        g_light_now[c].store(next, std::memory_order_relaxed);
+    }
+}
+
 // The lights' aureoles' settings to the debug buffer (kLightAureole): when they change, and every few seconds anew
-// (16 bytes; a new buffer starts without them). Off (strength 0) unless a developer build.
+// (16 bytes; a new buffer starts without them). Off (strength 0) unless a developer build. With them the lights'
+// levels (kLightLevel, the next floats, a class each; 1 unless a developer build).
 void upload_aureole_settings(effect_runtime *runtime, uint64_t frame)
 {
-    static float sent[4] = {-1.0f, 0.0f, 0.0f, 0.0f};
+    static float sent[4 + glow_map::kClasses] = {-1.0f};
     static uint64_t sent_buffer = 0, sent_frame = 0;
     if (g_debug_buffer.handle == 0 || g_aureole_upload.handle == 0)
         return;
@@ -3228,9 +3384,12 @@ void upload_aureole_settings(effect_runtime *runtime, uint64_t frame)
     // (C50 = 1: the fog's forward share of the sprite's own flux, nothing added. A gain of 200 at first, a guess
     // that the sim's cores are dim: white blobs; the user's 0.005 with it was this 1)
     constexpr float kAureoleGain = 1.0f;
-    const float now[4] = {g_developer ? g_aureole_strength.load(std::memory_order_relaxed) * kAureoleGain : 0.0f,
-                          g_aureole_width.load(std::memory_order_relaxed) * degrees,
-                          std::tan(g_aureole_reach.load(std::memory_order_relaxed) * degrees), 0.5f};
+    static_assert(kLightLevel == kLightAureole + 4 * sizeof(float) && glow_map::kClasses == 3);
+    float now[4 + glow_map::kClasses] = {g_developer ? g_aureole_strength.load(std::memory_order_relaxed) * kAureoleGain : 0.0f,
+                                         g_aureole_width.load(std::memory_order_relaxed) * degrees,
+                                         std::tan(g_aureole_reach.load(std::memory_order_relaxed) * degrees), 0.5f};
+    for (int c = 0; c < glow_map::kClasses; ++c)
+        now[4 + c] = g_developer ? g_light_now[c].load(std::memory_order_relaxed) : 1.0f;
     const bool changed = std::memcmp(now, sent, sizeof(now)) != 0 || sent_buffer != g_debug_buffer.handle;
     if (!changed && frame - sent_frame < 300)
         return;
@@ -3246,11 +3405,14 @@ void upload_aureole_settings(effect_runtime *runtime, uint64_t frame)
     cmd->copy_buffer_region(g_aureole_upload, 0, g_debug_buffer, kLightAureole, sizeof(now));
     cmd->barrier(g_debug_buffer, resource_usage::copy_dest, resource_usage::unordered_access);
     queue->flush_immediate_command_list();
-    if (changed && (now[0] > 0.0f || sent[0] > 0.0f))
+    if (changed && (now[0] > 0.0f || sent[0] > 0.0f || std::memcmp(now + 4, sent + 4, sizeof(float) * glow_map::kClasses) != 0))
     {
-        char line[200];
-        snprintf(line, sizeof(line), "aureoles: strength %g, width %g deg, reach %g deg", double(now[0] / kAureoleGain),
-                 double(g_aureole_width.load(std::memory_order_relaxed)), double(g_aureole_reach.load(std::memory_order_relaxed)));
+        char line[240];
+        snprintf(line, sizeof(line), "aureoles: strength %g, width %g deg, reach %g deg; the lights' levels: runway %g, "
+                 "taxiway %g, PAPI %g", double(now[0] / kAureoleGain),
+                 double(g_aureole_width.load(std::memory_order_relaxed)), double(g_aureole_reach.load(std::memory_order_relaxed)),
+                 double(now[4 + glow_map::kClassRunway]), double(now[4 + glow_map::kClassTaxiway]),
+                 double(now[4 + glow_map::kClassPapi]));
         event(reshade::log::level::info, line);
     }
     std::memcpy(sent, now, sizeof(now));
@@ -3813,7 +3975,8 @@ void create_debug_resources(device *dev)
     if (failed == nullptr && g_developer &&
         (!dev->create_resource(resource_desc(kGlowBytes, memory_heap::upload, resource_usage::copy_source), nullptr,
                                resource_usage::cpu_access, &g_glow_upload) ||
-         !dev->create_resource(resource_desc(kGlowReadbackBytes, memory_heap::readback, resource_usage::copy_dest), nullptr,
+         !dev->create_resource(resource_desc(kGlowReadbackBytes + kFogPoints * kFogPointBytes, memory_heap::readback,
+                                             resource_usage::copy_dest), nullptr,
                                resource_usage::copy_dest, &g_glow_readback)))
         event(reshade::log::level::warning, "failed to create the glow map's buffers; ground glow off");
     if (failed == nullptr && !dev->create_resource(resource_desc(256, memory_heap::upload, resource_usage::copy_source), nullptr,
@@ -5053,8 +5216,9 @@ std::string settings_state(bool pending)
     missing += "}";
     std::array<float, kTunableCount> ini, effective;
     // (+ C36, the plane-cloud light, for its slider; C39, the aircraft lights' switch; C45, soft edges, for the app's
-    // reset; C46, the fill-in's switch; C47, the clouds' density; null between: not the app's)
-    std::array<float, kCloudDensityKey + 1> cloud;
+    // reset; C46, the fill-in's switch; C47, the clouds' density; C60, the airport lights' brightness; null between:
+    // not the app's)
+    std::array<float, kLightModeKey + 1> cloud;
     cloud.fill(std::numeric_limits<float>::quiet_NaN());
     float ozone_setting;
     {
@@ -5069,6 +5233,7 @@ std::string settings_state(bool pending)
     cloud[kCloudFillKey] = g_cloud_fill_setting.load(std::memory_order_relaxed);
     cloud[kCloudDensityKey] = g_cloud_density.load(std::memory_order_relaxed);
     cloud[kOwnLightsKey] = g_own_lights_setting.load(std::memory_order_relaxed);
+    cloud[kLightModeKey] = float(g_light_mode.load(std::memory_order_relaxed));
     // (MSFS builds its ray-tracing scene: Raytraced Shadows on; the aircraft lights' switch needs it)
     const bool ray_tracing = g_tlas_va.load(std::memory_order_relaxed) != 0 &&
                              steady_ms() - g_tlas_time_ms.load(std::memory_order_relaxed) <= kRayTracingShownMs;
@@ -5294,6 +5459,8 @@ std::vector<settings::Change> apply_changes(const std::vector<settings::Change> 
             g_cloud_density.store(std::clamp(c.value, 0.0f, kCloudDensityMax), std::memory_order_relaxed);
         else if (c.prefix == 'C' && c.index == kOwnLightsKey)  // (Aircraft lights in cloud)
             g_own_lights_setting.store(c.value, std::memory_order_relaxed);
+        else if (c.prefix == 'C' && c.index == kLightModeKey)  // (Airport light brightness)
+            g_light_mode.store(std::clamp(int(std::lround(c.value)), 0, 6), std::memory_order_relaxed);
         else
             continue;
         applied.push_back(c);
@@ -5744,6 +5911,7 @@ void on_present(effect_runtime *runtime)
     update_effective_tunables();
     write_cloud_settings();
     upload_anchor_table(runtime, frame);
+    update_light_steps(frame);
     upload_aureole_settings(runtime, frame);
     {
         // (developers: what the glow's steps cost this thread, a line a minute in events.log)
@@ -5850,6 +6018,12 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
     g_aureole_strength.store(std::max(load_tunable('C', 50, 0.0f), 0.0f), std::memory_order_relaxed);  // (developers: the lights' aureoles)
     g_aureole_width.store(std::clamp(load_tunable('C', 51, 1.5f), 0.1f, 20.0f), std::memory_order_relaxed);
     g_aureole_reach.store(std::clamp(load_tunable('C', 52, 4.0f), 0.0f, 20.0f), std::memory_order_relaxed);
+    for (int c = 0; c < glow_map::kClasses; ++c)
+        g_light_levels[c].store(std::clamp(load_tunable('C', 57 + c, 1.0f), 0.01f, 100.0f), std::memory_order_relaxed);
+    g_light_mode.store(std::clamp(int(std::lround(load_tunable('C', 60, 0.0f))), 0, 6), std::memory_order_relaxed);
+    g_light_step_factor.store(std::clamp(load_tunable('C', 61, 2.236f), 1.0f, 5.0f), std::memory_order_relaxed);
+    g_light_day_boost.store(std::clamp(load_tunable('C', 63, 5.0f), 1.0f, 25.0f), std::memory_order_relaxed);
+    g_light_step_ref.store(std::clamp(load_tunable('C', 62, 3.0f), 1.0f, 5.0f), std::memory_order_relaxed);
     g_cloud_tilt_view.store(load_tunable('T', 17, 0.0f) > 0.0f, std::memory_order_relaxed);
     g_cloud_plane_light.store(std::clamp(load_tunable('C', 36, 0.0f), 0.0f, 1.0f), std::memory_order_relaxed);
     g_cloud_tops.store(std::clamp(int(load_tunable('C', 37, 2.0f)), 0, 2), std::memory_order_relaxed);

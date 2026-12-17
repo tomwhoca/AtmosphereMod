@@ -7,7 +7,7 @@
 
 import { DEFAULTS } from "./defaults";
 import { settingsInWords } from "./presets";
-import { NOT_IN_PRESETS, TABS } from "./specs";
+import { choiceText, NOT_IN_PRESETS, TABS } from "./specs";
 
 export const COMMUNITY_URL = "https://atmospheremod-presets.tomwhoca.workers.dev";
 /** A request gives up after this long. */
@@ -283,7 +283,8 @@ const SPECS = TABS.reduce<{ key: string; label: string; text: (raw: number) => s
   for (const s of tab.settings) {
     all.push({
       key: s.key, label: s.label,
-      text: s.kind === "switch" ? (raw) => (raw > 0 ? "on" : "off") : (raw) => s.format(s.toDisplay(raw)),
+      text: s.kind === "switch" ? (raw) => (raw > 0 ? "on" : "off")
+        : s.kind === "choice" ? (raw) => choiceText(s, raw) : (raw) => s.format(s.toDisplay(raw)),
     });
   }
   return all;
