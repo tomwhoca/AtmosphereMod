@@ -63,6 +63,11 @@ class Ev(Evaluator):
             out = (np.tan(a) if m[1] == "14" else np.arctan(a)).astype(F)
             self.env[name] = out
             return out
+        # (the fog's depths: from the resolved cells where the header says so, FOG_RES_*, else from the cells)
+        if m := re.match(r"%mod\.lmn\.tp(\d)$", name):
+            out = self(f"%mod.lmn.t{'r' if np.asarray(self('%mod.lmn.pres'), bool).all() else 'o'}{m[1]}")
+            self.env[name] = out
+            return out
         return super().__call__(name)
 
 
@@ -1013,6 +1018,42 @@ def check_merge(name: str, text: str, rng) -> None:
     got_taus = np.stack([np.asarray(e(f"%mod.lmn.tau{k}"), np.float64) for k in range(4)], 1)
     terr = np.abs(got_taus - taus) / (1e-3 * np.maximum(taus, 1e-3))
     check(f"{name}: the fog read from the profile", bool(np.all(terr <= 1)), f"worst {terr.max():.2f} of the tolerance")
+    # the same from the cells the add-on's pass resolved (FOG_RES_*): the model's, and the cells' own read's
+    import glow_lattice_lab as LAT
+    prof8 = np.zeros((ny, nx, 8), np.uint32)
+    prof8[..., :4] = cells.astype(F).view(np.uint32)
+    prof8[..., 4] = stamps.astype(np.uint32)
+    prof8[..., 5:] = surf.astype(F).view(np.uint32)
+    res = LAT.resolve(prof8, frame)
+    rb = P.FOG_RES_REGION // 4
+    wr = np.zeros(rb + (P.FOG_RES_HEADER + nx * ny * 16) // 4, F)
+    wr[:len(words)] = words
+    wr.view(np.uint32)[rb + P.FOG_RES_HEADER // 4:] = res.ravel()
+    cap = -np.log(np.maximum(1.0 - al64, 1e-6))
+    want_r = np.minimum(LAT.resolved_taus(res, u, v, s1), cap[:, None])
+
+    def resolved(stamp, bit=P.FOG_RES_BIT):
+        wr.view(np.uint32)[rb] = stamp
+        return Ev(patched, {"b0 space50": mod_params(flags | bit), 4800: glob}, {**pos, "%mod.lmn.xi": xi}, buffer=wr,
+                  texture=far)
+    er = resolved(P.FOG_RES_MAGIC16 << 16 | ((frame - 1) & 0xFFFF))
+    got_r = np.stack([np.asarray(er(f"%mod.lmn.tau{k}"), np.float64) for k in range(4)], 1)
+    rerr = np.abs(got_r - want_r) / (1e-3 * np.maximum(want_r, 1e-3))
+    oerr = np.abs(got_r - got_taus) / np.maximum(got_taus, 1e-3)
+    check(f"{name}: the fog read from the resolved cells: the model's, and the cells' own read's within the codes' steps",
+          bool(np.all(np.asarray(er("%mod.lmn.pres"), bool))) and bool(np.all(rerr <= 1)) and oerr.max() < 2e-3,
+          f"worst {rerr.max():.2f} of the tolerance, {oerr.max() * 100:.3f} % off the cells' own read")
+    check(f"{name}: the resolved cells only with the bit, the header's mark and a frame within {P.LAMP_FRESH_FRAMES}",
+          not np.asarray(e("%mod.lmn.pres"), bool).any()
+          and not np.asarray(resolved(P.FOG_RES_MAGIC16 << 16 | ((frame - 1) & 0xFFFF), 0)("%mod.lmn.pres"), bool).any()
+          and not np.asarray(resolved((frame - 1) & 0xFFFF)("%mod.lmn.pres"), bool).any()
+          and not np.asarray(resolved(P.FOG_RES_MAGIC16 << 16 | ((frame - P.LAMP_FRESH_FRAMES - 1) & 0xFFFF))(
+              "%mod.lmn.pres"), bool).any()
+          and np.asarray(resolved(P.FOG_RES_MAGIC16 << 16 | ((frame - P.LAMP_FRESH_FRAMES) & 0xFFFF))(
+              "%mod.lmn.pres"), bool).all())
+    blk = {b: patched[patched.index(f"\nmod.lm.{b}:"):] for b in ("pr", "po")}
+    loads = {b: blk[b][:blk[b].index("\n  br label %mod.lm.pt")].count("rawBufferLoad") for b in blk}
+    check(f"{name}: 16 loads a pixel from the resolved cells, 32 from the cells", loads == {"pr": 16, "po": 32}, str(loads))
     taus = got_taus
     fog = taus[:, 3] > P.LAMP_TAU_MIN
     check(f"{name}: fog per pixel", np.array_equal(np.asarray(e("%mod.lmn.fog"), bool), fog))

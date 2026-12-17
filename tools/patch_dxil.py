@@ -10907,6 +10907,23 @@ FOG_PROFILE_SMOOTH = True
 # shells. The cells read as clear beside a body had marched through cloud of its extinction (0.03/m; truly clear
 # sky, as above a top in 1217, has no lit step at all).
 FOG_PROFILE_AHEAD = True
+# The cells resolved for the merge (17 Dec; shaders/src/glow_lattice.hlsl RES_*, the add-on's compute pass after the
+# cloud renderer): the reader's work on a cell (stale? the running maximum, the fog carried on behind its surface) is
+# the same for every pixel around it, 16 cells a pixel with 2 loads each at full resolution: the largest part of the
+# merge's time with the aircraft's lights on and the airport glow on its lattice (captures 1612-1618: 0.42 ms against
+# 0.06 without lamps). Done once a cell there, 16 bytes each after a header of FOG_RES_HEADER (word 0: FOG_RES_MAGIC16
+# << 16 | the frame it was written in): the depths at the first three FOG_PROFILE_D as floats, then the fourth's and
+# the surface's distance's codes, 16 bits each (the logarithm over FOG_RES_TAU / FOG_RES_SURF: 2^low, octaves; steps
+# of 0.03 %; a stale cell: clear, its surface the range's end, so it counts fully). What depends on the pixel stays
+# with it: the cells' weights by its own depth and the blend. Read only with graphics DebugCapture FOG_RES_BIT (the
+# add-on's buffer holds the region) and a header written within LAMP_FRESH_FRAMES; else the cells as before.
+FOG_RES_REGION = 0x32C4440
+FOG_RES_HEADER = 16
+FOG_RES_MAGIC16 = 0x5052
+FOG_RES_BIT = 1 << 5
+FOG_RES_TAU = (-24.0, 30.0)
+FOG_RES_SURF = (-7.0, 24.0)
+assert FOG_NEAR_FILL_M == 0.0  # (the resolved cells have no fill)
 assert CLOUD_GEN_REGION + CG_END <= FOG_PROFILE_REGION
 assert FOG_PROFILE_REGION + FOG_PROFILE_N[0] * FOG_PROFILE_N[1] * FOG_PROFILE_CELL <= TYPES_REGION
 # (a step never passes two of them: the march's near steps are 10 m + 0.6 %, under the smallest gap)
@@ -11456,6 +11473,58 @@ def emit_profile_taus(em: Emitter, u: str, uv: tuple, s1: str, frame: str, near_
     return taus, any_fresh
 
 
+def emit_profile_resolved(em: Emitter, u: str, uv: tuple, s1: str) -> list:
+    """emit_profile_taus's depths (smooth, no fill) from the resolved cells (FOG_RES_REGION): a load a cell."""
+    i_reach = em.div(1.0 / (FOG_PROFILE_SEES[1] - FOG_PROFILE_SEES[0]), em.max(em.min(s1, FOG_PROFILE_D[-1]), 0.1))
+    sees0 = -FOG_PROFILE_SEES[0] / (FOG_PROFILE_SEES[1] - FOG_PROFILE_SEES[0])
+    corners, fr = [], []
+    for uv_, n in zip(uv, FOG_PROFILE_N):
+        gc = em.max(em.min(em.mad(uv_, float(n), -0.5), n - 1.0), 0.0)
+        fl = em.unary(27, gc)  # Round_ni
+        i0 = em.new(f"fptoui float {fl} to i32")
+        i1 = em.new(f"select i1 {em.new(f'icmp ult i32 {i0}, {n - 1}')}, i32 {em.new(f'add i32 {i0}, 1')}, i32 {i0}")
+        im = em.new(f"select i1 {em.new(f'icmp ugt i32 {i0}, 0')}, i32 {em.new(f'add i32 {i0}, -1')}, i32 {i0}")
+        i2 = em.new(f"select i1 {em.new(f'icmp ult i32 {i1}, {n - 1}')}, i32 {em.new(f'add i32 {i1}, 1')}, i32 {i1}")
+        corners.append((im, i0, i1, i2))
+        fr.append(em.sub(gc, fl))
+    cells, weights = [], []
+    for cy in corners[1]:
+        for cx in corners[0]:
+            idx = em.new(f"add i32 {em.new(f'mul i32 {cy}, {FOG_PROFILE_N[0]}')}, {cx}")
+            a = em.new(f"add i32 {em.new(f'shl i32 {idx}, 4')}, {FOG_RES_REGION + FOG_RES_HEADER}")
+            r = em.new(f"call %dx.types.ResRet.f32 @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle {u}, "
+                       f"i32 {a}, i32 undef, i8 15, i32 4)")
+            w3 = em.new(f"bitcast float {em.new(f'extractvalue %dx.types.ResRet.f32 {r}, 3')} to i32")
+            c_tau = em.new(f"uitofp i32 {em.new(f'and i32 {w3}, 65535')} to float")
+            c_surf = em.new(f"uitofp i32 {em.new(f'lshr i32 {w3}, 16')} to float")
+            tau3 = em.exp2(em.mad(c_tau, FOG_RES_TAU[1] / 65535.0, FOG_RES_TAU[0]))
+            tsurf = em.exp2(em.mad(c_surf, FOG_RES_SURF[1] / 65535.0, FOG_RES_SURF[0]))
+            cells.append([em.new(f"extractvalue %dx.types.ResRet.f32 {r}, {kk}") for kk in range(3)] + [tau3])
+            weights.append(em.mad(em.sat(em.mad(tsurf, i_reach, sees0)), 1.0 - FOG_PROFILE_SHORT, FOG_PROFILE_SHORT))
+    ax_w = []
+    for f in fr:
+        f2 = em.mul(f, f)
+        f3 = em.mul(f2, f)
+        g = em.sub(1.0, f)
+        ax_w.append([em.mul(em.mul(em.mul(g, g), g), 1.0 / 6.0),
+                     em.mad(f3, 0.5, em.mad(f2, -1.0, 2.0 / 3.0)),
+                     em.mad(f3, -0.5, em.mad(f2, 0.5, em.mad(f, 0.5, 1.0 / 6.0))),
+                     em.mul(f3, 1.0 / 6.0)])
+    ws = [em.mul(em.mul(ax_w[0][cx], ax_w[1][cy]), weights[cy * 4 + cx]) for cy in range(4) for cx in range(4)]
+    den = ws[0]
+    for w in ws[1:]:
+        den = em.add(den, w)
+    i_den = em.div(1.0, em.max(den, 1e-6))
+    taus = []
+    for kk in range(4):
+        num = em.mul(ws[0], cells[0][kk])
+        for c in range(1, 16):
+            num = em.mad(ws[c], cells[c][kk], num)
+        blended = em.mul(num, i_den)
+        taus.append(blended if not taus else em.max(blended, taus[-1]))
+    return taus
+
+
 def emit_profile_tau_at(em: Emitter, taus: list, s: str) -> str:
     """The profile's optical depth at distance s: piecewise linear between FOG_PROFILE_D (from 0 at 0), the last
     slope beyond."""
@@ -11853,6 +11922,15 @@ def apply_lamp_merge(ir: Ir) -> str:
     hd.lines.append(f"  %mod.lmn.glat = and i1 %mod.lmn.gmap, {l_ok}")
     hd.lines.append("  %mod.lmn.gnl = xor i1 %mod.lmn.glat, true")
     hd.lines.append("  %mod.lmn.gwalk = and i1 %mod.lmn.gmap, %mod.lmn.gnl")
+    # the profile's cells resolved by the add-on's pass (FOG_RES_*): there and written lately
+    r_bit = hd.new(f"icmp ne i32 {hd.new(f'and i32 {flags}, {FOG_RES_BIT}')}, 0")
+    rh = hd.new(f"call %dx.types.ResRet.f32 @dx.op.rawBufferLoad.f32(i32 139, %dx.types.Handle {U}, "
+                f"i32 {hd.new(f'select i1 {r_bit}, i32 {FOG_RES_REGION}, i32 {LAMP_REGION}')}, i32 undef, i8 1, i32 4)")
+    r_w0 = hd.new(f"bitcast float {hd.new(f'extractvalue %dx.types.ResRet.f32 {rh}, 0')} to i32")
+    r_age = hd.new(f"and i32 {hd.new(f'sub i32 {frame}, {r_w0}')}, 65535")
+    r_ok = hd.new(f"and i1 {hd.new(f'icmp eq i32 {hd.new(f_lshr(r_w0))}, {FOG_RES_MAGIC16}')}, "
+                  f"{hd.new(f'icmp ule i32 {r_age}, {LAMP_FRESH_FRAMES}')}")
+    hd.lines.append(f"  %mod.lmn.pres = and i1 {r_bit}, {r_ok}")
     # ---- per pixel: the ray, the scene's depth, the fog
     pg = Emitter("lm.p.")
     h1 = header(pg, 1)
@@ -11907,7 +11985,13 @@ def apply_lamp_merge(ir: Ir) -> str:
             ([[f"%mod.lmn.lr{r}{c}" for c in range(3)] for r in range(3)], "%mod.lmn.l170", "%mod.lmn.l171"),
             "%mod.lmn.ls", "%mod.lmn.lal")):
         vl.lines.append(f"  %mod.lmn.vl{c} = fadd fast float {x}, 0.000000e+00")
-    taus, _ = emit_profile_taus(pg, U, (u, v), s1, frame, near_sigma, FOG_PROFILE_SMOOTH)
+    assert FOG_PROFILE_SMOOTH
+    p_old, p_res = Emitter("lm.po."), Emitter("lm.pr.")
+    for k_, x in enumerate(emit_profile_taus(p_old, U, (u, v), s1, frame, near_sigma, FOG_PROFILE_SMOOTH)[0]):
+        p_old.lines.append(f"  %mod.lmn.to{k_} = fadd fast float {x}, 0.000000e+00")
+    for k_, x in enumerate(emit_profile_resolved(p_res, U, (u, v), s1)):
+        p_res.lines.append(f"  %mod.lmn.tr{k_} = fadd fast float {x}, 0.000000e+00")
+    taus = [f"%mod.lmn.tp{k_}" for k_ in range(4)]
     # ... at most the clouds' own optical depth at this pixel, -ln(1 - alpha) (the merge's: the cloud renderer's at
     # its full resolution, in front of the scene's surface): where a cloud bank or a wisp ends between the profile's
     # cells, the light ends with the cloud the camera sees (24 Nov, captures 1052-1059: cell-sized steps there); at
@@ -12316,8 +12400,10 @@ def apply_lamp_merge(ir: Ir) -> str:
         gx.lines.append(f"  %mod.lmn.vx{c} = fmul fast float %mod.lmn.vq{c}, {g_scale}")
     GG, GL, GX, PFJ = "%mod.gg.go", "%mod.gg.loop", "%mod.gg.end", "%mod.lm.pfj"
     PV, VL = "%mod.lm.pv", "%mod.vl.go"
+    PR, PO, PT = "%mod.lm.pr", "%mod.lm.po", "%mod.lm.pt"
     # ---- the blocks: head -> go (the header) -> px (the pixel: cloud or fog there?) -> pv (the glow's lattice
-    # there?) -> vl.go (its light; no lamps: done) -> pf (the profile) -> gg.go (no lattice: the view walked) ->
+    # there?) -> vl.go (its light; no lamps: done) -> pf -> pr (the profile's resolved cells) or po (its cells as the
+    # cloud renderer left them) -> pt -> gg.go (no lattice: the view walked) ->
     # lamp -> lmg.go (the glow) -> mid -> lmm.go (the widened stretch's points and bound) -> lmf.go (its light) ->
     # mjoin -> lmo.go (the cone's stretch's points and bound) -> lmp.go (its light) -> lend -> next -> done -> join
     # (the rest of head)
@@ -12331,6 +12417,10 @@ def apply_lamp_merge(ir: Ir) -> str:
         f"  br i1 %mod.lmn.glat, label {VL}, label {PF}", "", f"{VL[1:]}:"] + vl.lines + [
         f"  br i1 %mod.lmn.has, label {PF}, label {DONE}", "", f"{PF[1:]}:",
         *[f"  %mod.lmn.vk{c} = phi float [ %mod.lmn.vl{c}, {VL} ], [ {zero}, {PV} ]" for c in range(3)],
+        f"  br i1 %mod.lmn.pres, label {PR}, label {PO}", "", f"{PR[1:]}:"] + p_res.lines + [
+        f"  br label {PT}", "", f"{PO[1:]}:"] + p_old.lines + [
+        f"  br label {PT}", "", f"{PT[1:]}:",
+        *[f"  %mod.lmn.tp{k_} = phi float [ %mod.lmn.tr{k_}, {PR} ], [ %mod.lmn.to{k_}, {PO} ]" for k_ in range(4)],
     ] + pf_lines + [
         f"  br i1 %mod.lmn.gwalk, label {GG}, label {PFJ}", "", f"{GG[1:]}:"] + gg.lines + [
         f"  br label {GL}", "", f"{GL[1:]}:",
@@ -12341,7 +12431,7 @@ def apply_lamp_merge(ir: Ir) -> str:
     ] + gv.lines + [
         f"  br i1 %mod.lmn.vmore, label {GL}, label {GX}", "", f"{GX[1:]}:"] + gx.lines + [
         f"  br label {PFJ}", "", f"{PFJ[1:]}:",
-        *[f"  %mod.lmn.gg{c} = phi float [ %mod.lmn.vx{c}, {GX} ], [ %mod.lmn.vk{c}, {PF} ]" for c in range(3)],
+        *[f"  %mod.lmn.gg{c} = phi float [ %mod.lmn.vx{c}, {GX} ], [ %mod.lmn.vk{c}, {PT} ]" for c in range(3)],
         "  %mod.lmn.lgo = and i1 %mod.lmn.fog, %mod.lmn.has",
         f"  br i1 %mod.lmn.lgo, label {LOOP}, label {DONE}", "", f"{LOOP[1:]}:",
         f"  {j} = phi i32 [ 0, {PFJ} ], [ %mod.lmn.j1, {NEXT} ]",

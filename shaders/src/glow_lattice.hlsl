@@ -2,7 +2,8 @@
 // and the reasons are; notes/ground-lighting.md). The add-on dispatches this right after ch_volumetric_clouds_render,
 // on its root signature: 20 x 12 groups of 8 x 8, a thread per node. A node is a fog profile cell's centre on the
 // screen (160 x 90) and a depth along its view; per node the light the airport's lights and lamps put into the fog
-// between the camera and that depth, scattered toward the camera, and the fog's share lost up to there. The clouds'
+// between the camera and that depth, scattered toward the camera, and the fog's share lost up to there. Also, with
+// or without a map, each profile cell resolved for the merge's aircraft lights (RES_*). The clouds'
 // merge reads the nodes around its pixel at the pixel's own depth instead of walking its view through the map
 // (16 Dec: 13 passes a pixel at full resolution, the largest part of the merge's time).
 // Our own shader (it replaces nothing). Every address it reads or writes is inside its regions by construction: the
@@ -35,6 +36,16 @@
 #define PROFILE_SEES_SLOPE 0.013888888888888888  // 1 / ((SEES[1] - SEES[0]) D[3]) = 1 / (0.4 * 180)
 #define PROFILE_SEES_0 -1.25                     // -SEES[0] / (SEES[1] - SEES[0])
 #define PROFILE_SHORT 0.02
+// the profile's cells resolved for the merge (FOG_RES_*): a header of 16 bytes (word 0: RES_MAGIC16 << 16 | the frame),
+// then 16 bytes a cell: the optical depths at the first three depths, then the fourth's and the surface's distance's
+// codes (16 bits each: a logarithm over the range, RES_*_LOG2 its low end and RES_*_SPAN its octaves)
+#define RES_REGION 0x32C4440
+#define RES_HEADER 16
+#define RES_MAGIC16 0x5052u
+#define RES_TAU_LOG2 -24.0
+#define RES_TAU_SPAN 30.0
+#define RES_SURF_LOG2 -7.0
+#define RES_SURF_SPAN 24.0
 // the lattice (GLOW_LAT_*)
 #define LAT_REGION 0x2800000
 #define LAT_HEADER 64
@@ -107,7 +118,7 @@ float3 glow_point(float3 p, Frame fr)
 
 // A profile cell's optical depths at PROFILE_D and its weight (emit_profile_taus: a depth beyond the cell's surface
 // the fog before it carried on; a cell that doesn't see far counts little; one not recorded lately is clear).
-void profile_cell(uint cx, uint cy, uint frame, out float4 vals, out float weight)
+void profile_cell(uint cx, uint cy, uint frame, out float4 vals, out float weight, out float surface)
 {
     const uint a = (cy * PROFILE_NX + cx) * PROFILE_CELL + PROFILE_REGION;
     const float4 r0 = asfloat(g_buffer.Load4(a));
@@ -122,6 +133,13 @@ void profile_cell(uint cx, uint cy, uint frame, out float4 vals, out float weigh
         vals[k] = ok ? (PROFILE_D[k] <= tsurf ? run : carried) : 0.0;
     }
     weight = ok ? saturate(tsurf * PROFILE_SEES_SLOPE + PROFILE_SEES_0) * (1.0 - PROFILE_SHORT) + PROFILE_SHORT : 1.0;
+    surface = ok ? tsurf : 1e30;  // (a cell that's clear counts fully for every pixel)
+}
+
+// A value's 16 bit code: its logarithm over [2^low, 2^(low + span)] (the merge's emit_profile_resolved decodes it).
+uint code16(float x, float low, float span)
+{
+    return uint(saturate((log2(max(x, 1e-30)) - low) * (1.0 / span)) * 65535.0 + 0.5);
 }
 
 // The optical depth at s, linear between the profile's depths (the last slope beyond): the merge's fog_linear.
@@ -173,6 +191,18 @@ void main(uint3 id : SV_DispatchThreadID)
     if (id.x >= PROFILE_NX || id.y >= PROFILE_NY)
         return;
     const uint frame = (g_flags >> 16) & 65535u;
+    // the fog profile's cell, resolved once for the merge's pixels around it (the aircraft lights' fog)
+    {
+        float4 vals;
+        float weight, surface;
+        profile_cell(id.x, id.y, frame, vals, weight, surface);
+        g_buffer.Store4(RES_REGION + RES_HEADER + (id.y * PROFILE_NX + id.x) * 16,
+                        uint4(asuint(vals.x), asuint(vals.y), asuint(vals.z),
+                              code16(vals.w, RES_TAU_LOG2, RES_TAU_SPAN) |
+                              (code16(surface, RES_SURF_LOG2, RES_SURF_SPAN) << 16)));
+        if (id.x == 0 && id.y == 0)
+            g_buffer.Store4(RES_REGION, uint4((RES_MAGIC16 << 16) | frame, 0, 0, 0));
+    }
     // the map: uploaded, its anchor's place fresh and of this map (the merge's own checks)
     const uint4 gh = g_buffer.Load4(GLOW_REGION);
     const uint4 ga = g_buffer.Load4(LIGHT_ANCHOR);
@@ -211,8 +241,8 @@ void main(uint3 id : SV_DispatchThreadID)
         {
             const uint cx = uint(clamp(int(id.x) + ox, 0, PROFILE_NX - 1)), cy = uint(clamp(int(id.y) + oy, 0, PROFILE_NY - 1));
             float4 vals;
-            float weight;
-            profile_cell(cx, cy, frame, vals, weight);
+            float weight, surface;
+            profile_cell(cx, cy, frame, vals, weight, surface);
             const float w = (ox == 0 ? 2.0 / 3.0 : 1.0 / 6.0) * (oy == 0 ? 2.0 / 3.0 : 1.0 / 6.0) * weight;
             num += vals * w;
             den += w;

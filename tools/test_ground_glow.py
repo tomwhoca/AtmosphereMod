@@ -220,7 +220,7 @@ def main():
                   ("vb", "vnx", "float"), ("vfi", "vfi1", "float"), ("vn", "vn1", "i32"), ("va0", "vq0", "float"),
                   ("va1", "vq1", "float"), ("va2", "vq2", "float")))
               and "  br i1 %mod.lmn.vmore, label %mod.gg.loop, label %mod.gg.end" in patched
-              and all(f"  %mod.lmn.gg{c} = phi float [ %mod.lmn.vx{c}, %mod.gg.end ], [ %mod.lmn.vk{c}, %mod.lm.pf ]" in patched
+              and all(f"  %mod.lmn.gg{c} = phi float [ %mod.lmn.vx{c}, %mod.gg.end ], [ %mod.lmn.vk{c}, %mod.lm.pt ]" in patched
                       for c in range(3)))
         # the lattice (GLOW_LAT_*): its light instead of the walk while it is fresh
         check(f"{name}: the lattice's branch: its light when it is fresh (alone without lamps), else the view walked",
@@ -332,7 +332,8 @@ def main():
         # (with the bit off the header's two loads read the lamps' header: an add-on without the map has a smaller buffer)
         sel = re.findall(rf"= select i1 (%mod\.lm\.h\.\d+), i32 (\d+), i32 {P.LAMP_REGION}$", patched, re.M)
         check(f"{name}: the map's header, the anchor and the lattice's header read only with the bit set",
-              sorted(int(a) for _, a in sel) == [P.LIGHT_ANCHOR, P.GLOW_REGION, P.GLOW_LAT_REGION] and len({c for c, _ in sel}) == 1
+              sorted(int(a) for _, a in sel) == [P.LIGHT_ANCHOR, P.GLOW_REGION, P.GLOW_LAT_REGION, P.FOG_RES_REGION]
+              and len({c for c, a in sel if int(a) != P.FOG_RES_REGION}) == 1 and len({c for c, _ in sel}) == 2
               and f"i32 {P.GLOW_REGION}, i32 undef" not in patched and f"i32 {P.LIGHT_ANCHOR}, i32 undef" not in patched
               and f"i32 {P.GLOW_LAT_REGION}, i32 undef" not in patched)
         g, = run(on, buffer(mark=serial << 16 | (frame - P.GLOW_FRESH_FRAMES)), ["%mod.lmn.gmap"])

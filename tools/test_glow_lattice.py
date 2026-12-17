@@ -26,7 +26,9 @@ F = np.float32
 LAB = ROOT / "build" / "lab"
 NX, NY, K = L.NX, L.NY, L.K
 LAT_BYTES = P.GLOW_LAT_HEADER + NX * NY * K * 16
-BUFFER_BYTES = P.GLOW_LAT_REGION + LAT_BYTES
+RES_BYTES = P.FOG_RES_HEADER + NX * NY * 16  # (the profile's resolved cells: right behind the lattice)
+OUT_BYTES = LAT_BYTES + RES_BYTES
+BUFFER_BYTES = P.GLOW_LAT_REGION + OUT_BYTES
 FRAME = 0x4321
 bad = 0
 
@@ -82,7 +84,7 @@ def run_shader(cso, packed, anchor_words, prof, rows, sx, sy):
     patches = [(P.GLOW_REGION, packed.tobytes()), (P.LIGHT_ANCHOR, anchor_words.tobytes()),
                (P.FOG_PROFILE_REGION, prof.tobytes())]
     scene = struct.pack("<6I", 0x42414C47, BUFFER_BYTES, NX // 8, (NY + 7) // 8, 1, len(patches))
-    scene += params.tobytes() + glob.tobytes() + struct.pack("<2I", P.GLOW_LAT_REGION, LAT_BYTES)
+    scene += params.tobytes() + glob.tobytes() + struct.pack("<2I", P.GLOW_LAT_REGION, OUT_BYTES)
     for off, data in patches:
         scene += struct.pack("<2I", off, len(data)) + data + b"\0" * (-len(data) % 4)
     (LAB / "glowlab_scene.bin").write_bytes(scene)
@@ -135,6 +137,9 @@ def source_constants():
         "LAT_MAGIC16": P.GLOW_LAT_MAGIC16, "LAT_K": K, "LAT_END_M": P.LAMP_S_END, "LAT_K1": P.GLOW_LAT_K1,
         "LAT_S0": P.GLOW_LAT_S0, "LAT_Q1": L.Q1, "LAT_BETA": P.GLOW_LAT_BETA, "LAT_BELOW_M": P.GLOW_LAT_BELOW_M,
         "LAT_SUB": P.GLOW_LAT_SUB, "INV_4PI": 1 / (4 * math.pi),
+        "RES_REGION": P.FOG_RES_REGION, "RES_HEADER": P.FOG_RES_HEADER, "RES_MAGIC16": P.FOG_RES_MAGIC16,
+        "RES_TAU_LOG2": P.FOG_RES_TAU[0], "RES_TAU_SPAN": P.FOG_RES_TAU[1],
+        "RES_SURF_LOG2": P.FOG_RES_SURF[0], "RES_SURF_SPAN": P.FOG_RES_SURF[1],
     }
     off = [k for k, v in want.items() if k not in d or abs(num(k) - v) > 1e-9 * max(1.0, abs(v))]
     check("the shader's constants are the patcher's", not off and P.FOG_PROFILE_D == (6.0, 20.0, 60.0, 180.0)
@@ -215,6 +220,15 @@ def main():
         if out is None:
             cso, why = None, skip
             continue
+        out, res = out[:LAT_BYTES // 4], out[LAT_BYTES // 4:]
+        want_res = L.resolve(prof, FRAME)
+        got_res = res[P.FOG_RES_HEADER // 4:].reshape(NY, NX, 4)
+        codes = np.abs(np.stack([got_res[..., 3] & 65535, got_res[..., 3] >> 16]).astype(np.int64)
+                       - np.stack([want_res[..., 3] & 65535, want_res[..., 3] >> 16]).astype(np.int64))
+        check(f"{name}: the profile's cells resolved for the merge: the header, the depths, the codes",
+              res[0] == (P.FOG_RES_MAGIC16 << 16 | FRAME) and not res[1:4].any()
+              and np.allclose(got_res[..., :3].view(F), want_res[..., :3].view(F), rtol=1e-5, atol=1e-7)
+              and codes.max() <= 1, f"the codes within {codes.max()}")
         head = out[:4]
         check(f"{name}: the shader's header", head[0] == (P.GLOW_LAT_MAGIC16 << 16 | FRAME)
               and abs(float(head[1:2].view(F)[0]) - eye_h) < 2e-3 * max(1.0, eye_h)
@@ -234,8 +248,9 @@ def main():
             other = anchor_words.copy()
             other[3] = np.uint32((((serial + 7) & 65535) << 16) | ((FRAME - 1) & 65535))
             out3, _ = run_shader(cso, packed, other, prof, rows, sx, sy)
-            check("a stale anchor, another map's anchor: no header, nothing written",
-                  not out2.any() and not out3.any())
+            check("a stale anchor, another map's anchor: no header, nothing written but the profile's resolved cells",
+                  not out2[:LAT_BYTES // 4].any() and not out3[:LAT_BYTES // 4].any()
+                  and np.array_equal(out2[LAT_BYTES // 4:], res) and np.array_equal(out3[LAT_BYTES // 4:], res))
     if cso is None:
         print(f"the shader on WARP: skipped ({why})")
     print("All good." if not bad else f"{bad} check(s) failed")

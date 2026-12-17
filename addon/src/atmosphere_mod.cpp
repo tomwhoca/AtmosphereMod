@@ -319,6 +319,11 @@ static_assert(kGlowRegion == kLightPointRegion + kGlowReadbackBytes && kGlowRegi
 constexpr uint32_t kGlowLatticeRegion = 0x2800000, kGlowLatticeBytes = 64 + 160 * 90 * 49 * 16;
 constexpr uint32_t kGlowLatticeGroupsX = 160 / 8, kGlowLatticeGroupsY = (90 + 7) / 8;
 static_assert(kGlowRegion + kGlowBytes <= kGlowLatticeRegion && kGlowLatticeRegion + kGlowLatticeBytes <= kDebugBufferSize);
+// The fog profile's cells resolved for the merge's aircraft lights (developers; patch_dxil.py FOG_RES_*): the same
+// pass writes them right behind the lattice, also without a map while the aircraft's lights are on, unless C56 is 0.
+constexpr uint32_t kFogResolvedRegion = kGlowLatticeRegion + kGlowLatticeBytes, kFogResolvedBytes = 16 + 160 * 90 * 16;
+constexpr uint32_t kFogResolvedBit = 1u << 5;  // graphics DebugCapture (FOG_RES_BIT)
+static_assert(kFogResolvedRegion == 0x32C4440 && kFogResolvedRegion + kFogResolvedBytes <= kDebugBufferSize);
 constexpr uint32_t kLampsOnBit = 1u << 10;    // compute DebugCapture (LAMPS_ON_BIT)
 constexpr uint32_t kOwnLightsBit = 1u << 14;  // graphics DebugCapture (OWN_LIGHTS_BIT)
 // The clouds' fill-in (patch_dxil.py CLOUD_FILL_BIT): C46 bit 1 (the default 1) with Mod Clouds on (C0 > 0),
@@ -756,6 +761,7 @@ std::atomic<float> g_glow_lamps{1.0f};         // C53 (developers): the lamps' s
 std::atomic<uint64_t> g_glow_read_frame{~0ull};  // the rendered frame (g_rendered_frames) whose airport lights are read
 std::atomic<bool> g_glow_on{false};            // a map is uploaded
 std::atomic<bool> g_glow_lattice{true};        // C54 (developers): 0 = no lattice, the merge walks each view itself
+std::atomic<bool> g_fog_resolved{true};        // C56 (developers): 0 = the merge resolves the fog profile's cells itself
 resource g_aureole_upload = {};                // the aureoles' settings on their way to kLightAureole
 std::atomic<float> g_aureole_strength{0.0f};   // C50 (developers): 0 off
 std::atomic<float> g_aureole_width{1.5f};      // C51: the forward peak's width in clear air's limit, degrees
@@ -1617,6 +1623,7 @@ void reload(device *dev)
     g_glow_strength.store(std::max(load_tunable('C', 49, 0.0f), 0.0f), std::memory_order_relaxed);  // (developers: the airport glow)
     g_glow_lamps.store(std::max(load_tunable('C', 53, 1.0f), 0.0f), std::memory_order_relaxed);
     g_glow_lattice.store(load_tunable('C', 54, 1.0f) != 0.0f, std::memory_order_relaxed);
+    g_fog_resolved.store(load_tunable('C', 56, 1.0f) != 0.0f, std::memory_order_relaxed);
     g_aureole_strength.store(std::max(load_tunable('C', 50, 0.0f), 0.0f), std::memory_order_relaxed);  // (developers: the lights' aureoles)
     g_aureole_width.store(std::clamp(load_tunable('C', 51, 1.5f), 0.1f, 20.0f), std::memory_order_relaxed);
     g_aureole_reach.store(std::clamp(load_tunable('C', 52, 4.0f), 0.0f, 20.0f), std::memory_order_relaxed);
@@ -2039,6 +2046,7 @@ void push_mod_args(command_list *cmd_list, const TrackedPipeline &info, const st
         if (can_capture)
             p.debug_capture |= 64 | kLightPointsBit | (g_haze_rows.load(std::memory_order_relaxed) ? kHazeFieldBit : 0) |
                                (own_lights_active() ? kOwnLightsBit : 0) |
+                               (g_fog_resolved.load(std::memory_order_relaxed) ? kFogResolvedBit : 0) |
                                g_cloud_fill.load(std::memory_order_relaxed) |
                                ((g_forward_fog_off.load(std::memory_order_relaxed) ? 0 : info.fog_mode) << 10) |
                                (g_fog_tint.load(std::memory_order_relaxed) ? 1u << 13 : 0) |
@@ -4672,10 +4680,11 @@ bool lamp_shadows_after(command_list *cmd_list, uint32_t x, uint32_t y, uint32_t
 // done), the airport glow's lattice (glow_lattice.hlsl), on the native list, the same root signature and arguments
 // (the mod's constants, the debug buffer, MSFS's Global constants), then the pass's pipeline again: the cloud renderer
 // has just written the fog profile, and the merge comes later in the same frame. Only while a glow map is uploaded
-// (developers) and C54 isn't 0. Returns whether it ran (ReShade then skips the game's call).
+// (developers) or the aircraft's lights are on (the profile's resolved cells, C56), and C54 isn't 0. Returns whether it ran (ReShade then skips the game's call).
 bool glow_lattice_after(command_list *cmd_list, uint32_t x, uint32_t y, uint32_t z, bool done)
 {
-    if (!g_glow_on.load(std::memory_order_relaxed) || !g_glow_lattice.load(std::memory_order_relaxed) ||
+    const bool resolve = g_fog_resolved.load(std::memory_order_relaxed) && own_lights_active();
+    if (!(g_glow_on.load(std::memory_order_relaxed) || resolve) || !g_glow_lattice.load(std::memory_order_relaxed) ||
         g_debug_view.handle == 0 || cmd_list->get_device()->get_api() != device_api::d3d12)
         return false;
     auto *state = cmd_list->get_private_data<CommandListState>();
@@ -5837,6 +5846,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
     g_glow_strength.store(std::max(load_tunable('C', 49, 0.0f), 0.0f), std::memory_order_relaxed);  // (developers: the airport glow)
     g_glow_lamps.store(std::max(load_tunable('C', 53, 1.0f), 0.0f), std::memory_order_relaxed);
     g_glow_lattice.store(load_tunable('C', 54, 1.0f) != 0.0f, std::memory_order_relaxed);
+    g_fog_resolved.store(load_tunable('C', 56, 1.0f) != 0.0f, std::memory_order_relaxed);
     g_aureole_strength.store(std::max(load_tunable('C', 50, 0.0f), 0.0f), std::memory_order_relaxed);  // (developers: the lights' aureoles)
     g_aureole_width.store(std::clamp(load_tunable('C', 51, 1.5f), 0.1f, 20.0f), std::memory_order_relaxed);
     g_aureole_reach.store(std::clamp(load_tunable('C', 52, 4.0f), 0.0f, 20.0f), std::memory_order_relaxed);

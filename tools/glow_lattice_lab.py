@@ -64,6 +64,63 @@ def profile_taus(profile, frame):
     return np.maximum.accumulate(num / np.maximum(den, 1e-6)[..., None], axis=-1)
 
 
+def code16(x, low, span):
+    """A value's 16 bit code: its logarithm over [2^low, 2^(low + span)] (glow_lattice.hlsl code16)."""
+    return np.floor(np.clip((np.log2(np.maximum(x, 1e-30)) - low) / span, 0, 1) * 65535 + 0.5).astype(np.uint32)
+
+
+def decode16(code, low, span):
+    return 2.0 ** (code.astype(float) * (span / 65535) + low)
+
+
+def resolve(profile, frame):
+    """The profile's cells [NY, NX, 8 words] resolved for the merge (FOG_RES_*; glow_lattice.hlsl): [NY, NX, 4
+    words], the depths at the first three FOG_PROFILE_D, then the fourth's and the surface's distance's codes."""
+    w = profile.reshape(NY, NX, 8)
+    r0 = w[..., :4].view(F).astype(float)
+    stamp = w[..., 4]
+    tsurf, sig_s, tau_s = (w[..., 5 + c].view(F).astype(float) for c in range(3))
+    sig_s, tau_s = np.maximum(sig_s, 0), np.maximum(tau_s, 0)
+    ok = ((stamp & 65536) != 0) & (((frame - (stamp & 65535)) & 65535) <= P.LAMP_FRESH_FRAMES)
+    vals = np.zeros((NY, NX, 4))
+    run = np.zeros((NY, NX))
+    for k, dd in enumerate(P.FOG_PROFILE_D):
+        run = np.maximum(np.maximum(r0[..., k], 0), run)
+        vals[..., k] = np.where(ok, np.where(dd <= tsurf, run, np.maximum(sig_s * (dd - tsurf) + tau_s, run)), 0)
+    out = np.zeros((NY, NX, 4), np.uint32)
+    out[..., :3] = vals[..., :3].astype(F).view(np.uint32)
+    out[..., 3] = code16(vals[..., 3], *P.FOG_RES_TAU) | (code16(np.where(ok, tsurf, 1e30), *P.FOG_RES_SURF) << 16)
+    return out
+
+
+def resolved_taus(res, u, v, s1):
+    """The merge's fog at the pixels (u, v) with depths s1 from the resolved cells (emit_profile_resolved): a cubic
+    B-spline over 4 x 4 cells, each weighted by how far it sees against the pixel's depth; monotone."""
+    lo, hi = P.FOG_PROFILE_SEES
+    vals = np.concatenate([res[..., :3].view(F).astype(float), decode16(res[..., 3:] & 65535, *P.FOG_RES_TAU)], -1)
+    tsurf = decode16(res[..., 3] >> 16, *P.FOG_RES_SURF)
+    out = []
+    for uu, vv, ss in zip(u, v, s1):
+        m = max(min(ss, P.FOG_PROFILE_D[-1]), 0.1)
+        gx, gy = min(max(uu * NX - 0.5, 0.0), NX - 1.0), min(max(vv * NY - 0.5, 0.0), NY - 1.0)
+        x0, y0 = int(np.floor(gx)), int(np.floor(gy))
+        x1, y1 = min(x0 + 1, NX - 1), min(y0 + 1, NY - 1)
+
+        def bs(f):
+            return [(1 - f) ** 3 / 6, (3 * f ** 3 - 6 * f ** 2 + 4) / 6, (-3 * f ** 3 + 3 * f ** 2 + 3 * f + 1) / 6, f ** 3 / 6]
+        xs, ys = [max(x0 - 1, 0), x0, x1, min(x1 + 1, NX - 1)], [max(y0 - 1, 0), y0, y1, min(y1 + 1, NY - 1)]
+        wx, wy = bs(gx - x0), bs(gy - y0)
+        num, den = np.zeros(4), 0.0
+        for b in range(4):
+            for a in range(4):
+                sees = min(max((tsurf[ys[b], xs[a]] / m - lo) / (hi - lo), 0.0), 1.0)
+                wt = wx[a] * wy[b] * (P.FOG_PROFILE_SHORT + (1 - P.FOG_PROFILE_SHORT) * sees)
+                num += wt * vals[ys[b], xs[a]]
+                den += wt
+        out.append(np.maximum.accumulate(num / max(den, 1e-6)))
+    return np.array(out)
+
+
 def tau_at(taus, s):
     """[n, 4] taus, s [n]: linear between the depths, the last slope beyond."""
     tk = np.column_stack([np.zeros(len(taus)), taus])
