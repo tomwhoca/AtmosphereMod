@@ -4,6 +4,7 @@
 
 import { DEFAULTS } from "../defaults";
 import { PRESET_DEFAULT, sameName } from "../presets";
+import { NOT_IN_PRESETS } from "../specs";
 import { Value } from "./dom";
 import { AddonState, Host, Panel } from "./host";
 
@@ -66,7 +67,10 @@ export class Store {
         this.pending.delete(key);
       }
     });
-    this.state.set(this.pending.size > 0 && s.presetSaved ? { ...s, presetSaved: false } : s);
+    // (a pending change of a setting presets leave out doesn't make the preset unsaved)
+    let ofPreset = false;
+    this.pending.forEach((_p, key) => { ofPreset = ofPreset || NOT_IN_PRESETS.indexOf(key) < 0; });
+    this.state.set(ofPreset && s.presetSaved ? { ...s, presetSaved: false } : s);
     this.keys.forEach((v, key) => v.set(this.raw(key)));
   }
 
@@ -132,7 +136,8 @@ export class Store {
     this.pending.set(key, { value: raw, at: Date.now() });
     this.key(key).set(raw);
     const s = this.state.get();
-    if (s && s.presetSaved !== false) {
+    // (not for a setting presets leave out: the preset stays as saved, and showed "Unsaved" for a second, 18 Dec)
+    if (s && s.presetSaved !== false && NOT_IN_PRESETS.indexOf(key) < 0) {
       this.state.set({ ...s, presetSaved: false });  // (unsaved at once; the add-on agrees a moment later)
     }
     const send = () => {

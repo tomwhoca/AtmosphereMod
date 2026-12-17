@@ -176,6 +176,12 @@ check(spec("C64").kind === "switch" && spec("C64").notInPresets && DEFAULTS.C64 
   f.state({ T, C, TE, presets, preset: "Summer", presetSaved: true, presetNote: "Not loaded: your settings aren't saved" });
   check(store.preset === "Summer" && store.presetSaved && store.canSaveInPlace
         && store.state.get().presetNote === "Not loaded: your settings aren't saved", "presets: the current one, the note");
+  store.set("C64", 0);
+  store.set("C60", 3);
+  check(store.presetSaved, "presets: a setting presets leave out doesn't make it unsaved");
+  // (the add-on's next state, before it has the changes: still saved)
+  f.state({ T, C, TE, presets, preset: "Summer", presetSaved: true, presetNote: "Not loaded: your settings aren't saved" });
+  check(store.presetSaved && store.unconfirmed, "presets: ... nor while the add-on hasn't confirmed it");
   store.set("C2", 0.4, true);
   check(!store.presetSaved && store.unconfirmed, "presets: a change makes it unsaved at once");
   f.sent.length = 0;
