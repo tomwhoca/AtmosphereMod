@@ -11135,11 +11135,13 @@ LAMP_SIGMA_BOUND = 1.5
 # for (17 Dec; capture 1624, a cockpit view: every lamp's bounds were worked out on the panel and the frame, half the
 # screen less than a metre away, ~3900 instructions a pixel there, and none passed). For a cone (a spot or a disk; a
 # point light shines everywhere) the cosine to its axis from its apex, cc = n / len, is at most cc_b along the
-# stretch [0, s1]: n, linear along the view, at most its larger end; len at least the apex's distance from the
-# stretch where n > 0, at most its larger end's where not. The bounced light's cone is widened by at most
-# min(1 + sig_max dist LAMP_MS_SPREAD LAMP_MS_TRANSPORT, LAMP_MS_WIDEN_MAX), dist at most the lamp's distance from
-# the stretch's farther end: it's lit only where cc > 1 - widen (1 - c0), the cone's own light where cc > c0, which
-# is no less. So with cc_b + LAMP_BEHIND_MARGIN under that, both are exactly 0, as the bounds would find.
+# stretch's part within the lamp's range (the stretches' points are all inside it): n, linear along the view, at
+# most its larger end; len at least the apex's distance from that part where n > 0, at most its larger end's where
+# not. The bounced light's cone is widened by at most min(1 + sig_max dist LAMP_MS_SPREAD LAMP_MS_TRANSPORT,
+# LAMP_MS_WIDEN_MAX), dist at most the lamp's range: it's lit only where cc > 1 - widen (1 - c0), the cone's own
+# light where cc > c0, which is no less. So with cc_b + LAMP_BEHIND_MARGIN under that, both are exactly 0, as the
+# bounds would find. (First over the whole stretch and with dist to its far end: a tail light shining backward,
+# range 20 m, passed on every open view, widened by the fog of 250 m; 1624's lamp 4, ~900 instructions for nothing.)
 LAMP_BEHIND_MARGIN = 1e-4
 LAMP_MS_EMS_MAX = max((1 - math.exp(-0.001 * i)) * math.exp(-LAMP_MS_DECAY * 0.001 * i) for i in range(1, 20001))
 # A lamp's glow only if its power is LAMP_GLOW_CUT of the strongest lamp's or more (the tracer zeroes the others'
@@ -12187,13 +12189,16 @@ def apply_lamp_merge(ir: Ir) -> str:
     c_ms = lm.sub(1.0, lm.mul(lm.sub(1.0, c0), LAMP_MS_WIDEN_MAX))
     half_r = lm.sqrt(lm.max(lm.sub(rr, hq), 0.0))  # (half the ray's chord through the lamp's range)
     # (the whole stretch behind the cone, LAMP_BEHIND_MARGIN: n(s) = (p - s d).axis = s al - be)
-    n_max = lm.max(lm.sub(0.0, be), lm.mad(s1, al, lm.sub(0.0, be)))
-    sp = lm.min(lm.max(s0p, 0.0), s1)
+    # (... over the part of the stretch within the lamp's range, [sa, sb]: the stretches' points are all there)
+    sa = lm.min(lm.max(lm.sub(s0, half_r), 0.0), s1)
+    sb = lm.min(lm.max(lm.add(s0, half_r), 0.0), s1)
+    nbe = lm.sub(0.0, be)
+    n_max = lm.max(lm.mad(sa, al, nbe), lm.mad(sb, al, nbe))
+    sp = lm.min(lm.max(s0p, sa), sb)
     p_min2 = lm.max(lm.mad(sp, lm.mad(s0p, -2.0, sp), qqp), 1e-6)
-    p_max2 = lm.max(lm.max(qqp, lm.mad(s1, lm.mad(s0p, -2.0, s1), qqp)), 1e-6)
+    p_max2 = lm.max(lm.max(lm.mad(sa, lm.mad(s0p, -2.0, sa), qqp), lm.mad(sb, lm.mad(s0p, -2.0, sb), qqp)), 1e-6)
     cc_b = lm.mul(n_max, lm.unary(25, lm.select(lm.cmp("ogt", n_max, 0.0), p_min2, p_max2)))  # Rsqrt
-    far2 = lm.max(lm.max(qq, lm.mad(s1, lm.mad(s0, -2.0, s1), qq)), 0.0)
-    widen_b = lm.min(lm.mad(lm.mul(sig_max, lm.sqrt(far2)), LAMP_MS_SPREAD * LAMP_MS_TRANSPORT, 1.0), LAMP_MS_WIDEN_MAX)
+    widen_b = lm.min(lm.mad(lm.mul(sig_max, q[3]), LAMP_MS_SPREAD * LAMP_MS_TRANSPORT, 1.0), LAMP_MS_WIDEN_MAX)
     lit_from = lm.sub(1.0, lm.mul(lm.sub(1.0, c0), widen_b))
     lm.lines.append(f"  %mod.lmn.hb = or i1 {lm.new(f'xor i1 {spot}, true')}, "
                     f"{lm.cmp('oge', lm.add(cc_b, LAMP_BEHIND_MARGIN), lit_from)}")
