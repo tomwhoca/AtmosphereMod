@@ -2965,6 +2965,7 @@ struct GlowJob
     glow_map::Light anchor{};
     std::vector<uint32_t> words;
     const char *why = "";
+    uint32_t last_count = 0;  // the newest record's running count this read found (0: none)
 };
 struct GlowState  // (the present thread's)
 {
@@ -2981,6 +2982,7 @@ struct GlowState  // (the present thread's)
     float strength = 0.0f, lamps = 1.0f;
     std::array<float, glow_map::kClasses> levels{1.0f, 1.0f, 1.0f};  // the lights' levels of the last map
     glow_map::Light anchor{};
+    bool mapped = false;  // the readback is mapped: the build thread reads the records from it
     std::future<GlowJob> job;
 } g_glow;
 
@@ -3128,6 +3130,33 @@ GlowJob build_glow_map(std::vector<uint32_t> records, int frame0, int frames, ui
     return job;
 }
 
+// The build thread's whole job: this read's airport and lamp records out of the mapped readback (a few thousand to
+// 20000 of the 65535 slots; 8 MB walked: 3 ms a read on the present thread at a large airport, 17 Dec), then the
+// map. The readback stays mapped until the present thread has the job back; no copy into it meanwhile.
+GlowJob read_and_build_glow_map(const uint32_t *words, uint32_t frame0, uint32_t window, uint32_t after, size_t read_before,
+                                bool have, size_t count, uint32_t serial,
+                                float old_strength, glow_map::Light old_anchor, float strength, float old_lamps, float lamps,
+                                size_t old_lamp_count, std::array<float, glow_map::kClasses> levels)
+{
+    std::vector<uint32_t> records;
+    records.reserve(size_t(24000) * glow_map::kRecordWords);
+    uint32_t last = 0;
+    for (uint32_t s = 1; s <= kLightPointSlots; ++s)
+    {
+        const uint32_t *r = words + size_t(s) * glow_map::kRecordWords;
+        if ((glow_map::is_airport_kind(r[glow_map::kWordKind]) || glow_map::is_lamp_kind(r[glow_map::kWordKind])) &&
+            ((r[glow_map::kWordFrame] - frame0) & 0xFFFFu) < window && r[glow_map::kWordCount] > after)
+        {
+            records.insert(records.end(), r, r + glow_map::kRecordWords);
+            last = std::max(last, r[glow_map::kWordCount]);
+        }
+    }
+    GlowJob job = build_glow_map(std::move(records), int(frame0), int(window), after, read_before, have, count, serial,
+                                 old_strength, old_anchor, strength, old_lamps, lamps, old_lamp_count, levels);
+    job.last_count = last;
+    return job;
+}
+
 void advance_ground_glow(effect_runtime *runtime, uint64_t frame)
 {
     using Step = GlowState::Step;
@@ -3190,23 +3219,11 @@ void advance_ground_glow(effect_runtime *runtime, uint64_t frame)
         void *mapped = nullptr;
         if (!dev->map_buffer_region(g_glow_readback, 0, kGlowReadbackBytes, map_access::read_only, &mapped) || !mapped)
             return;
-        // (this read's airport records only: a few thousand of the 65535)
+        // (the records are read on the build thread, from the readback mapped until its job is back)
         const uint32_t frame0 = uint32_t(g_glow.read_frame & 0xFFFF), after = g_glow.last_count;
         const uint32_t window = uint32_t(std::min<uint64_t>(g_glow.at - g_glow.read_frame + 1, 0xFFFF));
-        const auto *words = static_cast<const uint32_t *>(mapped);
-        std::vector<uint32_t> records;
-        for (uint32_t s = 1; s <= kLightPointSlots; ++s)
-        {
-            const uint32_t *r = words + size_t(s) * glow_map::kRecordWords;
-            if ((glow_map::is_airport_kind(r[glow_map::kWordKind]) || glow_map::is_lamp_kind(r[glow_map::kWordKind])) &&
-                ((r[glow_map::kWordFrame] - frame0) & 0xFFFFu) < window && r[glow_map::kWordCount] > after)
-            {
-                records.insert(records.end(), r, r + glow_map::kRecordWords);
-                g_glow.last_count = std::max(g_glow.last_count, r[glow_map::kWordCount]);
-            }
-        }
-        dev->unmap_buffer_region(g_glow_readback);
-        g_glow.job = std::async(std::launch::async, build_glow_map, std::move(records), int(frame0), int(window),
+        g_glow.mapped = true;
+        g_glow.job = std::async(std::launch::async, read_and_build_glow_map, static_cast<const uint32_t *>(mapped), frame0, window,
                                 after, g_glow.read_lights, g_glow.have, g_glow.count, g_glow.serial, g_glow.strength, g_glow.anchor, strength,
                                 g_glow.lamps, lamps, g_glow.have ? g_glow.lamp_count : size_t(0), levels);
         g_glow.step = Step::building;
@@ -3215,6 +3232,9 @@ void advance_ground_glow(effect_runtime *runtime, uint64_t frame)
     if (g_glow.job.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
         return;
     GlowJob job = g_glow.job.get();
+    if (std::exchange(g_glow.mapped, false))
+        dev->unmap_buffer_region(g_glow_readback);
+    g_glow.last_count = std::max(g_glow.last_count, job.last_count);
     g_glow.step = Step::idle;
     g_glow.read_lights = job.count;
     g_glow.settled = job.agreed;
@@ -3264,7 +3284,9 @@ void advance_ground_glow(effect_runtime *runtime, uint64_t frame)
     snprintf(line, sizeof(line), "ground glow: a map of %zu lights, %zu of them lamps (%s; %zu before, the camera %.0f m on), built in %.0f ms, "
              "serial %u, strength %g, lamps %g, anchor at %.0f %.0f %.0f m", job.count + job.lamp_count, job.lamp_count, job.why, job.old_count, double(job.moved), job.ms, job.serial, double(job.strength), double(job.lamps),
              double(job.anchor.place[0]), double(job.anchor.place[1]), double(job.anchor.place[2]));
-    event(reshade::log::level::info, line);
+    // (a release: a new map's line only, not one for every few lamps added)
+    if (g_developer || std::strncmp(job.why, "more lamps", 10) != 0)
+        event(reshade::log::level::info, line);
 }
 
 // The airport lights' steps (developers, C60): each class's step by day or night and the visibility, as the FAA's
@@ -4137,6 +4159,8 @@ void on_destroy_device(device *dev)
     g_glow_on.store(false, std::memory_order_relaxed);
     if (g_glow.job.valid())
         g_glow.job.wait();
+    if (g_glow.mapped && g_glow_readback.handle != 0)
+        dev->unmap_buffer_region(g_glow_readback);
     g_glow = GlowState{};
     if (g_glow_upload.handle != 0)
         dev->destroy_resource(std::exchange(g_glow_upload, resource{}));
@@ -5984,7 +6008,7 @@ void on_present(effect_runtime *runtime)
         builds += before == GlowState::Step::building && g_glow.step != before;
         if (std::chrono::duration<double>(t1 - told).count() >= 60.0)
         {
-            if (reads > 0)
+            if (reads > 0 && g_developer)
             {
                 char line[200];
                 snprintf(line, sizeof(line), "ground glow: this minute %d reads, %d finished on the build thread; the "
