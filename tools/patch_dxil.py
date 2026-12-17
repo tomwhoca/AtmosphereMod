@@ -11131,6 +11131,16 @@ LAMP_CULL = 0.01
 # nothing else to stand against).
 LAMP_FLOOR = 5e-5
 LAMP_SIGMA_BOUND = 1.5
+# A lamp whose cone the view's whole stretch lies behind gives it no light, and neither of its stretches is looked
+# for (17 Dec; capture 1624, a cockpit view: every lamp's bounds were worked out on the panel and the frame, half the
+# screen less than a metre away, ~3900 instructions a pixel there, and none passed). For a cone (a spot or a disk; a
+# point light shines everywhere) the cosine to its axis from its apex, cc = n / len, is at most cc_b along the
+# stretch [0, s1]: n, linear along the view, at most its larger end; len at least the apex's distance from the
+# stretch where n > 0, at most its larger end's where not. The bounced light's cone is widened by at most
+# min(1 + sig_max dist LAMP_MS_SPREAD LAMP_MS_TRANSPORT, LAMP_MS_WIDEN_MAX), dist at most the lamp's distance from
+# the stretch's farther end: it's lit only where cc > 1 - widen (1 - c0), the cone's own light where cc > c0, which
+# is no less. So with cc_b + LAMP_BEHIND_MARGIN under that, both are exactly 0, as the bounds would find.
+LAMP_BEHIND_MARGIN = 1e-4
 LAMP_MS_EMS_MAX = max((1 - math.exp(-0.001 * i)) * math.exp(-LAMP_MS_DECAY * 0.001 * i) for i in range(1, 20001))
 # A lamp's glow only if its power is LAMP_GLOW_CUT of the strongest lamp's or more (the tracer zeroes the others'
 # power factor; the nav lights' and the wing lights' beside the landing lights': four glows a pixel saved).
@@ -12176,6 +12186,18 @@ def apply_lamp_merge(ir: Ir) -> str:
     c0 = lm.select(spot, lm.mul(lm.sub(0.0, wc), iz), -1.0)
     c_ms = lm.sub(1.0, lm.mul(lm.sub(1.0, c0), LAMP_MS_WIDEN_MAX))
     half_r = lm.sqrt(lm.max(lm.sub(rr, hq), 0.0))  # (half the ray's chord through the lamp's range)
+    # (the whole stretch behind the cone, LAMP_BEHIND_MARGIN: n(s) = (p - s d).axis = s al - be)
+    n_max = lm.max(lm.sub(0.0, be), lm.mad(s1, al, lm.sub(0.0, be)))
+    sp = lm.min(lm.max(s0p, 0.0), s1)
+    p_min2 = lm.max(lm.mad(sp, lm.mad(s0p, -2.0, sp), qqp), 1e-6)
+    p_max2 = lm.max(lm.max(qqp, lm.mad(s1, lm.mad(s0p, -2.0, s1), qqp)), 1e-6)
+    cc_b = lm.mul(n_max, lm.unary(25, lm.select(lm.cmp("ogt", n_max, 0.0), p_min2, p_max2)))  # Rsqrt
+    far2 = lm.max(lm.max(qq, lm.mad(s1, lm.mad(s0, -2.0, s1), qq)), 0.0)
+    widen_b = lm.min(lm.mad(lm.mul(sig_max, lm.sqrt(far2)), LAMP_MS_SPREAD * LAMP_MS_TRANSPORT, 1.0), LAMP_MS_WIDEN_MAX)
+    lit_from = lm.sub(1.0, lm.mul(lm.sub(1.0, c0), widen_b))
+    lm.lines.append(f"  %mod.lmn.hb = or i1 {lm.new(f'xor i1 {spot}, true')}, "
+                    f"{lm.cmp('oge', lm.add(cc_b, LAMP_BEHIND_MARGIN), lit_from)}")
+    lm_pre_end = len(lm.lines)  # (the middle block ends here; the stretch's interval is the next block's)
 
     def interval(cosc):
         """[lo, hi] within [0, s1] where the ray is in the cone of cos half-angle cosc (lo = hi: nowhere)."""
@@ -12340,7 +12362,7 @@ def apply_lamp_merge(ir: Ir) -> str:
     fin = Emitter("lm.f.")
     amount = fin.add(fin.add("%mod.lmn.msb", "%mod.lmn.oa"), "%mod.lmn.ga")
     contrib = [fin.mul(col[c], amount) for c in range(3)]
-    lamp_lines, mid_lines = lm.lines[:lm_glow_end], lm.lines[lm_glow_end:]
+    lamp_lines, mid_lines, midb_lines = lm.lines[:lm_glow_end], lm.lines[lm_glow_end:lm_pre_end], lm.lines[lm_pre_end:]
     # (the airport glow's points and the fog's share, named: its test seeds them)
     pg.lines.append(f"  %mod.lmn.lost = fadd fast float {lost}, {zero}")
     px_lines, pf_lines = pg.lines[:px_end], pg.lines[px_end:]
@@ -12401,10 +12423,11 @@ def apply_lamp_merge(ir: Ir) -> str:
     GG, GL, GX, PFJ = "%mod.gg.go", "%mod.gg.loop", "%mod.gg.end", "%mod.lm.pfj"
     PV, VL = "%mod.lm.pv", "%mod.vl.go"
     PR, PO, PT = "%mod.lm.pr", "%mod.lm.po", "%mod.lm.pt"
+    MIDB = "%mod.lm.midb"
     # ---- the blocks: head -> go (the header) -> px (the pixel: cloud or fog there?) -> pv (the glow's lattice
     # there?) -> vl.go (its light; no lamps: done) -> pf -> pr (the profile's resolved cells) or po (its cells as the
     # cloud renderer left them) -> pt -> gg.go (no lattice: the view walked) ->
-    # lamp -> lmg.go (the glow) -> mid -> lmm.go (the widened stretch's points and bound) -> lmf.go (its light) ->
+    # lamp -> lmg.go (the glow) -> mid (behind the cone: lend) -> midb -> lmm.go (the widened stretch's points and bound) -> lmf.go (its light) ->
     # mjoin -> lmo.go (the cone's stretch's points and bound) -> lmp.go (its light) -> lend -> next -> done -> join
     # (the rest of head)
     G, PX, PF, LOOP, LAMP, GLOW, MID, MS, MSF, MJOIN, ONCE, ONCEF, LEND, NEXT, DONE, JOIN = (
@@ -12440,6 +12463,7 @@ def apply_lamp_merge(ir: Ir) -> str:
         f"  br i1 %mod.lmn.gon, label {GLOW}, label {MID}", "", f"{GLOW[1:]}:"] + gl.lines + [
         f"  br label {MID}", "", f"{MID[1:]}:",
         f"  %mod.lmn.ga = phi float [ %mod.lmn.gv, {GLOW} ], [ {zero}, {LAMP} ]"] + mid_lines + [
+        f"  br i1 %mod.lmn.hb, label {MIDB}, label {LEND}", "", f"{MIDB[1:]}:"] + midb_lines + [
         f"  br i1 %mod.lmn.hm, label {MS}, label {LEND}", "", f"{MS[1:]}:"] + mm.lines + [
         f"  br i1 %mod.lmn.hf, label {MSF}, label {MJOIN}", "", f"{MSF[1:]}:"] + mf.lines + [
         f"  br label {MJOIN}", "", f"{MJOIN[1:]}:",
@@ -12448,8 +12472,9 @@ def apply_lamp_merge(ir: Ir) -> str:
         f"  br i1 %mod.lmn.hg, label {ONCEF}, label {LEND}", "", f"{ONCEF[1:]}:"] + mq.lines + [
         f"  br label {LEND}", "", f"{LEND[1:]}:",
         f"  %mod.lmn.msb = phi float [ %mod.lmn.msa, {ONCEF} ], [ %mod.lmn.msa, {ONCE} ], [ %mod.lmn.msa, {MJOIN} ], "
-        f"[ {zero}, {MID} ]",
-        f"  %mod.lmn.oa = phi float [ %mod.lmn.ov, {ONCEF} ], [ {zero}, {ONCE} ], [ {zero}, {MJOIN} ], [ {zero}, {MID} ]",
+        f"[ {zero}, {MID} ], [ {zero}, {MIDB} ]",
+        f"  %mod.lmn.oa = phi float [ %mod.lmn.ov, {ONCEF} ], [ {zero}, {ONCE} ], [ {zero}, {MJOIN} ], [ {zero}, {MID} ], "
+        f"[ {zero}, {MIDB} ]",
     ] + fin.lines + [
         f"  br label {NEXT}", "", f"{NEXT[1:]}:",
         *[f"  %mod.lmn.c{c} = phi float [ {contrib[c]}, {LEND} ], [ {zero}, {LOOP} ]" for c in range(3)],

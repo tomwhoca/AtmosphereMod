@@ -1093,9 +1093,11 @@ def check_merge(name: str, text: str, rng) -> None:
         rf"%mod\.lmn\.msa = phi float \[ %mod\.lmn\.msv, %mod\.lmf\.go \], \[ {zf}, %mod\.lmm\.go \]", patched) is not None
         and re.search(
         rf"%mod\.lmn\.msb = phi float \[ %mod\.lmn\.msa, %mod\.lmp\.go \], \[ %mod\.lmn\.msa, %mod\.lmo\.go \], "
-        rf"\[ %mod\.lmn\.msa, %mod\.lm\.mjoin \], \[ {zf}, %mod\.lm\.mid \]", patched) is not None and re.search(
+        rf"\[ %mod\.lmn\.msa, %mod\.lm\.mjoin \], \[ {zf}, %mod\.lm\.mid \], \[ {zf}, %mod\.lm\.midb \]", patched)
+        is not None and re.search(
         rf"%mod\.lmn\.oa = phi float \[ %mod\.lmn\.ov, %mod\.lmp\.go \], \[ {zf}, %mod\.lmo\.go \], "
-        rf"\[ {zf}, %mod\.lm\.mjoin \], \[ {zf}, %mod\.lm\.mid \]", patched) is not None and re.search(
+        rf"\[ {zf}, %mod\.lm\.mjoin \], \[ {zf}, %mod\.lm\.mid \], \[ {zf}, %mod\.lm\.midb \]", patched) is not None
+        and "  br i1 %mod.lmn.hb, label %mod.lm.midb, label %mod.lm.lend" in patched and re.search(
         rf"%mod\.lmn\.ga = phi float \[ %mod\.lmn\.gv, %mod\.lmg\.go \], \[ {zf}, %mod\.lm\.lamp \]", patched) is not None)
     contrib = [re.search(rf"%mod\.lmn\.c{c} = phi float \[ (%[\w.]+), %mod\.lm\.lend \], \[ {zf}, %mod\.lm\.loop \]",
                          patched) for c in range(3)]
@@ -1158,6 +1160,12 @@ def check_merge(name: str, text: str, rng) -> None:
         there = np.maximum(P.LAMP_CULL * (acc_max + col_max * glow),
                            P.LAMP_FLOOR / float(F(glob[86, 0] if pe_ is None else pe_)))
         hm, hf, hl, hg_ = (np.asarray(ej(x), bool) for x in ("%mod.lmn.hm", "%mod.lmn.hf", "%mod.lmn.ho", "%mod.lmn.hg"))
+        # (the whole stretch behind the lamp's cone, LAMP_BEHIND_MARGIN: left out only where neither light is any)
+        hb = np.broadcast_to(np.asarray(ej("%mod.lmn.hb"), bool), hm.shape)
+        check(f"{name}: lamp {j} left out behind its cone only where it gives no light {what}",
+              bool(np.all(more[lit & ~hb] == 0)) and bool(np.all(once[lit & ~hb] == 0))
+              and (hb.all() if l["z"] <= 1e-3 else True),
+              f"{np.abs(more[lit & ~hb]).max() if (lit & ~hb).any() else 0:.2e}, {np.abs(once[lit & ~hb]).max() if (lit & ~hb).any() else 0:.2e}")
         # (a stretch within 1e-4 of the threshold, a bound within 1 % of the light to beat: either side in float32)
         sure_l = np.abs(len_m - P.LAMP_STRETCH_MIN) > 1e-4
         sure_lo = np.abs(len_o - P.LAMP_STRETCH_MIN) > 1e-4
@@ -1168,6 +1176,7 @@ def check_merge(name: str, text: str, rng) -> None:
               and np.array_equal(hf[lit & hm & sure_m], (bm_w >= there)[lit & hm & sure_m])
               and np.array_equal(hl[lit & hm & sure_lo], long_o[lit & hm & sure_lo])
               and np.array_equal(hg_[lit & hm & hl & sure_o], (bo_w >= there)[lit & hm & hl & sure_o]))
+        hm = hm & hb
         ho = hl & hg_
         msv, ov = np.asarray(ej("%mod.lmn.msv"), np.float64), np.asarray(ej("%mod.lmn.ov"), np.float64)
         for part, got, want, on in (("more", msv, more, lit & hm & hf), ("once", ov, once, lit & hm & ho)):
@@ -1190,12 +1199,15 @@ def check_merge(name: str, text: str, rng) -> None:
                 check(f"{name}: lamp {j}'s light {what}", False, f"max relative error {err.max():.2e}")
                 ok = False
         return {"reach": lit, "hm": hm & hf, "ho": ho, "more": more, "once": once, "glow": glow, "ok": ok,
+                "behind_cone": int((lit & ~hb).sum()), "dark": int((lit & (more == 0) & (once == 0)).sum()),
                 "floored": int((lit & hm & ~hf & (P.LAMP_CULL * (acc_max + col_max * glow) < bm_w)).sum()),
                 "culled": int((lit & hm & ~hf).sum()) + int((lit & hm & hl & ~hg_).sum())}
 
     for j, l in enumerate(lamps):
         r = lamp_check("", j, words, l, maps[j], tex)
         counts["reach"] += int(r["reach"].sum())
+        counts["behind_cone"] = counts.get("behind_cone", 0) + r["behind_cone"]
+        counts["dark"] = counts.get("dark", 0) + r["dark"]
         counts["floored"] += r["floored"]  # (left out by the floor alone)
         # (lanes whose line passes within the lamp's range, but behind the camera or past the scene's surface)
         counts["behind"] += int((~lamp_in_reach(d, s1, l) & (np.maximum(l["q"] @ l["q"] - (d @ l["q"]) ** 2, 0) < l["R"] ** 2)).sum())
@@ -1206,7 +1218,7 @@ def check_merge(name: str, text: str, rng) -> None:
         plain = lamp_parts(d, s1, taus, xi64, l, maps[j], None)
         counts["textured"] += int((r["reach"] & r["hm"] & (np.abs(r["more"] - plain[0]) > 0.01 * np.abs(plain[0]))).sum())
     COUNTS[name] = counts
-    check(f"{name}: lamps tested {counts}", counts["reach"] >= 150 and counts["more"] >= 60 and counts["once"] >= 15
+    check(f"{name}: lamps tested {counts}", counts["behind_cone"] >= 20 and counts["reach"] >= 150 and counts["more"] >= 60 and counts["once"] >= 15
           and counts["shaded"] >= 10 and counts["textured"] >= 10 and counts["reach"] - counts["more"] >= 40 and counts["behind"] >= 10)
     # light already at the pixel (the lamps before): the stretches that can't add to it are left out
     acc_there = {f"%mod.lmn.a{c}": (10.0 ** rng.uniform(-3, 5, LANES)).astype(F) for c in range(3)}
